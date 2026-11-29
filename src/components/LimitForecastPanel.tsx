@@ -159,11 +159,17 @@ export function LimitForecastPanel({ provider, providerName, headline, windows, 
         <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
           <span className="flex items-baseline gap-1.5 tabular-nums" title={t('forecast.leftHint')}>
             <span className={cn('text-2xl font-semibold leading-none tracking-tight', dryAtMs !== null ? 'text-error-foreground' : 'text-foreground', stale && 'opacity-60')}>
-              {!accounts.length ? '—' : capacity > 100 ? formatNumber(left / 100, left < 1000 ? 1 : 0) : formatPoolPercent(left)}
+              {/* The share of the whole pool, as the sidebar and the alerts say it. */}
+              {!accounts.length ? '—' : formatPoolPercent(Math.round((left * 100) / capacity))}
             </span>
-            <span className="text-sm text-muted-foreground">
-              {capacity > 100 ? t('forecast.ofAccounts', { count: formatNumber(capacity / 100) }) : t('accounts.left')}
-            </span>
+            <span className="text-sm text-muted-foreground">{t('accounts.left')}</span>
+            {/* The same amount in the chart's terms, once the pool holds more than one account. */}
+            {accounts.length && capacity > 100 ? (
+              <span className="text-sm text-muted-foreground">
+                <span aria-hidden="true">· </span>
+                {t('forecast.ofAccounts', { left: formatNumber(left / 100, left < 1000 ? 1 : 0), count: formatNumber(capacity / 100) })}
+              </span>
+            ) : null}
           </span>
           {verdict ? <span className="text-sm">{verdict}</span> : null}
         </div>

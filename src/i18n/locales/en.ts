@@ -356,7 +356,7 @@ export const en = {
   'accounts.pace.even': 'Even pace: {percent}% left by now',
   'accounts.pace.aheadOfEven': 'Ahead of pace',
   'accounts.pace.aheadDetail': '{window}: {percent}% left, where an even pace would leave {even}%',
-  'forecast.ofAccounts': 'of {count} accounts left',
+  'forecast.ofAccounts': '{left} of {count} accounts',
   'forecast.leftHint': 'What the accounts in use have left, each counting as one whole account. A reset adds back what that account had used.',
   'forecast.perDay': '~{amount} a day',
   'forecast.amount.one': '{count} account',
