@@ -884,9 +884,6 @@ function ResetCreditsChip({ quota, claude, blocked, onReset, note }: {
   );
 }
 
-/** A window this low or under stays in view on a folded account row, whichever window the pool is measured by. */
-const LOW_WINDOW_PERCENT = 20;
-
 function AccountRow({ account, columns, warnings, headline, flash = false, cap, availability, commands, reordering, onRefresh, onEdit, onReset, onExplain }: {
   account: Account;
   /** The provider's windows being shown, in order: each window keeps its column, so the accounts line up. */
@@ -948,15 +945,6 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
       : quota.status === 'idle' ? t('accounts.status.idle') : '';
   const cellWarnings = new Map(warnings.map((warning) => [warning.row.label, warning.headline]));
   const grid = windowGridStyle(columns);
-  // Folded to the window the pool is measured by, and any other that needs a look: one running out before it, or low.
-  // The rest are a click away. Without the headline window among them there's nothing to fold to.
-  const [expanded, setExpanded] = useState(false);
-  const worthShowing = (row: QuotaRow) => row.label === headline || cellWarnings.has(row.label) || (row.remainingPercent ?? 100) <= LOW_WINDOW_PERCENT;
-  const foldable = rows.some((row) => row.label === headline) && rows.some((row) => !worthShowing(row));
-  const shown = !foldable || expanded ? rows
-    : [...rows.filter((row) => row.label === headline), ...rows.filter((row) => row.label !== headline && worthShowing(row))];
-  // Folded rows sit in the expanded grid's columns, the headline first, so its bar lines up across the accounts.
-  const place = shown === rows ? grid.cell : windowGridStyle(shown.map((row) => row.label)).cell;
   const header = (
     <div className="flex min-h-6 items-center gap-2.5">
       {reordering ? <GripVertical className="-ms-1 size-4 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}
@@ -971,17 +959,6 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
           <span className={cn('min-w-0 truncate', quota.status !== 'error' ? 'text-muted-foreground' : stale || freePlan ? 'text-warning-foreground' : 'text-error-foreground')} title={stale || freePlan ? quota.error : undefined}>
             {status}
           </span>
-        ) : null}
-        {!reordering && foldable ? (
-          <button
-            type="button"
-            className="inline-flex items-center gap-0.5 rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            {expanded ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
-            {expanded ? t('accounts.windows.fewer') : t(rows.length - shown.length === 1 ? 'accounts.windows.more.one' : 'accounts.windows.more.other', { count: rows.length - shown.length })}
-          </button>
         ) : null}
         {/* What the core says when it's anything but ready, or which models are resting. */}
         {!reordering && (availability.kind !== 'ready' || availability.models) ? (
@@ -1078,8 +1055,8 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
             )}
             style={grid.grid as CSSProperties}
           >
-            {shown.map((row) => {
-              const cell = place(row.label);
+            {rows.map((row) => {
+              const cell = grid.cell(row.label);
               return (
                 <WindowRow
                   key={row.label}
