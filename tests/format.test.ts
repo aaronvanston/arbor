@@ -17,6 +17,7 @@ import {
   formatTime,
   formatTokens,
   formatUnpriced,
+  formatSoon,
   formatWhen,
   getFormatRegion,
   setFormatRegion,
@@ -70,6 +71,16 @@ describe('dates in the region', () => {
     expect(plain(formatWhen(lunch, { region: AU12, now: NOW }))).toBe('12:30 pm');
     expect(plain(formatWhen(lunch, { region: AU24, now: NOW }))).toBe('12:30');
     expect(plain(formatWhen(EVENING, { region: AU12, now: NOW }))).toBe('29 Sep, 5:36 pm');
+  });
+
+  it('says a moment in the days ahead by its weekday, and anything further by its date', () => {
+    // NOW is 30 Sep 2026, a Wednesday.
+    expect(plain(formatSoon(new Date(2026, 8, 30, 23, 5), { region: AU12, now: NOW }))).toBe('11:05 pm');
+    expect(plain(formatSoon(new Date(2026, 9, 1, 0, 30), { region: AU12, now: NOW }))).toBe('Thu 12:30 am');
+    expect(plain(formatSoon(new Date(2026, 9, 6, 9, 0), { region: AU24, now: NOW }))).toBe('Tue 09:00');
+    // A week on, the weekday alone would read as today's.
+    expect(plain(formatSoon(new Date(2026, 9, 7, 9, 0), { region: AU12, now: NOW }))).toBe('7 Oct, 9:00 am');
+    expect(plain(formatSoon(EVENING, { region: AU12, now: NOW }))).toBe('29 Sep, 5:36 pm');
   });
 
   it('writes a range of days the way the region does', () => {

@@ -150,6 +150,20 @@ const text = (key: Parameters<typeof translate>[0], variables?: Parameters<typeo
   translate(key, variables);
 
 /**
+ * A moment in the days ahead, as short as it stays clear: the time for today, the weekday too for the next six days,
+ * and the date beyond that or behind now: "5:36 pm", "Thu 5:36 pm", "29 Sep, 5:36 pm".
+ */
+export function formatSoon(value: DateInput, options: DateOptions & TimeOptions = {}): string {
+  const date = toDate(value);
+  if (!date) return '—';
+  const now = new Date(options.now ?? Date.now());
+  const midnight = (day: Date) => new Date(day.getFullYear(), day.getMonth(), day.getDate()).getTime();
+  const days = Math.round((midnight(date) - midnight(now)) / 86_400_000);
+  if (days < 1 || days > 6) return formatWhen(date, options);
+  return `${formatDateWith(date, { weekday: 'short' }, options.region)} ${formatTime(date, options)}`;
+}
+
+/**
  * How long something took or has left: "45s", "12m", "1h 34m", "4d 0h". Rounding 'up' is for
  * countdowns, so a reset 30 seconds away reads "1m" rather than "0m" or seconds.
  */

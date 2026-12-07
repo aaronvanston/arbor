@@ -98,8 +98,8 @@
  * back to the recent average), `?forecast=none` for none (each window's average so far), `?forecast=resets` for
  * history in which each pool's first account used a reset Arbor has on record and its second refilled early with
  * none, so the chart marks both;
- * `?reserves=eased` for caps on two accounts: codex-backup up to 50% easing toward each reset (its bars' ticks sit
- * further along than half) and codex-cam up to 80% held flat; `?reserves=paused` also caps claude-max at 50% easing,
+ * `?reserves=eased` for caps on two accounts: codex-backup up to 50% easing toward each reset (the pale part of its
+ * bars, which the cap holds back, is under half) and codex-cam up to 80% held flat; `?reserves=paused` also caps claude-max at 50% easing,
  * which Arbor pauses as the page loads (its Sonnet week is past the 71% the cap has eased to), back in under three days
  * rather than at that week's reset (like `?oldviews=`, `?recent=seed` and `?fleet=snoozed`, it fills in the window's
  * storage for that load alone, and the next load without it starts without them);
