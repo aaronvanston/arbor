@@ -283,6 +283,8 @@ export const en = {
   'accounts.refresh.checked': 'Refresh · last checked {time}',
   'accounts.window.left': '{percent}% left',
   'accounts.window.resets': 'Resets {time}',
+  'accounts.window.held': 'Only {percent}% can be used: the {window} has less left',
+  'accounts.window.heldOut': 'Can’t be used until the {window} resets',
   'accounts.window.short.fiveHour': '5-hour',
   'accounts.window.short.sevenDay': '7-day',
   'accounts.window.short.weekly': 'Weekly',

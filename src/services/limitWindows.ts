@@ -129,6 +129,21 @@ export function widerTie(reading: UsableReading | null): WiderTie | undefined {
 export const usableRow = (provider: QuotaProvider | null | undefined, rows: QuotaRow[], label: string | null): QuotaRow | null =>
   usableReading(provider, rows, label)?.row ?? null;
 
+/** A window with more left than can be spent: how much can, and the wider limit that holds it there. */
+export type HeldBack = { by: string; usable: number };
+
+/**
+ * What the wider window keeps a window from spending, null when it has room for all of it. Under a percent isn't worth
+ * drawing or saying.
+ */
+export function heldBack(provider: QuotaProvider | null | undefined, rows: QuotaRow[], label: string): HeldBack | null {
+  const reading = usableReading(provider, rows, label);
+  const own = rows.find((row) => row.label === label)?.remainingPercent ?? null;
+  const usable = reading?.row.remainingPercent ?? null;
+  if (!reading || own === null || usable === null || reading.heldBy === label || own - usable < 1) return null;
+  return { by: reading.heldBy, usable: Math.max(0, usable) };
+}
+
 /**
  * Where an account stands for work measured by a window, right now.
  * - `usable`: it has room, `percent` of an account's worth.

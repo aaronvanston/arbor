@@ -48,6 +48,7 @@ import { planLabel, planVariant } from '../services/planCosts';
 import { AccountProfileDialog, type ProfileTarget } from '../components/AccountProfileDialog';
 import { LimitUsageDialog, type LimitUsageTarget } from '../components/LimitUsageDialog';
 import { limitScope, type LimitScope } from '../services/limitUsage';
+import { heldBack, type HeldBack } from '../services/limitWindows';
 import { evenPace } from '../services/limitPace';
 import { normalizeAuthIndex, readBoolean } from '../services/managementApi';
 import { clearFocusRequest, requestFocus, useFocusRequest } from '../focusRequests';
@@ -1053,6 +1054,7 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
                   row={row}
                   headline={headline}
                   warning={cellWarnings.get(row.label)}
+                  held={heldBack(providerForFile(account.file), visibleRows, row.label)}
                   cap={cap ?? null}
                   now={now}
                   onExplain={onExplain}
@@ -1149,11 +1151,13 @@ function OffWindows({ quota, columns, cap, now, freePlan = false }: {
  * One limit window: its name, when it resets and how much is left on one line, the bar under it. The exact reset
  * time, the even pace and a warning are in its tooltip; opening it shows what used the window.
  */
-function WindowRow({ row, headline, warning, cap, now, muted = false, className, style, onExplain }: {
+function WindowRow({ row, headline, warning, held = null, cap, now, muted = false, className, style, onExplain }: {
   row: QuotaRow;
   headline: string | null;
   /** The headline window this one runs out before, when it will. */
   warning?: string;
+  /** The wider limit that has less left than this one, and how much of this one it lets be spent. */
+  held?: HeldBack | null;
   cap: AccountCap | null;
   now: number;
   /** A turned-off account's limit: grayed out, with no even-pace mark, since nothing is spending it through the proxy. */
@@ -1177,6 +1181,7 @@ function WindowRow({ row, headline, warning, cap, now, muted = false, className,
   const scope = onExplain ? limitScope(row) : null;
   const hints = [
     warning ? t('accounts.window.warning', { headline: warning }) : '',
+    held ? t(held.usable < 1 ? 'accounts.window.heldOut' : 'accounts.window.held', { percent: Math.round(held.usable), window: held.by }) : '',
     reset ? t('accounts.window.resets', { time: reset }) : '',
     row.detail ?? '',
     pace ? t('accounts.pace.even', { percent: Math.round(pace.evenPercent) }) : '',
@@ -1194,9 +1199,16 @@ function WindowRow({ row, headline, warning, cap, now, muted = false, className,
       </span>
       <span className="relative block">
         <span className="relative block h-1.5 w-full overflow-hidden rounded-full bg-input/60 dark:bg-input">
+          {/* What's there but can't be spent while the wider limit has less: the same bar, pale. */}
+          {held ? (
+            <span
+              className={cn('absolute inset-y-0 start-0 rounded-full opacity-30 transition-[width] duration-500 ease-out', percentTone(row.remainingPercent))}
+              style={{ width: `${Math.max(0, Math.min(100, row.remainingPercent ?? 0))}%` }}
+            />
+          ) : null}
           <span
-            className={cn('block h-full rounded-full transition-[width] duration-500 ease-out', muted ? 'bg-muted-foreground/40' : percentTone(row.remainingPercent))}
-            style={{ width: `${Math.max(0, Math.min(100, row.remainingPercent ?? 0))}%` }}
+            className={cn('relative block h-full rounded-full transition-[width] duration-500 ease-out', muted ? 'bg-muted-foreground/40' : percentTone(row.remainingPercent))}
+            style={{ width: `${Math.max(0, Math.min(100, held ? held.usable : row.remainingPercent ?? 0))}%` }}
           />
           {marker !== null ? <span className="absolute inset-y-0 w-0.5 -translate-x-1/2 bg-foreground/60" style={{ left: `${marker}%` }} /> : null}
         </span>

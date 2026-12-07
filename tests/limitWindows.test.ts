@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { accountStanding, measureOf, sessionWindow, shortWindowName, usableReading, usableRow, widerTie, widerWindow } from '../src/services/limitWindows';
+import { accountStanding, heldBack, measureOf, sessionWindow, shortWindowName, usableReading, usableRow, widerTie, widerWindow } from '../src/services/limitWindows';
 import type { QuotaRow } from '../src/services/quotaService';
 
 const HOUR = 3_600_000;
@@ -88,6 +88,25 @@ describe('what a window has to spend', () => {
     expect(usableRow(undefined, rows(70, 0), FABLE)).toMatchObject({ remainingPercent: 70 });
     expect(usableRow('claude', rows(70, 0), 'Extra usage')).toBeNull();
     expect(usableRow('claude', rows(70, 0), null)).toBeNull();
+  });
+});
+
+describe('what the wider window keeps from being spent', () => {
+  test('is the part of a model’s window above what the week has left', () => {
+    expect(heldBack('claude', rows(60, 20), FABLE)).toEqual({ by: WEEK, usable: 20 });
+    expect(heldBack('claude', rows(88, 0), FABLE)).toEqual({ by: WEEK, usable: 0 });
+  });
+
+  test('is nothing with room in the week, with the window itself empty, or under a percent', () => {
+    expect(heldBack('claude', rows(20, 60), FABLE)).toBeNull();
+    expect(heldBack('claude', rows(0, 0), FABLE)).toBeNull();
+    expect(heldBack('claude', rows(20.5, 20), FABLE)).toBeNull();
+    expect(heldBack('claude', rows(60, null), FABLE)).toBeNull();
+  });
+
+  test('is nothing for the week itself, or for a provider whose windows stand alone', () => {
+    expect(heldBack('claude', rows(60, 20), WEEK)).toBeNull();
+    expect(heldBack('codex', rows(60, 20), FABLE)).toBeNull();
   });
 });
 
