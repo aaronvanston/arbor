@@ -1,4 +1,5 @@
 import type { QuotaProvider, QuotaRow, QuotaState } from './quotaService';
+import { usableRow } from './limitWindows';
 import { simulatePool, type PoolAccount } from './poolSimulation';
 import { savedStore, sharedStore, storedRecord } from './savedStore';
 
@@ -7,6 +8,8 @@ export type AccountLike = { name: string; quota: QuotaState };
 export type StackedSegment = { account: AccountLike; row: QuotaRow | null; percent: number | null; width: number; off?: boolean };
 export type Headline = {
   label: string | null;
+  /** Whose windows these are, when known: a window that sits inside a wider one counts no more than that one has left. */
+  provider?: QuotaProvider;
   /** Average left across the accounts that report the window; null when none does. */
   percent: number | null;
   segments: StackedSegment[];
@@ -186,23 +189,25 @@ export function resolveHeadlineWindow(provider: QuotaProvider, labels: string[],
   return defaultHeadlineWindow(provider, labels);
 }
 
-const rowFor = (account: AccountLike, label: string | null): QuotaRow | null =>
-  label === null ? null : displayRows(account.quota).find((row) => row.label === label) ?? null;
+/** An account's row for a window as it counts toward the pool: held to the wider window it sits inside. */
+const rowFor = (account: AccountLike, label: string | null, provider?: QuotaProvider): QuotaRow | null =>
+  usableRow(provider, displayRows(account.quota), label);
 
 /**
  * Stacks every account's remaining share of the headline window left to right on a 0–100 bar.
  * Each account owns an equal slice of the bar. The percent averages only the accounts that
- * report the window: one that errored or hasn't loaded is unknown, not empty.
+ * report the window: one that errored or hasn't loaded is unknown, not empty. With the `provider` given, a model's
+ * own window counts only as far as the wider one it sits inside allows (`limitWindows`).
  * Turned-off accounts (`off`) join the bar and the percent once they have a reading, marked so the bar grays them
  * out; one without a reading is left out, since there's nothing of it to show.
  */
-export function buildHeadline(accounts: AccountLike[], label: string | null, off: AccountLike[] = []): Headline {
-  const offRead = off.filter((account) => (rowFor(account, label)?.remainingPercent ?? null) !== null);
+export function buildHeadline(accounts: AccountLike[], label: string | null, off: AccountLike[] = [], provider?: QuotaProvider): Headline {
+  const offRead = off.filter((account) => (rowFor(account, label, provider)?.remainingPercent ?? null) !== null);
   const slice = accounts.length + offRead.length ? 100 / (accounts.length + offRead.length) : 0;
   let nextResetMs: number | undefined;
   let nextResetFallback: string | undefined;
   const segment = (account: AccountLike, isOff: boolean): StackedSegment => {
-    const row = rowFor(account, label);
+    const row = rowFor(account, label, provider);
     const percent = row?.remainingPercent ?? null;
     // A full window's reset restores nothing, so it isn't the next refill; nor is one the proxy can't use.
     const refills = !isOff && percent !== null && percent < 100;
@@ -218,7 +223,7 @@ export function buildHeadline(accounts: AccountLike[], label: string | null, off
   const segments = [...accounts.map((account) => segment(account, false)), ...offRead.map((account) => segment(account, true))];
   const known = segments.filter((item) => item.percent !== null);
   const percent = known.length ? known.reduce((sum, item) => sum + (item.percent ?? 0), 0) / known.length : null;
-  return { label, percent, segments, reporting: known.length, total: segments.length, off: offRead.length, nextResetMs, nextResetFallback };
+  return { label, ...(provider ? { provider } : {}), percent, segments, reporting: known.length, total: segments.length, off: offRead.length, nextResetMs, nextResetFallback };
 }
 
 /** A headline figure that leaves some accounts out, so it should say how many it covers. */

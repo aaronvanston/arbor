@@ -8,7 +8,7 @@ import {
   dayTicks, diamondPath, dryStretches, groupHours, heldValueAt, keyStep, lineValueAfter, lineValueAt, markSpots, spotNear, stepLine,
 } from '../src/services/forecastChart';
 import type { ResetMark } from '../src/services/limitForecast';
-import { forecastHistoryMs, forecastSettingsFrom } from '../src/services/limitForecastView';
+import { forecastHistoryMs, forecastSettingsFrom, usableTrend } from '../src/services/limitForecastView';
 import type { QuotaState } from '../src/services/quotaService';
 import { resetMarkLine } from '../src/services/resetKinds';
 import { itemAt, lastItem } from './support/items';
@@ -155,5 +155,30 @@ describe('the forecast panel', () => {
     expect(text(renderToStaticMarkup(
       <I18nProvider><LimitForecastPanel provider="claude" providerName="Claude" headline={headline} windows={[]} resting={{}} out={{}} resettable={() => false} /></I18nProvider>,
     ))).toContain('No headline window yet');
+  });
+});
+
+describe('a window’s history as it could be spent', () => {
+  const account = (name: string, readings: Array<[number, number, number | null]>) => ({ account: name, authIndex: name, readings });
+
+  it('is the lower of the window and the wider one at each moment either was read', () => {
+    const own = [account('a', [[10, 90, 900], [30, 70, 900], [50, 60, 900]])];
+    const wider = [account('a', [[5, 100, 500], [20, 40, 500], [40, 0, 500], [60, 100, 1_200]])];
+    expect(itemAt(usableTrend(own, wider), 0).readings).toEqual([
+      // Nothing of the window before its own first reading.
+      [10, 90, 900],
+      [20, 40, 500],
+      [30, 40, 500],
+      [40, 0, 500],
+      [50, 0, 500],
+      // The week reset: the window's own figure holds again.
+      [60, 60, 900],
+    ]);
+  });
+
+  it('keeps an account’s own readings where the wider window has none', () => {
+    const own = [account('a', [[10, 90, 900]]), account('b', [[10, 50, 900]])];
+    expect(usableTrend(own, [account('b', [])])).toEqual(own);
+    expect(usableTrend(own, [])).toEqual(own);
   });
 });

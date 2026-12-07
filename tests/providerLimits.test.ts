@@ -30,6 +30,27 @@ describe('provider limits', () => {
     expect(reordered[0]!.accounts.map((account) => account.name)).toEqual(['b', 'a']);
   });
 
+  test('counts a Claude model’s window only as far as the week for every model allows', () => {
+    const now = 1_000_000;
+    const claudeFile = (name: string) => ({ name, provider: 'claude', auth_index: name });
+    const files = [claudeFile('a.json'), claudeFile('b.json')];
+    const [a, b] = files as [typeof files[0], typeof files[0]];
+    const rows = (fable: number, week: number) => success([
+      { label: '7-day window', remainingPercent: week, resetAtMs: now + 2 * 24 * HOUR },
+      { label: '7-day Fable window', remainingPercent: fable, resetAtMs: now + 4 * 24 * HOUR },
+    ]);
+    // a has 70% of Fable behind an empty week, b has 40% of Fable and plenty of week: 20% of the pool, not 55%.
+    const quotas: Record<string, QuotaState> = { [quotaKey(a)]: rows(70, 0), [quotaKey(b)]: rows(40, 90) };
+    const [limit] = providerLimits(files, quotas, {}, { hidden: {}, headline: {} }, now);
+    expect(limit?.headline.label).toBe('7-day Fable window');
+    expect(limit?.headline.percent).toBe(20);
+    // What refills next is the week that holds a, not a's own Fable window.
+    expect(limit?.headline.nextResetMs).toBe(now + 2 * 24 * HOUR);
+    // Measured for any model, the week stands as it is.
+    const [week] = providerLimits(files, quotas, {}, { hidden: {}, headline: { claude: '7-day window' } }, now);
+    expect(week?.headline.percent).toBe(45);
+  });
+
   test('marks stale limits for showing, and leaves them out of what automation reads', () => {
     const now = 1_000_000;
     const files = [codexFile('a.json'), codexFile('b.json')];

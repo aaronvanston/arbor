@@ -24,6 +24,8 @@ export type PoolAccount = {
   useBy?: number[];
   /** When it can be spent from: an account paused at its cap is out of the pool until Arbor turns it back on. */
   availableFromMs?: number;
+  /** What a claimed reset brings it back to, when that's less than all of it (`CreditLot.to`). */
+  creditTo?: number;
 };
 
 /** The pool's total at a moment, and in the history its capacity then: 100% for each account in it. */
@@ -100,7 +102,7 @@ export function simulatePool(start: PoolAccount[], options: PoolOptions): PoolRu
   const refill = (account: (typeof pool)[number], atMs: number, kind: PoolEvent['kind']) => {
     run.events.push({ atMs, key: account.key, kind, before: account.left });
     record(atMs);
-    account.left = 100;
+    account.left = kind === 'credit' ? Math.max(account.left, Math.min(100, account.creditTo ?? 100)) : 100;
     record(atMs);
   };
   pool.forEach((account) => { if (account.left <= 0) ranOut(account.key, startMs); });

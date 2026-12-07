@@ -50,6 +50,15 @@ only ever suggested: the forecast's advice says so and the account order points 
 forecast draws and what automatic order applies keep every account in its turn. The order moves it only with "Use up
 accounts with a reset about to lapse first" turned on. The two make the same call, so change them together.
 
+A window can sit inside a wider one: a Claude model's weekly limit inside the weekly limit for every model, so work on
+that model stops when either is empty. Whatever counts a pool by such a window (the headline, the sidebar and alerts,
+the forecast and the history it learns from, the account order, the note about capacity resetting unused) reads it
+through `services/limitWindows.ts`: the lower of the two, back at the reset of whichever holds it. Reading the model's
+row by itself promises capacity that can't be spent. The ties are read from the windows' labels, since a provider's
+reply says nothing of them and labels are what saved choices and the limit history are keyed by. The simulation plays
+the pair as one limit, so once the window that holds an account resets it's taken as full, though the other may still
+hold it lower.
+
 Spend is read from the limit history as drops between readings of one cycle. The history and the pace hold every
 account that was in use at the time, whatever it is now: demand that went to an account since paused at its cap or
 removed was still demand, and dropping it would rewrite the past and slow the pace each time one pauses. Only the

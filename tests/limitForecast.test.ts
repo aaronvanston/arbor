@@ -60,6 +60,17 @@ describe('pool simulation', () => {
   });
 });
 
+describe('pool simulation with a reset that brings back part of an account', () => {
+  test('refills a claim only as far as it says, and the account’s own reset all the way', () => {
+    const run = simulatePool([{ ...account('a', 10, 30, 1), creditTo: 40 }], { startMs: NOW, endMs: NOW + 60 * HOUR, rate: () => 2 / HOUR, claimCredits: true });
+    // Out at 5h and claimed back to 40%, which lasts 20h more; then nothing until its reset at 30h, back to 100%.
+    expect(run.events.map((event) => [event.kind, Math.round((event.atMs - NOW) / HOUR)])).toEqual([['credit', 5], ['reset', 30]]);
+    expect(present(run.emptied.a).map((atMs) => Math.round((atMs - NOW) / HOUR))).toEqual([5, 25]);
+    expect(run.dryAtMs).toBe(NOW + 25 * HOUR);
+    expect(run.dryMs).toBe(5 * HOUR);
+  });
+});
+
 describe('pool simulation with resets that lapse', () => {
   test('spends an account ahead of its turn until the reset it holds lapses', () => {
     // b resets sooner, but a holds a reset that lapses at 8h: a goes first until then.
@@ -480,6 +491,33 @@ describe('forecast accounts', () => {
     expect(creditLots(banked(full, { blockedReason: 'cooldown' }), '7-day window')).toMatchObject([{ refills: true }]);
     expect(creditLots(banked(full, { blockedReason: 'client', blockedHere: true }), '7-day window')).toEqual([]);
     expect(creditLots({ status: 'success', rows: [], resetCredits: 1 }, '7-day window')).toEqual([]);
+  });
+
+  test('counts a reset for a model’s window only as far as the week it leaves alone allows', () => {
+    const kinds = [
+      offer('fable', 2, ['7-day Fable window'], { givesBackTo: '7-day window' }),
+      offer('weekly', 1, ['7-day window', '7-day Fable window']),
+    ];
+    const lots = (wider: Parameters<typeof creditLots>[2]) => creditLots(banked(kinds), '7-day Fable window', wider).map((lot) => [lot.reset, lot.refills, lot.to]);
+    // The week is empty: a Fable reset hands nothing back, and only the weekly one refills.
+    expect(lots({ label: '7-day window', left: 0, holds: true })).toEqual([['fable', false, undefined], ['weekly', true, undefined]]);
+    // The week has 40% left: a Fable reset brings Fable back that far, the weekly one all the way.
+    expect(lots({ label: '7-day window', left: 40, holds: false })).toEqual([['fable', true, 40], ['weekly', true, undefined]]);
+    expect(lots(undefined)).toEqual([['fable', true, undefined], ['weekly', true, undefined]]);
+
+    const rows = (fable: number, week: number) => [
+      { label: '7-day window', remainingPercent: week, resetAtMs: NOW + 2 * DAY },
+      { label: '7-day Fable window', remainingPercent: fable, resetAtMs: NOW + 4 * DAY },
+    ];
+    const planned = (fable: number, week: number) => {
+      const quota = { ...banked(kinds), rows: rows(fable, week) };
+      return itemAt(forecastAccounts(buildHeadline([{ name: 'a', quota }], '7-day Fable window', [], 'claude'), (item) => item.name), 0);
+    };
+    // Stuck behind an empty week: nothing to spend until the week resets, and only the weekly reset to plan.
+    expect(planned(70, 0)).toMatchObject({ left: 0, resetAtMs: NOW + 2 * DAY, credits: 1 });
+    expect(planned(70, 0).creditTo).toBeUndefined();
+    // Out of Fable with 40% of the week left: every reset counts, and a claim brings back no more than 40%.
+    expect(planned(0, 40)).toMatchObject({ left: 0, resetAtMs: NOW + 4 * DAY, credits: 3, creditTo: 40 });
   });
 
   // An account holding what claude.ai lists as "Fable reset · 3" and "Weekly reset".

@@ -286,7 +286,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
         labels,
         metered: meteredWindowLabels([...items, ...paused]),
         hidden,
-        headline: buildHeadline(items, headlineLabel, paused),
+        headline: buildHeadline(items, headlineLabel, paused, provider),
         warnings: capWarnings(items, headlineLabel, hidden),
       }];
     });

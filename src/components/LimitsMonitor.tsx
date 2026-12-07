@@ -34,6 +34,7 @@ import {
 import { statusSummary } from '../services/providerStatusText';
 import { useQuotaCache } from '../services/quotaCache';
 import { applyRoutingPlan, routingCandidates, routingPlan, useRoutingAuto, type RoutingItem } from '../services/quotaRouting';
+import { usableRow } from '../services/limitWindows';
 import { clearProxyRest, fileName, providerForFile, quotaKey, type QuotaProvider } from '../services/quotaService';
 import { useQuotaClock } from '../services/quotaTime';
 import { formatDateTime, formatDuration, formatWhen } from '../lib/format';
@@ -400,7 +401,7 @@ export function LimitsMonitor({ coreReady }: { coreReady: boolean }) {
       if (!round || routedRoundRef.current[limit.provider] === round) return [];
       routedRoundRef.current[limit.provider] = round;
       // An account goes ahead of its turn for a reset about to lapse only when that's been asked for.
-      const changes = routingPlan(routingCandidates(providerFiles, freshCache, profiles), limit.headline.label, Date.now(), undefined, routingLapsingResets)?.changes ?? [];
+      const changes = routingPlan(routingCandidates(providerFiles, freshCache, profiles), limit.headline.label, Date.now(), undefined, routingLapsingResets, limit.provider)?.changes ?? [];
       return changes.length ? [{ provider: limit.provider, changes }] : [];
     });
     if (!due.length) return;
@@ -635,7 +636,7 @@ export function LimitsMonitor({ coreReady }: { coreReady: boolean }) {
             key: account.key,
             name: account.name,
             priority: parseAuthFilePriority(file.priority) ?? 0,
-            percent: rows.find((row) => row.label === window)?.remainingPercent ?? null,
+            percent: usableRow(limit.provider, rows, window)?.remainingPercent ?? null,
             usable: rows.length > 0 && rows.every((row) => (row.remainingPercent ?? 0) >= LIFTED_MIN_PERCENT)
               && (availability === 'ready' || availability === 'limit' || availability === 'retrying')
               // Fenced to its reserve, it serves only the extra models it keeps that for.

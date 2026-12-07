@@ -1,5 +1,6 @@
 import { freshRows, windowDurationMs } from './accountLimits';
 import type { ProviderLimit } from './providerLimits';
+import { usableRow } from './limitWindows';
 import type { QuotaProvider } from './quotaService';
 
 const HOUR = 3_600_000;
@@ -27,7 +28,8 @@ export function expiringCapacity(limits: ProviderLimit[], nowMs: number): Expiri
     if (durationMs === null || durationMs < DAY) return [];
     return limit.accounts.flatMap((account) => {
       if (account.quota.status !== 'success') return [];
-      const row = freshRows(account.quota).find((item) => item.label === window);
+      // Held to the wider window it sits inside: what's stuck behind an empty week isn't going unused.
+      const row = usableRow(limit.provider, freshRows(account.quota), window);
       const percent = row?.remainingPercent ?? null;
       const resetAtMs = row?.resetAtMs;
       if (percent === null || resetAtMs === undefined || percent < EXPIRING_MIN_PERCENT) return [];

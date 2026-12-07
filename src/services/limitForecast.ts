@@ -14,7 +14,8 @@
  */
 import type { LimitTrendAccount } from '../native/types';
 import type { OutOfPool, ShelfStretch } from './accountShelf';
-import { rowWindowMs, windowDurationMs, type Headline } from './accountLimits';
+import { displayRows, rowWindowMs, windowDurationMs, type Headline } from './accountLimits';
+import { usableReading, widerTie } from './limitWindows';
 import { simulatePool, type PoolAccount, type PoolPoint, type PoolRun } from './poolSimulation';
 import type { ClaudeResetKind } from './quotaService';
 import { creditLots, type CreditLot } from './resetLots';
@@ -84,6 +85,9 @@ export type Resting = { pausedAtMs: number; resumeAtMs: number };
  * their cap), which count from when they come back. An account turned off by hand can't be spent, so it counts
  * toward neither what's left nor the capacity. A resting account's resets aren't planned: it's at its cap, not a
  * limit, until it's back.
+ *
+ * A window inside a wider one is played forward as one limit: what it can spend now, refilling at the reset of
+ * whichever holds it. After that reset it's taken as full, though the other window may still hold it under that.
  */
 export function forecastAccounts(
   headline: Headline,
@@ -97,7 +101,11 @@ export function forecastAccounts(
     if ((segment.off && !rest) || segment.percent === null) return [];
     const row = segment.row;
     const resetAtMs = row?.resetAtMs !== undefined && Number.isFinite(row.resetAtMs) ? row.resetAtMs : null;
-    const lots = rest ? [] : creditLots(segment.account.quota, row?.label ?? headline.label);
+    const label = row?.label ?? headline.label;
+    const tie = widerTie(usableReading(headline.provider, displayRows(segment.account.quota), label));
+    const lots = rest ? [] : creditLots(segment.account.quota, label, tie);
+    // The least any reset that counts brings it back to, so the plan never promises more than the wider window has.
+    const partial = lots.flatMap((lot) => (lot.refills && lot.to !== undefined ? [lot.to] : []));
     return [{
       key,
       name: segment.account.name,
@@ -106,6 +114,7 @@ export function forecastAccounts(
       windowMs: row ? rowWindowMs(row) : labelMs,
       credits: lots.reduce((total, lot) => (lot.refills ? total + lot.count : total), 0),
       lots,
+      ...(partial.length ? { creditTo: Math.min(...partial) } : {}),
       ...(rest ? { availableFromMs: rest.resumeAtMs, restingSinceMs: rest.pausedAtMs } : {}),
     }];
   });

@@ -120,6 +120,23 @@ describe('quota-aware routing', () => {
     });
   });
 
+  it('sends an account whose model window sits behind an empty week last', () => {
+    const FABLE = '7-day Fable window';
+    const fable = (left: number, week: number, resetIn: number): QuotaState => ({
+      status: 'success',
+      rows: [
+        { label: WEEKLY, remainingPercent: week, resetAtMs: now + 2 * DAY },
+        { label: FABLE, remainingPercent: left, resetAtMs: now + resetIn },
+      ],
+    });
+    const candidates = [account('stuck', fable(90, 0, 20 * HOUR)), account('later', fable(60, 70, 3 * DAY)), account('soon', fable(40, 70, DAY))];
+    const order = (provider?: 'claude') => routingPlan(candidates, FABLE, now, undefined, false, provider)?.items.map((item) => [item.name, item.suggested, item.reason.kind]);
+    // Its 90% of Fable can't be spent until the week resets, so it isn't the one to use up first.
+    expect(order('claude')).toEqual([['soon', 2, 'soonest'], ['later', 1, 'soonest'], ['stuck', 0, 'low']]);
+    // Read alone, the Fable window had it first.
+    expect(order()).toEqual([['stuck', 3, 'soonest'], ['soon', 2, 'soonest'], ['later', 1, 'soonest']]);
+  });
+
   it('leaves an account showing limits from before a failed check where it is', () => {
     const stale: QuotaState = { ...weekly(5, 20 * HOUR), status: 'error', error: 'timeout', staleSinceMs: now - HOUR };
     const plan = routingPlan([

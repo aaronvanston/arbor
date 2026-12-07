@@ -2,6 +2,7 @@
  * The resets an account holds, as the forecast and the account order plan with them: what refills a window, how many,
  * and when they lapse.
  */
+import type { WiderTie } from './limitWindows';
 import type { ClaudeResetKind, QuotaState } from './quotaService';
 
 /** Resets an account holds that lapse together: Codex's manual resets, or one kind of Claude banked reset. */
@@ -13,6 +14,11 @@ export type CreditLot = {
   expiresAtMs: number | null;
   /** Whether it refills the window asked about. One that doesn't is never planned. */
   refills: boolean;
+  /**
+   * What the account can spend after it, when that isn't all of it: the window sits inside a wider one this reset
+   * leaves alone, so it comes back only as far as that one has left.
+   */
+  to?: number;
   /** A Fable reset on the weekly window: it hands back only what Fable used, which can't be sized ahead of time. */
   givesBack?: boolean;
   /** Claude takes it before the account reaches a limit, so one about to lapse can still be spent. */
@@ -29,8 +35,11 @@ const expiryMs = (expiry: string | undefined) => {
  * each kind of banked reset by whether it refills that window, so a Fable reset isn't planned for the 5-hour window,
  * unless Claude won't take them from Arbor at all; one in a cooldown, or waiting for a limit, can still be planned.
  * The narrowest reset that refills the window leads, leaving a wider one for a limit only it lifts.
+ *
+ * `wider` is the window this one sits inside, when it does. A reset that leaves an empty wider window alone brings
+ * nothing back, so it doesn't count as refilling; one that leaves a wider window with room alone refills up to that.
  */
-export function creditLots(quota: QuotaState, window: string | null): CreditLot[] {
+export function creditLots(quota: QuotaState, window: string | null, wider?: WiderTie): CreditLot[] {
   const count = quota.resetCredits ?? 0;
   if (count <= 0 || quota.status !== 'success') return [];
   if (quota.resetCreditsApplicable !== undefined) {
@@ -46,7 +55,8 @@ export function creditLots(quota: QuotaState, window: string | null): CreditLot[
         reset: offer.kind,
         count: offer.count,
         expiresAtMs: expiryMs(offer.expiresAt),
-        refills: window !== null && offer.windows.includes(window),
+        refills: window !== null && offer.windows.includes(window) && (!wider?.holds || offer.windows.includes(wider.label)),
+        ...(window !== null && offer.windows.includes(window) && wider && !wider.holds && !offer.windows.includes(wider.label) ? { to: wider.left } : {}),
         ...(window !== null && offer.givesBackTo === window && !offer.windows.includes(window) ? { givesBack: true } : {}),
         ...(offer.anytime ? { anytime: true } : {}),
       } satisfies CreditLot,

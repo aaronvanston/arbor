@@ -4,6 +4,7 @@ import { resolveAccountProfile, type AccountProfile } from './accountProfiles';
 import { authFileAvailability, isOAuthCredentialFile, parseAuthFilePriority, type AuthFileRecord } from './authFiles';
 import type { AccountReserve } from './modelReserves';
 import { managementApi } from './managementApi';
+import { usableReading, usableRow, widerTie } from './limitWindows';
 import { providerLimits } from './providerLimits';
 import { savedStore, storedRecord } from './savedStore';
 import { fileName, providerForFile, quotaKey, type AuthFile, type QuotaProvider, type QuotaState } from './quotaService';
@@ -50,14 +51,15 @@ export type RoutingItem = {
 export type RoutingPlan = { items: RoutingItem[]; changes: RoutingItem[] };
 export type RoutingCandidate = { file: AuthFileRecord; quota: QuotaState | undefined; name: string };
 
-const reasonFor = ({ file, quota }: RoutingCandidate, window: string, nowMs: number): RoutingReason => {
+const reasonFor = ({ file, quota }: RoutingCandidate, window: string, nowMs: number, provider?: QuotaProvider): RoutingReason => {
   if (!isOAuthCredentialFile(file)) return { kind: 'fixed' };
   const availability = authFileAvailability(file, nowMs).kind;
   if (availability === 'disabled' || availability === 'signin' || availability === 'access' || availability === 'unavailable') {
     return { kind: 'blocked' };
   }
   if (quota?.status !== 'success') return { kind: 'unknown' };
-  const row = freshRows(quota).find((item) => item.label === window);
+  // As it can be spent: a model's window behind an empty week is as good as empty, so it goes last.
+  const row = usableRow(provider, freshRows(quota), window);
   if (!row || row.remainingPercent === null) return { kind: 'unknown' };
   if (row.remainingPercent < ROUTING_LOW_PERCENT) return { kind: 'low', percent: row.remainingPercent };
   if (row.resetAtMs === undefined) return { kind: 'unknown' };
@@ -112,6 +114,7 @@ export function routingPlan(
   nowMs: number,
   reserves: ReadonlyMap<string, AccountReserve> = new Map(),
   lapsingFirst = false,
+  provider?: QuotaProvider,
 ): RoutingPlan | null {
   if (!window) return null;
   const durationMs = windowDurationMs(window);
@@ -123,12 +126,12 @@ export function routingPlan(
       name: candidate.name,
       fileName: fileName(candidate.file),
       current: parseAuthFilePriority(candidate.file.priority) ?? 0,
-      reason: reasonFor(candidate, window, nowMs),
+      reason: reasonFor(candidate, window, nowMs, provider),
       ...(reserve ? { reserve } : {}),
     };
   });
   type Soonest = (typeof entries)[number] & { reason: Extract<RoutingReason, { kind: 'soonest' }> };
-  const holders = aheadOfLapse(entries, candidates, window, durationMs, nowMs);
+  const holders = aheadOfLapse(entries, candidates, window, durationMs, nowMs, provider);
   const hints = new Map<string, number>();
   entries.forEach((entry) => {
     const holder = holders.get(entry.key);
@@ -166,12 +169,14 @@ function aheadOfLapse(
   window: string,
   durationMs: number,
   nowMs: number,
+  provider?: QuotaProvider,
 ): Map<string, LapsingHolder> {
   const ahead = new Map<string, LapsingHolder>();
   const readings = entries.flatMap((entry, index) => {
     const quota = candidates[index]?.quota;
     if ((entry.reason.kind !== 'soonest' && entry.reason.kind !== 'low') || quota?.status !== 'success') return [];
-    const row = freshRows(quota).find((item) => item.label === window);
+    const reading = usableReading(provider, freshRows(quota), window);
+    const row = reading?.row;
     if (!row || row.remainingPercent === null || row.resetAtMs === undefined) return [];
     const windowMs = rowWindowMs(row) ?? durationMs;
     const elapsedMs = Math.max(MIN_ELAPSED * windowMs, Math.min(windowMs, windowMs - (row.resetAtMs - nowMs)));
@@ -182,7 +187,7 @@ function aheadOfLapse(
       // Nearly out, it goes last in its usual place.
       usualDueMs: entry.reason.kind === 'soonest' ? row.resetAtMs : Number.POSITIVE_INFINITY,
       perMs: (100 - row.remainingPercent) / elapsedMs,
-      lapseMs: firstLapseMs(creditLots(quota, window), nowMs),
+      lapseMs: firstLapseMs(creditLots(quota, window, widerTie(reading)), nowMs),
     }];
   });
   const perMs = readings.reduce((total, item) => total + item.perMs, 0);
@@ -237,7 +242,7 @@ export function providerRoutingPlans(
   return providerLimits(files, quotas, profiles, prefs, nowMs, order).flatMap(({ provider, headline }) => {
     const window = headline.label;
     const providerFiles = sortByOrder(files.filter((file) => providerForFile(file) === provider), order[provider], quotaKey);
-    const plan = routingPlan(routingCandidates(providerFiles, quotas, profiles), window, nowMs, reserves(provider, providerFiles), lapsingFirst);
+    const plan = routingPlan(routingCandidates(providerFiles, quotas, profiles), window, nowMs, reserves(provider, providerFiles), lapsingFirst, provider);
     return plan && window ? [{ provider, window, plan }] : [];
   });
 }

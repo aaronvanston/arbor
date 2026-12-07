@@ -49,7 +49,7 @@ export function providerLimits(
     const labels = windowLabels(accounts);
     const hiddenLabels = prefs.hidden[provider] ?? [];
     const label = resolveHeadlineWindow(provider, labels.filter((item) => !hiddenLabels.includes(item)), prefs.headline[provider]);
-    const headline = buildHeadline(accounts, label);
+    const headline = buildHeadline(accounts, label, [], provider);
     return [{
       provider,
       headline,
