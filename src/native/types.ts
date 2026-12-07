@@ -394,7 +394,7 @@ export type ArchiveExportRequest = {
 /**
  * Where a Claude Code home stands with trimming on.
  */
-export type ArchiveHomeTrim = { "kind": "trimmed", days: number, } | { "kind": "waiting", unkept: number, } | { "kind": "unconfirmed" } | { "kind": "byHand", days: number, };
+export type ArchiveHomeTrim = { "kind": "trimmed", days: number, } | { "kind": "waiting", unkept: number, } | { "kind": "unconfirmed" } | { "kind": "byHand", days: number, } | { "kind": "trimming", days: number, } | { "kind": "notManaged", policy: boolean, };
 
 /**
  * An old backup taken in, or being taken in. Its homes are kept like a live home's, filed under

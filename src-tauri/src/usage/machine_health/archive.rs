@@ -473,9 +473,9 @@ fn totals(db: &Connection) -> Result<Totals, String> {
     })
 }
 
-fn sources(db: &Connection, settings: &Settings) -> Result<Vec<SourceStatus>, String> {
+fn sources(db: &Connection, settings: &Settings, writable: &trim::Writable) -> Result<Vec<SourceStatus>, String> {
     let standings: HashMap<i64, trim::HomeTrim> =
-        trim_plans(db, settings, index::now_ms())?.into_iter().filter_map(|(home, standing, _)| Some((home.source_id, standing?))).collect();
+        trim_plans(db, settings, index::now_ms(), writable)?.into_iter().filter_map(|(home, standing, _)| Some((home.source_id, standing?))).collect();
     let mut statement = db
         .prepare(
             "SELECT s.machine, s.label, s.agent, s.retention_days,
@@ -536,7 +536,8 @@ fn saw_main(db: &Connection, store: &Store, at: i64) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-fn status_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>) -> Result<ArchiveStatus, String> {
+/// `writable` is the Claude Code homes Arbor may trim (`trim_writable`), for their standings.
+fn status_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>, writable: &trim::Writable) -> Result<ArchiveStatus, String> {
     let settings = settings(db)?;
     let archive_id = index::get_meta(db, "archiveId")?;
     let last_seen_at = main_last_seen(db)?;
@@ -576,7 +577,7 @@ fn status_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>) -> Re
         state,
         archive_id,
         main,
-        sources: sources(db, &settings)?,
+        sources: sources(db, &settings, writable)?,
         machines: machine_runs(db)?
             .into_iter()
             .map(|run| MachineRun { retry_at: runtime.waiting(&run.machine, index::now_ms()).map(|retry| retry.at), ..run })
@@ -640,11 +641,13 @@ async fn current_status(app: &tauri::AppHandle) -> Result<ArchiveStatus, String>
         let runtime = state.runtime();
         (runtime.running, runtime.last_pass_at, runtime.next_pass_at, runtime.last_complete, runtime.last_error.clone(), runtime.failing_since, runtime.retries.clone())
     };
+    let app = app.clone();
     blocking(move || {
         let dir = index_dir()?;
         let db = open_index(&dir)?;
         let runtime = Runtime { running, last_pass_at, next_pass_at, last_complete, last_error, failing_since, retries };
-        status_from(&db, &runtime, device(&dir))
+        let writable = trim_writable(&app, trim::machines(&db)?);
+        status_from(&db, &runtime, device(&dir), &writable)
     })
     .await
 }
@@ -1380,8 +1383,22 @@ fn other_machines_listed(app: &tauri::AppHandle, settings: &Settings, waiting: &
     receiver
 }
 
+/// What Sync's last scans let Arbor trim on each of `machines`: the Claude Code homes it lists there, unless a managed
+/// policy sets cleanupPeriodDays. `apply_trim` writes only to these, and the standings say so.
+fn trim_writable(app: &tauri::AppHandle, machines: Vec<String>) -> trim::Writable {
+    let state = app.state::<MachineHealthState>();
+    let inner = state.lock();
+    trim::Writable::new(machines.into_iter().filter_map(|machine| {
+        let (_, setup) = super::setup::covered_machine(&inner, &machine).ok()?;
+        let homes = setup.leave_to_policy(&machine, super::setup::ItemKind::Setting, &["cleanupPeriodDays"]).is_ok().then(|| {
+            setup.agent_homes().into_iter().filter(|(agent, _)| *agent == super::setup::HomeAgent::Claude).map(|(_, path)| path.to_string()).collect()
+        });
+        Some((machine, homes))
+    }))
+}
+
 /// Each Claude Code home's standing with trimming, and what to write there (`trim::plan`).
-fn trim_plans(db: &Connection, settings: &Settings, now: i64) -> Result<Vec<(trim::Home, Option<trim::HomeTrim>, Option<trim::Want>)>, String> {
+fn trim_plans(db: &Connection, settings: &Settings, now: i64, writable: &trim::Writable) -> Result<Vec<(trim::Home, Option<trim::HomeTrim>, Option<trim::Want>)>, String> {
     // With no archive there's nothing to vouch for a home, so trimming is off and Arbor's own are put back.
     let days = settings.trim_days.filter(|_| settings.root.is_some());
     let this = index::get_meta(db, "thisMachine")?.unwrap_or_default();
@@ -1401,7 +1418,7 @@ fn trim_plans(db: &Connection, settings: &Settings, now: i64) -> Result<Vec<(tri
             Some(days) if kept.confirmed && home.managed() => trim::unkept_before(db, home.source_id, trim::must_be_kept_before(days, now))?,
             _ => 0,
         };
-        let (standing, want) = trim::plan(&home, days, kept, unkept);
+        let (standing, want) = trim::plan(&home, days, kept, unkept, writable.access(&home));
         plans.push((home, standing, want));
     }
     Ok(plans)
@@ -1434,10 +1451,12 @@ fn trim_edit(content: Option<&str>, want: trim::Want, trimmed: Option<u32>) -> R
 /// tried again after a rest.
 async fn apply_trim(app: &tauri::AppHandle) {
     let _one = TRIMMING.lock().await;
-    let plans = blocking(|| {
+    let scans = app.clone();
+    let plans = blocking(move || {
         let db = open_index(&index_dir()?)?;
         let settings = settings(&db)?;
-        trim_plans(&db, &settings, index::now_ms())
+        let writable = trim_writable(&scans, trim::machines(&db)?);
+        trim_plans(&db, &settings, index::now_ms(), &writable)
     })
     .await;
     let plans = match plans {
@@ -1674,31 +1693,31 @@ mod tests {
         let base = temp_dir("archive-status");
         let dir = base.join("app/session-archive");
         let db = open_index(&dir).unwrap();
-        let off = status_from(&db, &Runtime::default(), None).unwrap();
+        let off = status_from(&db, &Runtime::default(), None, &trim::Writable::default()).unwrap();
         assert_eq!((off.state, off.main.is_none()), (ArchiveCondition::Off, true));
         let root = base.join("drive/archive.noindex");
         fs::create_dir_all(root.parent().unwrap()).unwrap();
         create_in(&dir, &root, "mini", None).unwrap();
-        let catching_up = status_from(&db, &Runtime::default(), None).unwrap();
+        let catching_up = status_from(&db, &Runtime::default(), None, &trim::Writable::default()).unwrap();
         assert_eq!(catching_up.state, ArchiveCondition::CatchingUp);
         assert!(catching_up.main.as_ref().unwrap().connected);
-        let ok = status_from(&db, &Runtime { last_complete: true, ..Runtime::default() }, None).unwrap();
+        let ok = status_from(&db, &Runtime { last_complete: true, ..Runtime::default() }, None, &trim::Writable::default()).unwrap();
         assert_eq!(ok.state, ArchiveCondition::Ok);
         assert!(!ok.warnings.contains(&"own-disk"));
         // Put on this Mac's own disk on purpose, it keeps working and says so.
         let mut own = settings(&db).unwrap();
         own.own_disk = true;
         save_settings(&db, &own).unwrap();
-        let on_own_disk = status_from(&db, &Runtime { last_complete: true, ..Runtime::default() }, device(&dir)).unwrap();
+        let on_own_disk = status_from(&db, &Runtime { last_complete: true, ..Runtime::default() }, device(&dir), &trim::Writable::default()).unwrap();
         assert_eq!((on_own_disk.state, on_own_disk.warnings.contains(&"own-disk")), (ArchiveCondition::Ok, true));
         own.own_disk = false;
         save_settings(&db, &own).unwrap();
-        let failing = status_from(&db, &Runtime { last_complete: true, last_error: Some("x".into()), ..Runtime::default() }, None).unwrap();
+        let failing = status_from(&db, &Runtime { last_complete: true, last_error: Some("x".into()), ..Runtime::default() }, None, &trim::Writable::default()).unwrap();
         assert_eq!(failing.state, ArchiveCondition::Error);
         let mut paused = settings(&db).unwrap();
         paused.paused = true;
         save_settings(&db, &paused).unwrap();
-        assert_eq!(status_from(&db, &Runtime::default(), None).unwrap().state, ArchiveCondition::Paused);
+        assert_eq!(status_from(&db, &Runtime::default(), None, &trim::Writable::default()).unwrap().state, ArchiveCondition::Paused);
         paused.paused = false;
         save_settings(&db, &paused).unwrap();
         // A pass that reaches the store notes when, so a missing drive can say how long it's been away.
@@ -1707,7 +1726,7 @@ mod tests {
         saw_main(&db, &store, registered + 60_000).unwrap();
         drop(store);
         fs::rename(&root, base.join("drive/elsewhere")).unwrap();
-        let missing = status_from(&db, &Runtime::default(), None).unwrap();
+        let missing = status_from(&db, &Runtime::default(), None, &trim::Writable::default()).unwrap();
         assert_eq!(missing.state, ArchiveCondition::MainMissing);
         let main = missing.main.unwrap();
         assert!(!main.connected);
@@ -1744,7 +1763,7 @@ mod tests {
         assert_eq!(tried, [("air".to_string(), Some("ssh: connect to host air port 22: Operation timed out".to_string())), ("cedar".to_string(), None)]);
         journal::flush(&fixture.db, &fixture.places.store).unwrap();
 
-        let status = status_from(&fixture.db, &Runtime::default(), None).unwrap();
+        let status = status_from(&fixture.db, &Runtime::default(), None, &trim::Writable::default()).unwrap();
         let machines: Vec<(&str, bool, Option<&str>, bool)> = status.machines.iter().map(|run| (run.machine.as_str(), run.complete, run.error.as_deref(), run.last_ok_at.is_some())).collect();
         assert_eq!(machines, [("air", false, Some("ssh: connect to host air port 22: Operation timed out"), false), ("cedar", true, None, true)]);
         let cedar: Vec<(&str, &str, u64)> = status.sources.iter().map(|source| (source.machine.as_str(), source.label.as_str(), source.kept)).collect();

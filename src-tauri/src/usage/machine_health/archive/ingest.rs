@@ -904,7 +904,7 @@ pub(crate) mod tests {
         let ids: Vec<i64> = fixture.db.prepare("SELECT version_id FROM versions").unwrap().query_map([], |row| row.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(ids.len(), 3);
         // Nor in what the archive's commands send the page.
-        let status = super::super::status_from(&fixture.db, &super::super::Runtime::default(), None).unwrap();
+        let status = super::super::status_from(&fixture.db, &super::super::Runtime::default(), None, &super::super::trim::Writable::default()).unwrap();
         let folder = super::super::store::check_folder(fixture.places.store.root(), None);
         for json in [serde_json::to_string(&status).unwrap(), serde_json::to_string(&folder).unwrap()] {
             assert!(!json.contains(SECRET_TEXT));

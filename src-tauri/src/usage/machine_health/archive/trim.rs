@@ -12,6 +12,8 @@
 //! Arbor last set there (`sources.trim_days`). A home set to its own number by hand is left as it is, and said so.
 //! Turning trimming off puts each home Arbor trimmed back to keeping everything.
 
+use std::collections::{HashMap, HashSet};
+
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use ts_rs::TS;
@@ -44,6 +46,43 @@ pub(crate) enum HomeTrim {
     Unconfirmed,
     /// It sets its own days, which Arbor leaves alone.
     ByHand { days: u32 },
+    /// The archive holds every session old enough to go, and Arbor is setting it to these days; its listing doesn't
+    /// say so yet.
+    Trimming { days: u32 },
+    /// Arbor may not change it, so its own setting stands: Sync doesn't list the home, or a managed policy sets the
+    /// days (`policy`).
+    NotManaged { policy: bool },
+}
+
+/// Whether Arbor may set a home's cleanupPeriodDays, as Sync's last scan of its machine found it. `apply_trim` writes
+/// only where it may, so a home's standing has to say when it can't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Access {
+    /// Sync covers the machine and lists the home as Claude Code's.
+    Writable,
+    /// A managed settings policy on the machine sets cleanupPeriodDays.
+    Policy,
+    /// Sync doesn't cover the machine or doesn't list the home.
+    Unlisted,
+}
+
+/// The Claude Code homes Arbor may write to, by machine: None where a managed policy sets cleanupPeriodDays. A machine
+/// that's missing is one Sync doesn't cover.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Writable(HashMap<String, Option<HashSet<String>>>);
+
+impl Writable {
+    pub(crate) fn new(machines: impl IntoIterator<Item = (String, Option<HashSet<String>>)>) -> Self {
+        Self(machines.into_iter().collect())
+    }
+
+    pub(crate) fn access(&self, home: &Home) -> Access {
+        match self.0.get(&home.machine) {
+            Some(None) => Access::Policy,
+            Some(Some(homes)) if homes.contains(&home.label) => Access::Writable,
+            _ => Access::Unlisted,
+        }
+    }
 }
 
 /// What Arbor writes to a home's cleanupPeriodDays.
@@ -92,15 +131,20 @@ pub(crate) struct MachineKept {
 }
 
 /// A home's standing and what, if anything, to write there. `trim_days` is the setting, None when it's off;
-/// `unkept` is how many of its files old enough to matter aren't safely kept.
-pub(crate) fn plan(home: &Home, trim_days: Option<u32>, kept: MachineKept, unkept: u64) -> (Option<HomeTrim>, Option<Want>) {
+/// `unkept` is how many of its files old enough to matter aren't safely kept; `access` is whether Arbor may write
+/// there at all.
+pub(crate) fn plan(home: &Home, trim_days: Option<u32>, kept: MachineKept, unkept: u64, access: Access) -> (Option<HomeTrim>, Option<Want>) {
     let ours = home.trimmed.is_some() && home.retention == home.trimmed;
+    let writable = access == Access::Writable;
     let Some(days) = trim_days else {
         // Off: what Arbor trimmed goes back to keeping everything.
-        return (None, (ours && kept.reachable).then_some(Want::Keep));
+        return (None, (ours && kept.reachable && writable).then_some(Want::Keep));
     };
     if !home.managed() {
         return (home.retention.map(|days| HomeTrim::ByHand { days }), None);
+    }
+    if !writable {
+        return (Some(HomeTrim::NotManaged { policy: access == Access::Policy }), None);
     }
     // A home that would delete sessions now (Claude Code's own 30 days when it says nothing, or Arbor's days) is set
     // back to keeping everything while the archive can't vouch for it.
@@ -111,7 +155,19 @@ pub(crate) fn plan(home: &Home, trim_days: Option<u32>, kept: MachineKept, unkep
     if unkept > 0 {
         return (Some(HomeTrim::Waiting { unkept }), deletes.then_some(Want::Keep));
     }
-    (Some(HomeTrim::Trimmed { days }), (home.retention != Some(days)).then_some(Want::Trim(days)))
+    // Trimmed only once the listing reads the days Arbor set; a managed home with those days can only have had them
+    // from Arbor.
+    if home.retention == Some(days) {
+        return (Some(HomeTrim::Trimmed { days }), None);
+    }
+    (Some(HomeTrim::Trimming { days }), Some(Want::Trim(days)))
+}
+
+/// The machines with a Claude Code home the archive lists.
+pub(crate) fn machines(db: &Connection) -> Result<Vec<String>, String> {
+    let mut statement = db.prepare("SELECT DISTINCT machine FROM sources WHERE kind = 'home' AND agent = 'claude'").map_err(db_error)?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0)).map_err(db_error)?;
+    rows.collect::<Result<_, _>>().map_err(db_error)
 }
 
 fn db_error(error: rusqlite::Error) -> String {
@@ -188,6 +244,7 @@ mod tests {
     const SECRET: &str = "sk-trim-SECRET-do-not-leak";
     const DAY: i64 = DAY_MS;
     const OK: MachineKept = MachineKept { confirmed: true, reachable: true };
+    const W: Access = Access::Writable;
 
     fn home(retention: Option<u32>, trimmed: Option<u32>) -> Home {
         Home { source_id: 1, machine: "cam-mbp".into(), label: "~/.claude".into(), retention, trimmed }
@@ -195,41 +252,66 @@ mod tests {
 
     #[test]
     fn a_home_is_trimmed_only_once_everything_old_enough_to_go_is_kept() {
-        // Keeping everything, all kept: trimmed to the setting.
-        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 0), (Some(HomeTrim::Trimmed { days: 30 }), Some(Want::Trim(30))));
+        // Keeping everything, all kept: set to the setting, and trimmed once the listing reads it.
+        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 0, W), (Some(HomeTrim::Trimming { days: 30 }), Some(Want::Trim(30))));
         // Saying nothing, Claude Code's own 30 days: Arbor says the days itself.
-        assert_eq!(plan(&home(None, None), Some(30), OK, 0).1, Some(Want::Trim(30)));
+        assert_eq!(plan(&home(None, None), Some(30), OK, 0, W).1, Some(Want::Trim(30)));
         // Already trimmed: nothing to write.
-        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), OK, 0), (Some(HomeTrim::Trimmed { days: 30 }), None));
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), OK, 0, W), (Some(HomeTrim::Trimmed { days: 30 }), None));
         // A new setting moves a home Arbor trimmed.
-        assert_eq!(plan(&home(Some(30), Some(30)), Some(60), OK, 0).1, Some(Want::Trim(60)));
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(60), OK, 0, W).1, Some(Want::Trim(60)));
     }
 
     #[test]
     fn a_home_keeps_everything_while_the_archive_cant_vouch_for_it() {
         // Files old enough to go aren't kept yet: a trimmed home goes back to keeping everything, one keeping stays.
-        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), OK, 3), (Some(HomeTrim::Waiting { unkept: 3 }), Some(Want::Keep)));
-        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 3), (Some(HomeTrim::Waiting { unkept: 3 }), None));
-        assert_eq!(plan(&home(None, None), Some(30), OK, 3).1, Some(Want::Keep), "Claude Code's own 30 days would delete them");
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), OK, 3, W), (Some(HomeTrim::Waiting { unkept: 3 }), Some(Want::Keep)));
+        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 3, W), (Some(HomeTrim::Waiting { unkept: 3 }), None));
+        assert_eq!(plan(&home(None, None), Some(30), OK, 3, W).1, Some(Want::Keep), "Claude Code's own 30 days would delete them");
         // A machine whose last pass is old or failed, or that's left out, isn't confirmed.
         let stale = MachineKept { confirmed: false, reachable: true };
-        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), stale, 0), (Some(HomeTrim::Unconfirmed), Some(Want::Keep)));
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), stale, 0, W), (Some(HomeTrim::Unconfirmed), Some(Want::Keep)));
         // One that can't be reached can't be written to.
         let away = MachineKept { confirmed: false, reachable: false };
-        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), away, 0), (Some(HomeTrim::Unconfirmed), None));
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), away, 0, W), (Some(HomeTrim::Unconfirmed), None));
     }
 
     #[test]
     fn a_home_set_by_hand_is_left_alone_and_turning_trimming_off_undoes_only_arbors() {
-        assert_eq!(plan(&home(Some(90), None), Some(30), OK, 0), (Some(HomeTrim::ByHand { days: 90 }), None));
+        assert_eq!(plan(&home(Some(90), None), Some(30), OK, 0, W), (Some(HomeTrim::ByHand { days: 90 }), None));
         // Arbor trimmed it to 30, then someone set 45: theirs now.
-        assert_eq!(plan(&home(Some(45), Some(30)), Some(30), OK, 0), (Some(HomeTrim::ByHand { days: 45 }), None));
+        assert_eq!(plan(&home(Some(45), Some(30)), Some(30), OK, 0, W), (Some(HomeTrim::ByHand { days: 45 }), None));
         // Off: Arbor's own goes back to keeping everything; nothing else is touched or said.
-        assert_eq!(plan(&home(Some(30), Some(30)), None, OK, 0), (None, Some(Want::Keep)));
-        assert_eq!(plan(&home(Some(36_500), None), None, OK, 0), (None, None));
-        assert_eq!(plan(&home(Some(90), None), None, OK, 0), (None, None));
-        assert_eq!(plan(&home(None, None), None, OK, 0), (None, None));
-        assert_eq!(plan(&home(Some(30), Some(30)), None, MachineKept { confirmed: false, reachable: false }, 0), (None, None));
+        assert_eq!(plan(&home(Some(30), Some(30)), None, OK, 0, W), (None, Some(Want::Keep)));
+        assert_eq!(plan(&home(Some(36_500), None), None, OK, 0, W), (None, None));
+        assert_eq!(plan(&home(Some(90), None), None, OK, 0, W), (None, None));
+        assert_eq!(plan(&home(None, None), None, OK, 0, W), (None, None));
+        assert_eq!(plan(&home(Some(30), Some(30)), None, MachineKept { confirmed: false, reachable: false }, 0, W), (None, None));
+    }
+
+    #[test]
+    fn a_home_arbor_may_not_write_to_is_never_called_trimmed() {
+        // The archive vouches for both, but Sync doesn't list one and a policy sets the other's days: their own
+        // settings stand, and nothing is written.
+        let unlisted = (Some(HomeTrim::NotManaged { policy: false }), None);
+        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 0, Access::Unlisted), unlisted);
+        assert_eq!(plan(&home(None, None), Some(30), OK, 0, Access::Unlisted), unlisted);
+        assert_eq!(plan(&home(Some(36_500), None), Some(30), OK, 0, Access::Policy), (Some(HomeTrim::NotManaged { policy: true }), None));
+        // Not vouched for either: still Arbor's to leave alone, not to set back.
+        assert_eq!(plan(&home(Some(30), Some(30)), Some(30), OK, 3, Access::Unlisted), unlisted);
+        // Days set by hand say so, whoever may write there; and turning trimming off writes nothing there.
+        assert_eq!(plan(&home(Some(90), None), Some(30), OK, 0, Access::Unlisted), (Some(HomeTrim::ByHand { days: 90 }), None));
+        assert_eq!(plan(&home(Some(30), Some(30)), None, OK, 0, Access::Unlisted), (None, None));
+    }
+
+    #[test]
+    fn sync_says_which_homes_arbor_may_write_to() {
+        let writable = Writable::new([("cam-mbp".to_string(), Some(HashSet::from(["~/.claude".to_string()]))), ("cedar-02".to_string(), None)]);
+        let at = |machine: &str, label: &str| Home { machine: machine.into(), label: label.into(), ..home(None, None) };
+        assert_eq!(writable.access(&at("cam-mbp", "~/.claude")), Access::Writable);
+        assert_eq!(writable.access(&at("cam-mbp", "~/.agent-app/homes/claude-other")), Access::Unlisted);
+        assert_eq!(writable.access(&at("cedar-02", "~/.claude")), Access::Policy);
+        assert_eq!(writable.access(&at("ci-01", "~/.claude")), Access::Unlisted);
     }
 
     #[test]

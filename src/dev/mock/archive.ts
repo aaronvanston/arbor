@@ -39,7 +39,13 @@ const archiveTrimScenario = params.get('archiveTrim');
 
 /** Where each Claude Code home stands under `?archiveTrim=on` with `days`, or as trimming being off leaves it. */
 function withTrim(sources: ArchiveSource[], days: number | null): ArchiveSource[] {
-  return sources.map((source) => {
+  // Two more homes on cam-mbp: one whose days Arbor has just set, and one Sync doesn't list, which Arbor can't change.
+  const more: ArchiveSource[] = days === null ? [] : [
+    { machine: 'cam-mbp', label: '~/.agent-app/homes/claude-review', agent: 'claude', files: 64, kept: 64, gone: 0, retentionDays: 36_500, trim: { kind: 'trimming', days } },
+    { machine: 'cam-mbp', label: '~/.agent-app/homes/claude-scratch', agent: 'claude', files: 40, kept: 40, gone: 0, retentionDays: 36_500, trim: { kind: 'notManaged', policy: false } },
+  ];
+  return [...sources, ...more].map((source) => {
+    if (source.trim?.kind === 'trimming' || source.trim?.kind === 'notManaged') return source;
     if (source.agent !== 'claude') return source;
     if (days === null) return { ...source, trim: null, retentionDays: source.retentionDays === 90 ? 90 : source.retentionDays === null ? null : 36_500 };
     if (source.label === '~/Library/Application Support/AcmeCode/claude') return { ...source, retentionDays: 90, trim: { kind: 'byHand', days: 90 } };
