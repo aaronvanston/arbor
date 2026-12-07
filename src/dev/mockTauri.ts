@@ -90,7 +90,7 @@
  * or `?quota=error` to have one Claude and one Codex account fail to read their limits;
  * `?plan=free` for one Claude and one Codex account whose billing was paused, so their providers have them on the free
  * plan: Claude refuses the limits read, and Accounts says neither has a paid plan and offers to shelve them;
- * `?plan=shelved` for the same two already turned off, so Limits folds them to one shelved line that says why;
+ * `?plan=shelved` for the same two already turned off, so Limits lists them last under a line that says why;
  * `?caps=new` to have Claude report caps Arbor has no fixed label for (a 7-day Omelette window, a Haiku weekly limit);
  * `?pace=ahead` to have the Claude Fable and Codex weekly limits spent well ahead of an even pace;
  * `?forecast=dry` for limit history that spent every past week to nothing early, so the forecast on Accounts › Limits

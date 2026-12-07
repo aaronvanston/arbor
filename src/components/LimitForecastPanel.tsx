@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from 'react';
+import { useMemo, type ReactNode } from 'react';
 import { useAppPreferences } from '../appPreferences';
 import type { OutOfPool } from '../services/accountShelf';
 import { useI18n } from '../i18n';
@@ -17,7 +17,7 @@ import { SettingsBlock } from './layout/settings';
 import { formatPoolAmount, formatPoolPercent, LimitForecastChart, type ForecastTab } from './LimitForecastChart';
 import { Button } from './ui/button';
 import {
-  ArrowRight, ChevronDown, ChevronRight, History, MoreHorizontal, PauseCircle, RotateCcw, Settings2, TriangleAlert,
+  History, MoreHorizontal, PauseCircle, RotateCcw, Settings2, TriangleAlert,
 } from './ui/icons';
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from './ui/menu';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from './ui/select';
@@ -279,7 +279,7 @@ function Legend({ tab, marks, capacityChanged }: { tab: ForecastTab; marks: Rese
 
 /**
  * What to do next, in a line: the reset to use when the pool runs dry, a pace that would last, or that nothing is
- * needed. The rest of the forecast's advice, and what it's based on when that isn't the usual, folds under "more".
+ * needed. The rest of the forecast's advice, and what it's based on when that isn't the usual, follow in smaller lines.
  */
 function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
   forecast: Forecast;
@@ -290,7 +290,6 @@ function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
   onReset?: (key: string, reset?: ClaudeResetKind) => void;
 }) {
   const { t } = useI18n();
-  const [open, setOpen] = useState(false);
   const { advice, burn } = forecast;
   const claims = advice.filter((item): item is Extract<Advice, { kind: 'claim' }> => item.kind === 'claim').sort((a, b) => a.atMs - b.atMs);
   const firstClaim = claims[0];
@@ -307,7 +306,6 @@ function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
       : burn.basis === 'window' ? t('forecast.basis.window')
         : burn.fellBack ? t('forecast.basis.fellBack') : null;
   const line = (item: Advice) => adviceLine(t, item, when, advice.some((other) => other.kind === 'claim'));
-  const more = rest.length + (basis ? 1 : 0);
   return (
     <section className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5" aria-label={t('forecast.next.title')}>
       {primary.length ? (
@@ -316,7 +314,7 @@ function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
             const due = item.kind === 'claim' && item.atMs - nowMs <= CLAIM_DUE_MS;
             return (
               <li key={`${item.kind}-${index}`} className="flex items-start gap-2">
-                <ArrowRight className={cn('mt-0.5 size-4 shrink-0', item.kind === 'lasts' ? 'text-success-foreground' : 'text-warning-foreground')} aria-hidden="true" />
+                <span className={cn('mt-[0.4375rem] size-1.5 shrink-0 rounded-full', dotOf(item))} aria-hidden="true" />
                 <span className="min-w-0 flex-1">
                   {item.kind === 'claim' && !due ? <span className="font-medium">{t('forecast.next.wait')} </span> : null}
                   {line(item)}
@@ -332,34 +330,21 @@ function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
           })}
         </ul>
       ) : null}
-      {more ? (
-        <>
-          <button
-            type="button"
-            className="-mx-1 inline-flex w-fit items-center gap-1 rounded-md px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-            aria-expanded={open}
-            onClick={() => setOpen(!open)}
-          >
-            {open ? <ChevronDown className="size-3.5" aria-hidden="true" /> : <ChevronRight className="size-3.5" aria-hidden="true" />}
-            {t(more === 1 ? 'forecast.next.more.one' : 'forecast.next.more.other', { count: more })}
-          </button>
-          {open ? (
-            <ul className="flex flex-col gap-1.5 ps-5 text-xs text-muted-foreground">
-              {rest.map((item, index) => (
-                <li key={`${item.kind}-${index}`} className="flex items-start gap-2">
-                  <span className={cn('mt-1.5 size-1.5 shrink-0 rounded-full', dotOf(item))} aria-hidden="true" />
-                  <span className="min-w-0 flex-1">{line(item)}</span>
-                </li>
-              ))}
-              {basis ? (
-                <li className="flex items-start gap-2">
-                  <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-muted-foreground" aria-hidden="true" />
-                  <span className="min-w-0 flex-1">{basis}</span>
-                </li>
-              ) : null}
-            </ul>
+      {rest.length || basis ? (
+        <ul className="flex flex-col gap-1.5 text-xs text-muted-foreground">
+          {rest.map((item, index) => (
+            <li key={`${item.kind}-${index}`} className="flex items-start gap-2">
+              <span className={cn('mt-1.5 size-1.5 shrink-0 rounded-full', dotOf(item))} aria-hidden="true" />
+              <span className="min-w-0 flex-1">{line(item)}</span>
+            </li>
+          ))}
+          {basis ? (
+            <li className="flex items-start gap-2">
+              <span className="mt-1.5 size-1.5 shrink-0 rounded-full bg-muted-foreground" aria-hidden="true" />
+              <span className="min-w-0 flex-1">{basis}</span>
+            </li>
           ) : null}
-        </>
+        </ul>
       ) : null}
     </section>
   );

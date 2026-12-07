@@ -413,8 +413,6 @@ export const en = {
   'forecast.basis.fellBack': 'The weekly pattern needs a week of history. Until then the forecast uses the recent average.',
   'forecast.next.title': 'Next step',
   'forecast.next.wait': 'Nothing to do yet.',
-  'forecast.next.more.one': '{count} more note',
-  'forecast.next.more.other': '{count} more notes',
   'forecast.advice.claim': 'Use the reset on {name} when every account is out, around {time}.',
   'forecast.advice.claimKind': 'Use a {reset} on {name} when every account is out, around {time}.',
   'forecast.advice.claimBeforeLapse': 'Use the reset on {name} around {time}, before it lapses.',

@@ -1,5 +1,5 @@
 import { lazy, useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-import { AlertCircle, ArrowUpDown, ArrowUpRight, Check, ChevronDown, ChevronRight, FolderOpen, GripVertical, Import, KeyRound, Layers, MoreHorizontal, PauseCircle, Pencil, Play, Plus, PowerOff, SlidersHorizontal, RotateCcw, TriangleAlert } from '../components/ui/icons';
+import { AlertCircle, ArrowUpDown, ArrowUpRight, Check, FolderOpen, GripVertical, Import, KeyRound, Layers, MoreHorizontal, PauseCircle, Pencil, Play, Plus, PowerOff, SlidersHorizontal, RotateCcw, TriangleAlert } from '../components/ui/icons';
 import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent, type Modifier } from '@dnd-kit/core';
 import { SortableContext, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
@@ -663,9 +663,8 @@ function PausedBlock({ items, columns, reserves, failures, flash, availabilityOf
 }
 
 /**
- * Shelved accounts, turned off by hand: out of the proxy, the totals and the forecast, so folded to one line that says
- * how many and why. Open, each has Enable up front and the rest of what it takes in its ⋯ menu. An account the
- * palette asks for opens it.
+ * Shelved accounts, turned off by hand: out of the proxy, the totals and the forecast, so listed last under a line
+ * that says how many and why. Each has Enable up front and the rest of what it takes in its ⋯ menu.
  */
 function OffBlock({ items, columns, availabilityOf, commands, flash, onEdit }: {
   items: Off[];
@@ -679,27 +678,18 @@ function OffBlock({ items, columns, availabilityOf, commands, flash, onEdit }: {
 }) {
   const { t } = useI18n();
   const now = useQuotaClock();
-  const [opened, setOpened] = useState(false);
-  const open = opened || items.some((item) => item.key === flash);
   const free = items.filter((item) => shelfReason(providerForFile(item.file), item.quota.plan) === 'freePlan').length;
   return (
     <SettingsBlock className="flex flex-col gap-3 py-3">
-      <button
-        type="button"
-        className="-mx-1 flex min-w-0 items-start gap-1.5 rounded-md px-1 text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        aria-expanded={open}
-        onClick={() => setOpened(!open)}
-      >
-        {open ? <ChevronDown className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" /> : <ChevronRight className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />}
-        <span className="flex min-w-0 flex-col gap-0.5">
-          <span className="inline-flex flex-wrap items-center gap-x-2 text-sm font-medium text-foreground">
-            {t(items.length === 1 ? 'accounts.shelved.title.one' : 'accounts.shelved.title.other', { count: items.length })}
-            {free ? <span className="text-xs font-normal text-muted-foreground">{t('accounts.shelved.freePlan', { count: free })}</span> : null}
-          </span>
-          <span className="text-xs text-muted-foreground">{t('accounts.shelved.description')}</span>
+      <div className="flex min-w-0 flex-col gap-0.5">
+        <span className="inline-flex flex-wrap items-center gap-x-2 text-sm font-medium text-foreground">
+          <PowerOff className="size-3.5 text-muted-foreground" aria-hidden="true" />
+          {t(items.length === 1 ? 'accounts.shelved.title.one' : 'accounts.shelved.title.other', { count: items.length })}
+          {free ? <span className="text-xs font-normal text-muted-foreground">{t('accounts.shelved.freePlan', { count: free })}</span> : null}
         </span>
-      </button>
-      {open ? <ul className="flex flex-col gap-3">
+        <span className="text-xs text-muted-foreground">{t('accounts.shelved.description')}</span>
+      </div>
+      <ul className="flex flex-col gap-3">
         {items.map((item) => {
           const availability = availabilityOf(item.file);
           return (
@@ -729,7 +719,7 @@ function OffBlock({ items, columns, availabilityOf, commands, flash, onEdit }: {
             </li>
           );
         })}
-      </ul> : null}
+      </ul>
     </SettingsBlock>
   );
 }
