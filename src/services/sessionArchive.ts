@@ -156,10 +156,11 @@ const CLAUDE_DEFAULT_RETENTION_DAYS = 30;
 
 /**
  * Days until Claude Code deletes a home's untouched sessions, when that's soon enough to matter. A home the archive's
- * trimming set only deletes what's kept, so it isn't one.
+ * trimming set, or is setting, only deletes what's kept, so it isn't one. One Arbor may not change goes by its own setting,
+ * so it's warned about like any other.
  */
 export function deletesAfterDays(source: ArchiveSource): number | null {
-  if (source.agent !== 'claude' || source.trim?.kind === 'trimmed') return null;
+  if (source.agent !== 'claude' || source.trim?.kind === 'trimmed' || source.trim?.kind === 'trimming') return null;
   const days = source.retentionDays ?? CLAUDE_DEFAULT_RETENTION_DAYS;
   return days < LONG_RETENTION_DAYS ? days : null;
 }
@@ -172,6 +173,8 @@ export function trimLine(trim: ArchiveHomeTrim | null, t: (key: MessageKey, vari
     case 'waiting': return { text: t(trim.unkept === 1 ? 'sessionArchive.trim.home.waiting.one' : 'sessionArchive.trim.home.waiting.other', { count: trim.unkept }), tone: 'muted' };
     case 'unconfirmed': return { text: t('sessionArchive.trim.home.unconfirmed'), tone: 'warning' };
     case 'byHand': return { text: t('sessionArchive.trim.home.byHand', { days: trim.days }), tone: 'muted' };
+    case 'trimming': return { text: t('sessionArchive.trim.home.trimming', { days: trim.days }), tone: 'muted' };
+    case 'notManaged': return { text: t(trim.policy ? 'sessionArchive.trim.home.notManagedPolicy' : 'sessionArchive.trim.home.notManaged'), tone: 'muted' };
   }
 }
 

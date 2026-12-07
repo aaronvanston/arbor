@@ -894,7 +894,7 @@ mod tests {
         let others_shown = preview(&fixture.db, &others, &listing(&others.new_roots()), vec!["mac".into()]).unwrap();
         add(&fixture.db, &others, "mac").unwrap();
         while run_imports(&fixture, 1 << 40) {}
-        let status = super::super::status_from(&fixture.db, &super::super::Runtime::default(), None).unwrap();
+        let status = super::super::status_from(&fixture.db, &super::super::Runtime::default(), None, &super::super::trim::Writable::default()).unwrap();
         let secret = SECRET_TEXT.as_bytes();
         let contains = |bytes: &[u8]| bytes.windows(secret.len()).any(|window| window == secret);
         assert_eq!(status.imports.len(), 2);

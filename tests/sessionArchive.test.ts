@@ -109,6 +109,16 @@ describe('the session archive', () => {
     expect(trimLine({ kind: 'byHand', days: 90 }, t)?.text).toBe('Set to 90 days by hand, so Arbor leaves it');
   });
 
+  it('says a home Arbor may not change isn’t managed, and still warns when its own setting deletes', () => {
+    expect(trimLine({ kind: 'notManaged', policy: false }, t)?.text).toBe('Not managed by Arbor: Sync doesn’t list this home, so its own setting stands');
+    expect(trimLine({ kind: 'notManaged', policy: true }, t)?.text).toBe('Not managed by Arbor: a managed settings policy sets its days');
+    expect(deletesAfterDays(source({ retentionDays: null, trim: { kind: 'notManaged', policy: false } }))).toBe(30);
+    expect(deletesAfterDays(source({ retentionDays: 36_500, trim: { kind: 'notManaged', policy: false } }))).toBeNull();
+    // Being set: the archive already holds what Claude Code would delete.
+    expect(trimLine({ kind: 'trimming', days: 30 }, t)?.text).toBe('Being trimmed to 30 days: every older session is archived');
+    expect(deletesAfterDays(source({ retentionDays: null, trim: { kind: 'trimming', days: 30 } }))).toBeNull();
+  });
+
   it('groups homes by machine in the order they came', () => {
     const groups = sourcesByMachine([source({ machine: 'mini', label: 'a' }), source({ machine: 'air', label: 'b' }), source({ machine: 'mini', label: 'c' })]);
     expect(groups.map((group) => [group.machine, group.sources.map((item) => item.label)])).toEqual([['mini', ['a', 'c']], ['air', ['b']]]);
