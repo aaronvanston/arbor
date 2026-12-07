@@ -1,16 +1,15 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type ReactNode } from 'react';
 import { useAppPreferences } from '../appPreferences';
 import type { OutOfPool } from '../services/accountShelf';
 import { useI18n } from '../i18n';
-import { formatDate, formatDuration, formatSoon, formatWhen } from '../lib/format';
+import { formatDateTime, formatDuration, formatNumber, formatWhen } from '../lib/format';
 import { cn } from '../lib/utils';
 import { partialHeadline, staleLimits, staleNoteKey, type Headline } from '../services/accountLimits';
-import { areaUnder, dayTicks, diamondPath, dryStretches, straightLine } from '../services/forecastChart';
+import { diamondPath } from '../services/forecastChart';
 import {
-  buildForecast, forecastAccounts, FORECAST_HORIZON_OPTIONS, type Advice, type Forecast, type ForecastAccount, type ResetMark, type Resting,
+  buildForecast, forecastAccounts, FORECAST_HORIZON_OPTIONS, type Advice, type Forecast, type ResetMark, type Resting,
 } from '../services/limitForecast';
 import { forecastHistoryMs, forecastSettingsFrom, setForecastView, useForecastView, useLimitTrend } from '../services/limitForecastView';
-import type { Measure } from '../services/limitWindows';
 import type { ClaudeResetKind } from '../services/quotaService';
 import { useQuotaClock } from '../services/quotaTime';
 import { resetKindCount, resetKindName } from '../services/resetKinds';
@@ -18,35 +17,31 @@ import { SettingsBlock } from './layout/settings';
 import { formatPoolAmount, formatPoolPercent, LimitForecastChart, type ForecastTab } from './LimitForecastChart';
 import { Button } from './ui/button';
 import {
-  ChevronDown, ChevronRight, History, MoreHorizontal, RotateCcw, Settings2,
+  ArrowRight, ChevronDown, ChevronRight, History, MoreHorizontal, PauseCircle, RotateCcw, Settings2, TriangleAlert,
 } from './ui/icons';
 import { Menu, MenuGroup, MenuGroupLabel, MenuItem, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuSeparator, MenuTrigger } from './ui/menu';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from './ui/select';
 import { Spinner } from './ui/spinner';
+import { Toggle, ToggleGroup } from './ui/toggle-group';
 
 /** A suggested reset offers its button from this long before it's due: before then, using it would be spending it early. */
 const CLAIM_DUE_MS = 3_600_000;
 
 const rate = (value: number) => `${value < 10 ? value.toFixed(1) : Math.round(value)}%`;
 
+/** A window the panel can measure the pool by, and whether a limit in it runs out before the one it measures by now. */
+export type PoolWindow = { label: string; warning: boolean };
+
 /**
- * A provider's pool on Accounts › Limits, as one panel: what's left for the work it's measured by, how many accounts
- * can take that work now, a sentence on when it runs out and what to do, and the days ahead as a strip. The whole
- * chart, with its history, opens from the strip and stays open.
+ * A provider's pool on Accounts › Limits, as one panel: the window it's measured by, what's left, when it runs dry or
+ * that it lasts, the chart, and the one thing to do next. Everything else the forecast has to say waits behind "more".
  */
-export function LimitForecastPanel({ provider, providerName, headline, measure, usable, outUntil = {}, resting, out, loading = false, resettable, onReset, onOpenSettings }: {
+export function LimitForecastPanel({ provider, providerName, headline, windows, resting, out, loading = false, resettable, onWindow, onReset, onOpenSettings }: {
   provider: string;
   providerName: string;
   headline: Headline;
-  /** What the window the pool is measured by is capacity for. */
-  measure: Measure | null;
-  /** How many of the pool's accounts can take that work right now, and how many it has. */
-  usable: { now: number; total: number };
-  /**
-   * The accounts that can't take that work right now, by key, with when each is back: null for one that waits on the
-   * person (a new sign-in, a plan), which is never named as what brings the pool back.
-   */
-  outUntil?: Readonly<Record<string, number | null>>;
+  /** The windows shown, in order, to measure the pool by. */
+  windows: PoolWindow[];
   /** Accounts Arbor paused at their cap, by key: counted from when they come back. */
   resting: Readonly<Record<string, Resting>>;
   /** The stretches accounts spent shelved, by key: out of the history for those times too. */
@@ -55,6 +50,7 @@ export function LimitForecastPanel({ provider, providerName, headline, measure, 
   loading?: boolean;
   /** Whether an account is at a limit with a reset it can use now: the kind of Claude reset given, or any. */
   resettable: (key: string, reset?: ClaudeResetKind) => boolean;
+  onWindow?: (label: string) => void;
   onReset?: (key: string, reset?: ClaudeResetKind) => void;
   onOpenSettings?: () => void;
 }) {
@@ -88,42 +84,96 @@ export function LimitForecastPanel({ provider, providerName, headline, measure, 
   const capacity = forecast?.capacity ?? accounts.length * 100;
   const left = forecast?.left ?? accounts.reduce((sum, account) => sum + ((account.availableFromMs ?? nowMs) <= nowMs ? account.left : 0), 0);
   const dryAtMs = forecast?.projection.dryAtMs ?? null;
-  const when = (ms: number) => formatSoon(ms, { now: nowMs });
+  const when = (ms: number) => formatDateTime(ms, { now: nowMs, weekday: 'short' });
   const stale = staleLimits(headline);
+  const verdict = !forecast ? null : dryAtMs === null
+    ? <span className="text-muted-foreground">{t('forecast.lasts', { time: when(forecast.horizonEndMs) })}</span>
+    : (
+      <span className="inline-flex items-center gap-1 font-medium text-error-foreground">
+        <TriangleAlert className="size-3.5" aria-hidden="true" />
+        {forecast.projection.dryMs >= 3_600_000
+          ? t('forecast.dryFor', { time: when(dryAtMs), duration: formatDuration(forecast.projection.dryMs) })
+          : t('forecast.dryAt', { time: when(dryAtMs) })}
+      </span>
+    );
   const facts = [
     forecast && forecast.burn.perHour > 0 ? t('forecast.perDay', { amount: formatPoolAmount(t, forecast.burn.perHour * 24, capacity) }) : null,
     forecast?.nextRefill ? t('forecast.nextReset', { gain: formatPoolAmount(t, forecast.nextRefill.gain, capacity), time: when(forecast.nextRefill.atMs) }) : null,
   ].filter((fact): fact is string => fact !== null);
-  // Out now when the forecast has the pool empty, and when no account can take the work whatever the pool holds.
-  const allOut = usable.total > 0 && usable.now === 0;
-  const outNow = allOut || (dryAtMs !== null && dryAtMs - nowMs < OUT_NOW_MS);
-  const firstBack = Object.entries(outUntil)
-    .flatMap(([key, atMs]) => {
-      const name = accounts.find((account) => account.key === key)?.name;
-      return atMs !== null && atMs > nowMs && name !== undefined ? [{ name, atMs }] : [];
-    })
-    .sort((a, b) => a.atMs - b.atMs)[0];
 
   return (
-    <SettingsBlock className="flex flex-col gap-3 py-4" data-pool-panel>
-      <div className="flex flex-col gap-1.5">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 tabular-nums">
-          <span className={cn('text-3xl font-semibold leading-none tracking-tight', outNow ? 'text-error-foreground' : 'text-foreground', stale && 'opacity-60')}>
-            {/* The share of the whole pool, as the sidebar and the alerts say it. */}
-            {!accounts.length ? '—' : formatPoolPercent(Math.round((left * 100) / capacity))}
-          </span>
-          <span className="text-sm text-foreground">
-            {measure?.kind === 'model' ? t('accounts.pool.leftFor', { name: measure.name }) : measure?.kind === 'any' ? t('accounts.pool.leftAny') : t('accounts.left')}
-          </span>
-          {usable.total > 1 ? (
-            <span className="ms-auto text-xs text-muted-foreground">{t('accounts.pool.usableNow', { usable: usable.now, count: usable.total })}</span>
-          ) : null}
+    <SettingsBlock className="flex flex-col gap-3 py-3" data-pool-panel>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        {windows.length > 1 && onWindow ? (
+          <ToggleGroup
+            value={[headline.label]}
+            onValueChange={(value) => { const next = value[0]; if (next) onWindow(next); }}
+            aria-label={t('forecast.window.label', { provider: providerName })}
+            className="max-w-full flex-wrap"
+          >
+            {windows.map((window) => (
+              <Toggle key={window.label} value={window.label} title={window.warning ? t('forecast.window.warning') : undefined}>
+                {window.label}
+                {window.warning ? <span className="size-1.5 rounded-full bg-warning" aria-label={t('forecast.window.warning')} /> : null}
+              </Toggle>
+            ))}
+          </ToggleGroup>
+        ) : (
+          <span className="text-xs font-medium text-muted-foreground">{headline.label}</span>
+        )}
+        <div className="flex items-center gap-1">
+          <Select value={String(view.horizonDays)} onValueChange={(value) => setForecastView({ horizonDays: Number(value ?? 7) })}>
+            <SelectTrigger size="sm" className="w-auto min-w-28" aria-label={t('forecast.horizon.label')}>
+              <SelectValue>{horizonLabel(t, view.horizonDays)}</SelectValue>
+            </SelectTrigger>
+            <SelectPopup align="end">
+              {FORECAST_HORIZON_OPTIONS.map((days) => <SelectItem key={days} value={String(days)}>{horizonLabel(t, days)}</SelectItem>)}
+            </SelectPopup>
+          </Select>
+          <Menu>
+            <MenuTrigger render={<Button variant="ghost-muted" size="icon-sm" aria-label={t('forecast.menu', { provider: providerName })} />}>
+              <MoreHorizontal />
+            </MenuTrigger>
+            <MenuPopup align="end" className="min-w-52">
+              <MenuGroup>
+                <MenuGroupLabel>{t('forecast.tabs.label')}</MenuGroupLabel>
+                <MenuRadioGroup value={view.tab} onValueChange={(value: string) => { if (value === 'remaining' || value === 'drain') setForecastView({ tab: value }); }}>
+                  <MenuRadioItem value="remaining">{t('forecast.tabs.remaining')}</MenuRadioItem>
+                  <MenuRadioItem value="drain">{t('forecast.tabs.drain')}</MenuRadioItem>
+                </MenuRadioGroup>
+              </MenuGroup>
+              {onOpenSettings ? (
+                <>
+                  <MenuSeparator />
+                  <MenuItem onClick={onOpenSettings}>
+                    <Settings2 />
+                    {t('forecast.settings')}
+                  </MenuItem>
+                </>
+              ) : null}
+            </MenuPopup>
+          </Menu>
         </div>
-        {partialHeadline(headline) ? (
-          <span className="text-xs text-muted-foreground" title={t('accounts.headline.reportingHint')}>
-            {t('accounts.headline.reporting', { reporting: headline.reporting, total: headline.total })}
+      </div>
+      <div className="flex flex-col gap-1">
+        <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+          <span className="flex items-baseline gap-1.5 tabular-nums" title={t('forecast.leftHint')}>
+            <span className={cn('text-2xl font-semibold leading-none tracking-tight', dryAtMs !== null ? 'text-error-foreground' : 'text-foreground', stale && 'opacity-60')}>
+              {/* The share of the whole pool, as the sidebar and the alerts say it. */}
+              {!accounts.length ? '—' : formatPoolPercent(Math.round((left * 100) / capacity))}
+            </span>
+            <span className="text-sm text-muted-foreground">{t('accounts.left')}</span>
+            {/* The same amount in the chart's terms, once the pool holds more than one account. */}
+            {accounts.length && capacity > 100 ? (
+              <span className="text-sm text-muted-foreground">
+                <span aria-hidden="true">· </span>
+                {t('forecast.ofAccounts', { left: formatNumber(left / 100, left < 1000 ? 1 : 0), count: formatNumber(capacity / 100) })}
+              </span>
+            ) : null}
           </span>
-        ) : null}
+          {verdict ? <span className="text-sm">{verdict}</span> : null}
+        </div>
+        <PoolNotes headline={headline} resting={resting} facts={facts} nowMs={nowMs} />
         {stale ? (
           <span
             className="inline-flex max-w-full items-center gap-1 text-xs text-warning-foreground"
@@ -135,153 +185,53 @@ export function LimitForecastPanel({ provider, providerName, headline, measure, 
         ) : null}
       </div>
       {!accounts.length ? null : !forecast ? (
-        <div className="flex h-16 items-center gap-2 text-sm text-muted-foreground">
+        <div className="flex h-24 items-center justify-center gap-2 text-sm text-muted-foreground">
           <Spinner className="size-3.5" />
           {t('forecast.loading')}
         </div>
       ) : (
         <>
-          <NextStep
-            forecast={forecast}
-            accounts={accounts}
-            failed={trend.failed}
-            when={when}
-            nowMs={nowMs}
-            outNow={outNow}
-            allOut={allOut ? { back: firstBack } : undefined}
-            waiting={outUntil}
-            resettable={resettable}
-            onReset={onReset}
-          />
-          {view.open ? (
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  className="-mx-1 inline-flex items-center gap-1 rounded-md px-1 text-xs text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
-                  aria-expanded
-                  onClick={() => setForecastView({ open: false })}
-                >
-                  <ChevronDown className="size-3.5" aria-hidden="true" />
-                  {t('forecast.strip.less')}
-                </button>
-                <div className="flex items-center gap-1">
-                  <Select value={String(view.horizonDays)} onValueChange={(value) => setForecastView({ horizonDays: Number(value ?? 7) })}>
-                    <SelectTrigger size="sm" className="w-auto min-w-28" aria-label={t('forecast.horizon.label')}>
-                      <SelectValue>{horizonLabel(t, view.horizonDays)}</SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup align="end">
-                      {FORECAST_HORIZON_OPTIONS.map((days) => <SelectItem key={days} value={String(days)}>{horizonLabel(t, days)}</SelectItem>)}
-                    </SelectPopup>
-                  </Select>
-                  <Menu>
-                    <MenuTrigger render={<Button variant="ghost-muted" size="icon-sm" aria-label={t('forecast.menu', { provider: providerName })} />}>
-                      <MoreHorizontal />
-                    </MenuTrigger>
-                    <MenuPopup align="end" className="min-w-52">
-                      <MenuGroup>
-                        <MenuGroupLabel>{t('forecast.tabs.label')}</MenuGroupLabel>
-                        <MenuRadioGroup value={view.tab} onValueChange={(value: string) => { if (value === 'remaining' || value === 'drain') setForecastView({ tab: value }); }}>
-                          <MenuRadioItem value="remaining">{t('forecast.tabs.remaining')}</MenuRadioItem>
-                          <MenuRadioItem value="drain">{t('forecast.tabs.drain')}</MenuRadioItem>
-                        </MenuRadioGroup>
-                      </MenuGroup>
-                      {onOpenSettings ? (
-                        <>
-                          <MenuSeparator />
-                          <MenuItem onClick={onOpenSettings}>
-                            <Settings2 />
-                            {t('forecast.settings')}
-                          </MenuItem>
-                        </>
-                      ) : null}
-                    </MenuPopup>
-                  </Menu>
-                </div>
-              </div>
-              <LimitForecastChart forecast={forecast} provider={providerName} tab={view.tab} nowMs={nowMs} startMs={nowMs - historyMs} />
-              <Legend tab={view.tab} marks={forecast.marks} capacityChanged={forecast.history.some((point) => point.capacity !== undefined && point.capacity !== forecast.capacity)} />
-              {facts.length ? (
-                <p className="text-xs tabular-nums text-muted-foreground">{facts.join(' · ')}</p>
-              ) : null}
-            </div>
-          ) : (
-            <ForecastStrip forecast={forecast} providerName={providerName} horizon={horizonLabel(t, view.horizonDays)} nowMs={nowMs} />
-          )}
+          <div className="flex flex-col gap-1.5">
+            <LimitForecastChart forecast={forecast} provider={providerName} tab={view.tab} nowMs={nowMs} startMs={nowMs - historyMs} />
+            <Legend tab={view.tab} marks={forecast.marks} capacityChanged={forecast.history.some((point) => point.capacity !== undefined && point.capacity !== forecast.capacity)} />
+          </div>
+          <NextStep forecast={forecast} failed={trend.failed} when={when} nowMs={nowMs} resettable={resettable} onReset={onReset} />
         </>
       )}
     </SettingsBlock>
   );
 }
 
-/** A pool that runs dry this soon is out now, not about to be. */
-const OUT_NOW_MS = 5 * 60_000;
-/** The strip's drawing box: stretched to the panel's width, so only its shape is in these units. */
-const STRIP_WIDTH = 1000;
-const STRIP_HEIGHT = 48;
-/** A dry stretch names its length once it's this share of the strip wide. */
-const STRIP_LABEL_MIN = 0.09;
-
 const horizonLabel = (t: ReturnType<typeof useI18n>['t'], days: number) =>
   days === 1 ? t('forecast.horizon.one') : t('forecast.horizon.option', { days });
 
-/**
- * The days ahead as one shape: how full the pool is at this pace, and the stretches it has nothing, each saying how
- * long. It's a button: the whole chart, with the history behind it, opens from here.
- */
-function ForecastStrip({ forecast, providerName, horizon, nowMs }: { forecast: Forecast; providerName: string; horizon: string; nowMs: number }) {
+/** The line under the headline figure: how fast the pool goes, its next reset, and who isn't counted in what's left. */
+function PoolNotes({ headline, resting, facts, nowMs }: { headline: Headline; resting: Readonly<Record<string, Resting>>; facts: string[]; nowMs: number }) {
   const { t } = useI18n();
-  const endMs = forecast.horizonEndMs;
-  const span = Math.max(1, endMs - nowMs);
-  const share = (atMs: number) => Math.max(0, Math.min(1, (atMs - nowMs) / span));
-  const points = forecast.projection.points;
-  const max = Math.max(100, forecast.capacity);
-  const scale = { x: (atMs: number) => share(atMs) * STRIP_WIDTH, y: (value: number) => (1 - Math.max(0, Math.min(max, value)) / max) * (STRIP_HEIGHT - 2) + 1 };
-  const line = straightLine(points, scale);
-  const dry = dryStretches(points);
+  const paused = headline.off;
+  // The soonest one back, since that's when what's left next grows without a reset.
+  const backAtMs = Math.min(...Object.values(resting).map((item) => item.resumeAtMs).filter((ms) => ms > nowMs));
+  if (!facts.length && !partialHeadline(headline) && !paused) return null;
   return (
-    <button
-      type="button"
-      className="group/strip -mx-1 flex flex-col gap-1 rounded-md px-1 text-start outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      aria-expanded={false}
-      aria-label={t('forecast.strip.aria', { provider: providerName })}
-      onClick={() => setForecastView({ open: true })}
-      data-forecast-strip
-    >
-      <span className="relative block w-full" style={{ height: STRIP_HEIGHT }}>
-        {dry.map((stretch) => {
-          const width = share(stretch.to) - share(stretch.from);
-          return (
-            <span
-              key={stretch.from}
-              className="absolute inset-y-0 flex items-center justify-center overflow-hidden whitespace-nowrap rounded-sm bg-error/10 text-2xs font-medium text-error-foreground"
-              style={{ left: `${share(stretch.from) * 100}%`, width: `${Math.max(0.3, width * 100)}%` }}
-            >
-              {width >= STRIP_LABEL_MIN ? t('forecast.strip.out', { duration: formatDuration(stretch.to - stretch.from) }) : null}
-            </span>
-          );
-        })}
-        <svg className="absolute inset-0 size-full text-primary" viewBox={`0 0 ${STRIP_WIDTH} ${STRIP_HEIGHT}`} preserveAspectRatio="none" aria-hidden="true">
-          <path d={areaUnder(line, points, scale, STRIP_HEIGHT)} fill="currentColor" opacity="0.12" />
-          <path d={line} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" vectorEffect="non-scaling-stroke" />
-        </svg>
-        <span className="absolute inset-x-0 bottom-0 border-b border-border" aria-hidden="true" />
-      </span>
-      <span className="relative block h-3.5 w-full text-2xs tabular-nums text-muted-foreground" aria-hidden="true">
-        {dayTicks(nowMs, endMs, 560).map((day) => (
-          <span key={day} className="absolute top-0 border-s border-border ps-1 leading-none" style={{ left: `${share(day) * 100}%` }}>
-            {formatDate(day, { now: nowMs })}
-          </span>
-        ))}
-      </span>
-      <span className="flex items-center justify-between gap-3 text-xs text-muted-foreground">
-        <span>{t('forecast.strip.ahead', { horizon })}</span>
-        <span className="inline-flex items-center gap-0.5 group-hover/strip:text-foreground">
-          {t('forecast.strip.more')}
-          <ChevronRight className="size-3.5" aria-hidden="true" />
+    <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs tabular-nums text-muted-foreground">
+      {facts.map((fact, index) => (
+        <span key={fact} className="whitespace-nowrap">{index ? <span aria-hidden="true">· </span> : null}{fact}</span>
+      ))}
+      {partialHeadline(headline) ? (
+        <span className="whitespace-nowrap" title={t('accounts.headline.reportingHint')}>
+          {facts.length ? <span aria-hidden="true">· </span> : null}
+          {t('accounts.headline.reporting', { reporting: headline.reporting, total: headline.total })}
         </span>
-      </span>
-    </button>
+      ) : null}
+      {paused ? (
+        <span className="inline-flex items-center gap-1 whitespace-nowrap" title={t('accounts.headline.offHint')}>
+          <PauseCircle className="size-3.5" aria-hidden="true" />
+          {Number.isFinite(backAtMs)
+            ? t(paused === 1 ? 'accounts.headline.off.one' : 'accounts.headline.off.other', { count: paused, time: formatDateTime(backAtMs, { now: nowMs, weekday: 'short' }) })
+            : t(paused === 1 ? 'accounts.headline.offNoTime.one' : 'accounts.headline.offNoTime.other', { count: paused })}
+        </span>
+      ) : null}
+    </div>
   );
 }
 
@@ -328,27 +278,20 @@ function Legend({ tab, marks, capacityChanged }: { tab: ForecastTab; marks: Rese
 }
 
 /**
- * When the pool runs out and what to do about it, as a sentence or two: that it's out or when it will be, who brings
- * it back, and the reset to use, a pace that would last, or that nothing is needed. The rest of the forecast's
- * advice, and what it's based on when that isn't the usual, folds under "more".
+ * What to do next, in a line: the reset to use when the pool runs dry, a pace that would last, or that nothing is
+ * needed. The rest of the forecast's advice, and what it's based on when that isn't the usual, folds under "more".
  */
-function NextStep({ forecast, accounts, failed, when, nowMs, outNow, allOut, waiting, resettable, onReset }: {
+function NextStep({ forecast, failed, when, nowMs, resettable, onReset }: {
   forecast: Forecast;
-  accounts: ForecastAccount[];
   failed: boolean;
   when: (ms: number) => string;
   nowMs: number;
-  outNow: boolean;
-  /** Set while no account can take the work, with the first one back when something says when. */
-  allOut?: { back?: { name: string; atMs: number } };
-  /** Accounts out right now, by key: one with no time to come back is never named as what brings the pool back. */
-  waiting: Readonly<Record<string, number | null>>;
   resettable: (key: string, reset?: ClaudeResetKind) => boolean;
   onReset?: (key: string, reset?: ClaudeResetKind) => void;
 }) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const { advice, burn, projection } = forecast;
+  const { advice, burn } = forecast;
   const claims = advice.filter((item): item is Extract<Advice, { kind: 'claim' }> => item.kind === 'claim').sort((a, b) => a.atMs - b.atMs);
   const firstClaim = claims[0];
   const slow = advice.find((item) => item.kind === 'slow');
@@ -356,11 +299,8 @@ function NextStep({ forecast, accounts, failed, when, nowMs, outNow, allOut, wai
   // A pool that runs dry even with every reset spent needs its pace said, beside the first reset.
   const primary: Advice[] = [];
   const lead = firstClaim ?? lasts;
-  // With every account out though the pool holds something, the forecast's pace and how long it lasts aren't the
-  // news: only a reset that could be used says more.
-  const stuck = allOut !== undefined && !(projection.dryAtMs !== null && projection.dryAtMs - nowMs < OUT_NOW_MS);
-  if (lead && !(stuck && lead.kind !== 'claim')) primary.push(lead);
-  if (slow && !stuck) primary.push(slow);
+  if (lead) primary.push(lead);
+  if (slow) primary.push(slow);
   const rest = advice.filter((item) => !primary.includes(item));
   const basis = failed ? t('forecast.loadFailed')
     : burn.basis === 'manual' ? t('forecast.basis.manual', { rate: rate(burn.perHour) })
@@ -368,43 +308,30 @@ function NextStep({ forecast, accounts, failed, when, nowMs, outNow, allOut, wai
         : burn.fellBack ? t('forecast.basis.fellBack') : null;
   const line = (item: Advice) => adviceLine(t, item, when, advice.some((other) => other.kind === 'claim'));
   const more = rest.length + (basis ? 1 : 0);
-  const dryAtMs = projection.dryAtMs;
-  // Who ends the first dry stretch: the first account whose own reset hands something back after it.
-  const reset = dryAtMs === null || stuck ? undefined
-    : projection.events.find((event) => event.kind === 'reset' && event.before < 100 && event.atMs >= dryAtMs && waiting[event.key] !== null);
-  const resetName = reset ? accounts.find((account) => account.key === reset.key)?.name : undefined;
-  const back = stuck ? allOut?.back : reset && resetName !== undefined ? { name: resetName, atMs: reset.atMs } : undefined;
-  const due = firstClaim !== undefined && firstClaim.atMs - nowMs <= CLAIM_DUE_MS;
-  // The sentence has just said when the pool runs out and who brings it back, so a reset to use then is said in a
-  // few words rather than with both times again.
-  const covers = firstClaim !== undefined && dryAtMs !== null && !stuck && lead === firstClaim && !firstClaim.first && firstClaim.early === undefined
-    && !firstClaim.beforeLapse && Math.abs(firstClaim.atMs - dryAtMs) <= CLAIM_DUE_MS;
-  const cover = (claim: Extract<Advice, { kind: 'claim' }>) => {
-    const reset = claim.reset ? resetKindName(t, claim.reset) : null;
-    return outNow
-      ? reset ? t('forecast.advice.coverNowKind', { reset, name: claim.name }) : t('forecast.advice.coverNow', { name: claim.name })
-      : reset ? t('forecast.advice.coverKind', { reset, name: claim.name }) : t('forecast.advice.cover', { name: claim.name });
-  };
   return (
-    <section className="flex flex-col gap-1.5" aria-label={t('forecast.next.title')}>
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-        <p className="min-w-0 max-w-[72ch] flex-1 basis-80 text-sm leading-relaxed text-foreground">
-          {outNow || dryAtMs !== null ? (
-            <>
-              <span className="font-medium text-error-foreground">{outNow || dryAtMs === null ? t('forecast.outNow') : t('forecast.runsOut', { time: when(dryAtMs) })}</span>
-              {' '}
-              {back ? <>{t('forecast.backWith', { name: back.name, time: when(back.atMs) })}{' '}</> : null}
-            </>
-          ) : null}
-          {primary.map((item) => (covers && item === firstClaim ? cover(firstClaim) : line(item))).join(' ')}
-        </p>
-        {firstClaim && due && onReset && resettable(firstClaim.key, firstClaim.reset) ? (
-          <Button size="sm" onClick={() => onReset(firstClaim.key, firstClaim.reset)}>
-            <RotateCcw />
-            {t('forecast.advice.claimNow')}
-          </Button>
-        ) : null}
-      </div>
+    <section className="flex flex-col gap-1.5 border-t border-border/60 pt-2.5" aria-label={t('forecast.next.title')}>
+      {primary.length ? (
+        <ul className="flex flex-col gap-1.5 text-sm">
+          {primary.map((item, index) => {
+            const due = item.kind === 'claim' && item.atMs - nowMs <= CLAIM_DUE_MS;
+            return (
+              <li key={`${item.kind}-${index}`} className="flex items-start gap-2">
+                <ArrowRight className={cn('mt-0.5 size-4 shrink-0', item.kind === 'lasts' ? 'text-success-foreground' : 'text-warning-foreground')} aria-hidden="true" />
+                <span className="min-w-0 flex-1">
+                  {item.kind === 'claim' && !due ? <span className="font-medium">{t('forecast.next.wait')} </span> : null}
+                  {line(item)}
+                </span>
+                {item.kind === 'claim' && due && onReset && resettable(item.key, item.reset) ? (
+                  <Button variant="outline" size="xs" onClick={() => onReset(item.key, item.reset)}>
+                    <RotateCcw />
+                    {t('forecast.advice.claimNow')}
+                  </Button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
       {more ? (
         <>
           <button
@@ -443,7 +370,7 @@ const dotOf = (item: Advice) => (
     : item.kind === 'expiring' ? 'bg-error' : item.kind === 'givesBack' ? 'bg-muted-foreground' : 'bg-success'
 );
 
-function adviceLine(t: ReturnType<typeof useI18n>['t'], item: Advice, when: (ms: number) => string, claimed: boolean): string {
+function adviceLine(t: ReturnType<typeof useI18n>['t'], item: Advice, when: (ms: number) => string, claimed: boolean): ReactNode {
   switch (item.kind) {
     case 'claim': {
       // Claude's resets refill different limits, so the advice names the one that refills this window.

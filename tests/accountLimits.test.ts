@@ -1,10 +1,10 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  buildHeadline, defaultHeadlineWindow, displayRows, freshQuotas, freshRows, headlinePace, isStaleQuota, partialHeadline,
-  pooledPercent, rowWindowMs, staleLimits, staleNoteKey, usagePace, windowDurationMs, windowLabels, meteredWindowLabels,
+  buildHeadline, capWarnings, defaultHeadlineWindow, displayRows, freshQuotas, freshRows, headlinePace, isStaleQuota, partialHeadline,
+  pooledPercent, rowWindowMs, staleLimits, staleNoteKey, usagePace, windowDurationMs, windowGrid, windowGridStyle, windowLabels, meteredWindowLabels,
 } from '../src/services/accountLimits';
 import { evenPace } from '../src/services/limitPace';
-import type { QuotaState } from '../src/services/quotaService';
+import { quotaRowsFor, type QuotaState } from '../src/services/quotaService';
 
 const success = (rows: QuotaState['rows']): QuotaState => ({ status: 'success', rows });
 const claude = (name: string, fable: number, fiveHour: number) => ({
@@ -98,6 +98,28 @@ describe('account limits', () => {
     expect(headline.nextResetMs).toBe(5_000);
     // Nearly spent, the turned-off account alone would make the pace critical.
     expect(headlinePace(headline, 0).tone).toBe('success');
+  });
+
+  test('warns when another window will cap usage before the headline window', () => {
+    const warnings = capWarnings([claude('a', 80, 12), claude('b', 30, 60)], '7-day Fable window', []);
+    expect(warnings.map((warning) => [warning.account.name, warning.row.label])).toEqual([['a', '5-hour window']]);
+    expect(capWarnings([claude('a', 80, 12)], '7-day Fable window', ['5-hour window'])).toEqual([]);
+    expect(capWarnings([claude('a', 5, 12)], '7-day Fable window', [])).toEqual([]);
+  });
+
+  test('warns about a Claude cap that has no fixed label', () => {
+    const quota = success(quotaRowsFor('claude', {
+      seven_day: { utilization: 30 },
+      seven_day_omelette: { utilization: 85 },
+      limits: [
+        { kind: 'weekly_scoped', is_active: true, percent: 20, scope: { model: { display_name: 'Fable' } } },
+        { kind: 'weekly_scoped', percent: 95, scope: { model: { display_name: 'Haiku 5' } } },
+      ],
+    }));
+    const warnings = capWarnings([{ name: 'a', quota }], '7-day Fable window', []);
+    expect(warnings.map((warning) => [warning.row.label, warning.row.remainingPercent])).toEqual([
+      ['7-day Omelette window', 15], ['7-day Haiku window', 5],
+    ]);
   });
 
   test('infers window length from provider labels', () => {
@@ -239,5 +261,37 @@ describe('stale limits', () => {
     expect(staleLimits(headline)).toBeNull();
     // Its row is still stale where it shows.
     expect(staleLimits(buildHeadline(accounts, 'Extra usage'))).toMatchObject({ accounts: 1, all: true });
+  });
+});
+
+describe('windowGridStyle', () => {
+  // money-7: a mid-width card holds two windows to a line, so their names aren't cut to "7-day S…".
+  test('places each window two to a line and three to a line, lined up across accounts', () => {
+    const style = windowGridStyle(['5-hour window', '7-day window', '7-day Opus window', '7-day Sonnet window']);
+    expect(style.grid).toEqual({ '--window-columns-narrow': 'repeat(2, minmax(0, 1fr))', '--window-columns': 'repeat(3, minmax(0, 1fr))' });
+    expect(style.cell('7-day Opus window')).toEqual({ '--window-column-narrow': 1, '--window-row-narrow': 2, '--window-column': 3, '--window-row': 1 });
+    expect(style.cell('Extra usage')).toBeUndefined();
+  });
+});
+
+describe('windowGrid', () => {
+  test('one window spans the row and two take half each', () => {
+    expect(windowGrid(['Weekly limit']).perLine).toBe(1);
+    expect(windowGrid(['Weekly limit']).place('Weekly limit')).toEqual({ column: 1, row: 1 });
+    expect(windowGrid(['5-hour limit', 'Weekly limit']).perLine).toBe(2);
+  });
+
+  test('three to a line, each window in its own column whatever an account is missing', () => {
+    const grid = windowGrid(['5-hour window', '7-day window', '7-day Opus window', '7-day Sonnet window', '7-day Fable window']);
+    expect(grid.perLine).toBe(3);
+    expect(grid.place('7-day window')).toEqual({ column: 2, row: 1 });
+    expect(grid.place('7-day Sonnet window')).toEqual({ column: 1, row: 2 });
+    expect(grid.place('7-day Fable window')).toEqual({ column: 2, row: 2 });
+    // A window the provider's list leaves out (hidden) has no place.
+    expect(grid.place('Extra usage')).toBeNull();
+  });
+
+  test('an empty list still has a line', () => {
+    expect(windowGrid([]).perLine).toBe(1);
   });
 });

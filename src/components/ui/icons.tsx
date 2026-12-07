@@ -135,6 +135,7 @@ export const Palette = icon(stroke.PaletteIcon, duotone.PaletteIcon);
 export const PanelLeft = icon(stroke.PanelLeftIcon);
 export const PanelLeftClose = icon(stroke.PanelLeftCloseIcon);
 export const Pause = icon(stroke.PauseIcon);
+export const PauseCircle = icon(stroke.PauseCircleIcon);
 export const PcCase = icon(stroke.PcCaseIcon);
 export const Pencil = icon(stroke.PencilIcon);
 export const Pipette = icon(stroke.PipetteIcon);

@@ -9,7 +9,6 @@ import {
 } from '../src/services/forecastChart';
 import type { ResetMark } from '../src/services/limitForecast';
 import { forecastHistoryMs, forecastSettingsFrom, usableTrend } from '../src/services/limitForecastView';
-import type { Measure } from '../src/services/limitWindows';
 import type { QuotaState } from '../src/services/quotaService';
 import { resetMarkLine } from '../src/services/resetKinds';
 import { itemAt, lastItem } from './support/items';
@@ -125,32 +124,37 @@ describe('forecast settings', () => {
 
 describe('the forecast panel', () => {
   const quota = (left: number): QuotaState => ({ status: 'success', rows: [{ label: '7-day window', remainingPercent: left, resetAtMs: Date.now() + 2 * DAY }] });
-  const panel = (headline: ReturnType<typeof buildHeadline>, measure: Measure | null, usable = { now: 2, total: 2 }) => renderToStaticMarkup(
-    <I18nProvider>
-      <LimitForecastPanel provider="claude" providerName="Claude" headline={headline} measure={measure} usable={usable} resting={{}} out={{}} resettable={() => false} />
-    </I18nProvider>,
-  );
 
-  it('says what the pool has left and for what, how many accounts can take it, and reads its history before drawing', () => {
+  const windows = [{ label: '7-day window', warning: false }, { label: '5-hour window', warning: true }];
+
+  it('says what the pool has left as a share and in accounts, and reads its history before drawing', () => {
     const headline = buildHeadline([{ name: 'a', quota: quota(40) }, { name: 'b', quota: quota(75) }], '7-day window');
-    const html = text(panel(headline, { kind: 'model', name: 'Fable' }, { now: 1, total: 2 }));
-    expect(html).toContain('58% left for Fable');
-    expect(html).toContain('1 of 2 accounts usable now');
-    expect(html).toContain('Reading limit history…');
-    expect(text(panel(headline, { kind: 'any' }))).toContain('58% left for any model');
-    expect(text(panel(headline, { kind: 'window', name: 'Weekly' }))).toContain('58% left 2 of 2 accounts usable now');
+    const html = renderToStaticMarkup(
+      <I18nProvider>
+        <LimitForecastPanel provider="claude" providerName="Claude" headline={headline} windows={windows} onWindow={() => {}} resting={{}} out={{}} resettable={() => false} />
+      </I18nProvider>,
+    );
+    expect(text(html)).toContain('58% left');
+    expect(text(html)).toContain('1.2 of 2 accounts');
+    expect(text(html)).toContain('Reading limit history…');
+    // The window it's measured by is picked here, and one that runs out first on some account says so.
+    expect(html).toContain('aria-label="Measure the Claude pool by"');
+    expect(html).toContain('aria-label="Runs out first on some accounts"');
   });
 
-  it('leaves the count out for one account', () => {
+  it('keeps one account’s pool in percent', () => {
     const headline = buildHeadline([{ name: 'a', quota: quota(40) }], '7-day window');
-    const html = text(panel(headline, { kind: 'window', name: '7-day' }, { now: 1, total: 1 }));
-    expect(html).toContain('40% left');
-    expect(html).not.toContain('usable now');
+    const html = renderToStaticMarkup(
+      <I18nProvider><LimitForecastPanel provider="claude" providerName="Claude" headline={headline} windows={windows.slice(0, 1)} resting={{}} out={{}} resettable={() => false} /></I18nProvider>,
+    );
+    expect(text(html)).toContain('40% left');
   });
 
   it('says there’s no window yet without a headline window', () => {
     const headline = buildHeadline([{ name: 'a', quota: quota(40) }], null);
-    expect(text(panel(headline, null))).toContain('No headline window yet');
+    expect(text(renderToStaticMarkup(
+      <I18nProvider><LimitForecastPanel provider="claude" providerName="Claude" headline={headline} windows={[]} resting={{}} out={{}} resettable={() => false} /></I18nProvider>,
+    ))).toContain('No headline window yet');
   });
 });
 

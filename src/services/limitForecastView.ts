@@ -13,8 +13,8 @@ import { savedStore, storedRecord } from './savedStore';
 const DAY = 86_400_000;
 
 /** How the forecast panel is laid out in this window: how far ahead it looks, and which chart. */
-export type ForecastView = { horizonDays: number; tab: 'remaining' | 'drain'; /** The whole chart, with its history, rather than the strip of the days ahead. */ open: boolean };
-const DEFAULT_VIEW: ForecastView = { horizonDays: 7, tab: 'remaining', open: false };
+export type ForecastView = { horizonDays: number; tab: 'remaining' | 'drain' };
+const DEFAULT_VIEW: ForecastView = { horizonDays: 7, tab: 'remaining' };
 
 function parseView(raw: string | null): ForecastView {
   const record = storedRecord(raw);
@@ -22,7 +22,6 @@ function parseView(raw: string | null): ForecastView {
   return {
     horizonDays: (FORECAST_HORIZON_OPTIONS as readonly number[]).includes(horizon) ? horizon : DEFAULT_VIEW.horizonDays,
     tab: record.tab === 'drain' ? 'drain' : 'remaining',
-    open: record.open === true,
   };
 }
 

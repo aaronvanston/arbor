@@ -22,6 +22,7 @@ export type Headline = {
   nextResetMs?: number;
   nextResetFallback?: string;
 };
+export type CapWarning = { account: AccountLike; row: QuotaRow; headline: string };
 
 /** Each provider's hidden window labels. */
 function parseHidden(raw: string | null): Record<string, string[]> {
@@ -126,6 +127,46 @@ export function meteredWindowLabels(accounts: AccountLike[]): string[] {
   return windowLabels(accounts).filter((label) => metered.has(label));
 }
 
+/** Most windows side by side in an account's grid; more wrap onto the next line. */
+const WINDOWS_PER_LINE = 3;
+
+/**
+ * The CSS variables that lay an account's windows out: two to a line in a mid-width card, where three would cut their
+ * names short ("7-day S…"), and three in a wide one. Below both, each window takes its own line.
+ */
+export function windowGridStyle(columns: string[]) {
+  const narrow = windowGrid(columns, 2);
+  const wide = windowGrid(columns);
+  return {
+    grid: {
+      '--window-columns-narrow': `repeat(${narrow.perLine}, minmax(0, 1fr))`,
+      '--window-columns': `repeat(${wide.perLine}, minmax(0, 1fr))`,
+    },
+    cell(label: string): Record<string, number> | undefined {
+      const near = narrow.place(label);
+      const far = wide.place(label);
+      return near && far
+        ? { '--window-column-narrow': near.column, '--window-row-narrow': near.row, '--window-column': far.column, '--window-row': far.row }
+        : undefined;
+    },
+  };
+}
+
+/**
+ * Where an account's windows sit in its grid: a column each for the provider's windows being shown, up to three to a
+ * line, so one window spans the row and the same window lines up across the provider's accounts. Positions are 1-based.
+ */
+export function windowGrid(columns: string[], most = WINDOWS_PER_LINE) {
+  const perLine = Math.min(Math.max(columns.length, 1), most);
+  return {
+    perLine,
+    place(label: string): { column: number; row: number } | null {
+      const index = columns.indexOf(label);
+      return index < 0 ? null : { column: (index % perLine) + 1, row: Math.floor(index / perLine) + 1 };
+    },
+  };
+}
+
 const preferred: Record<QuotaProvider, RegExp[]> = {
   claude: [/fable/i, /7-day window/i, /^7-day/i],
   codex: [/^weekly limit$/i, /weekly/i, /^5-hour limit$/i],
@@ -192,6 +233,29 @@ export const partialHeadline = (headline: Headline) => headline.percent !== null
 export function pooledPercent(accounts: AccountLike[], label: string): number | null {
   const values = accounts.map((account) => rowFor(account, label)?.remainingPercent ?? null).filter((value): value is number => value !== null);
   return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : null;
+}
+
+export const CAP_WARNING_THRESHOLD = 25;
+
+/**
+ * Windows other than the headline that are closer to empty than the headline and under the threshold,
+ * because they will block requests before the headline limit is reached.
+ */
+export function capWarnings(accounts: AccountLike[], headline: string | null, hidden: string[]): CapWarning[] {
+  if (!headline) return [];
+  const warnings: CapWarning[] = [];
+  accounts.forEach((account) => {
+    const main = rowFor(account, headline);
+    const mainPercent = main?.remainingPercent ?? null;
+    if (mainPercent === null) return;
+    displayRows(account.quota).forEach((row) => {
+      if (row.label === headline || hidden.includes(row.label) || row.remainingPercent === null) return;
+      if (row.remainingPercent < mainPercent && row.remainingPercent <= CAP_WARNING_THRESHOLD) {
+        warnings.push({ account, row, headline });
+      }
+    });
+  });
+  return warnings;
 }
 
 export type PaceTone = 'success' | 'warning' | 'error' | 'muted';
