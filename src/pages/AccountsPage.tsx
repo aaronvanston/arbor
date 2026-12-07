@@ -434,12 +434,6 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                 }
                 headerAction={
                   <div className="flex items-center gap-2">
-                    {accounts.length ? (
-                      <Badge variant="muted">{t(accounts.length === 1 ? 'accounts.accountsCount.one' : 'accounts.accountsCount.other', { count: accounts.length })}</Badge>
-                    ) : null}
-                    {paused.length ? (
-                      <Badge variant="warning">{t(paused.length === 1 ? 'accounts.pausedCount.one' : 'accounts.pausedCount.other', { count: paused.length })}</Badge>
-                    ) : null}
                     {accounts.length > 1 ? (
                       <Button
                         variant={reordering === provider ? 'default' : 'ghost-muted'}
@@ -901,9 +895,6 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
   const { quota, name, profile } = account;
   const visibleRows = displayRows(quota);
   const rows = visibleRows.filter((row) => columns.includes(row.label));
-  // Said in words only for the headline window; the other bars show it with their tick.
-  const headlineRow = headline ? visibleRows.find((row) => row.label === headline) : undefined;
-  const headlineEven = headlineRow ? evenPace(headlineRow.remainingPercent, headlineRow.resetAtMs, headlineRow.windowMs, now) : null;
   const refreshingWithData = quota.status === 'loading' && visibleRows.length > 0;
   const loading = quota.status === 'loading';
   const stale = isStaleQuota(quota);
@@ -954,14 +945,6 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
         {/* What the core says when it's anything but ready, or which models are resting. */}
         {!reordering && (availability.kind !== 'ready' || availability.models) ? (
           <AuthFileStatus availability={availability} now={now} readyPill={false} />
-        ) : null}
-        {!reordering && headlineRow && headlineEven?.verdict === 'ahead' ? (
-          <span
-            className="min-w-0 truncate text-muted-foreground"
-            title={t('accounts.pace.aheadDetail', { window: headlineRow.label, percent: Math.round(headlineRow.remainingPercent ?? 0), even: Math.round(headlineEven.evenPercent) })}
-          >
-            {t('accounts.pace.aheadOfEven')}
-          </span>
         ) : null}
       </div>
       {!reordering ? (
@@ -1190,7 +1173,6 @@ function WindowRow({ row, headline, warning, held = null, cap, now, muted = fals
   const content = (
     <>
       <span className="flex min-w-0 items-center gap-1.5 text-xs">
-        {warning ? <TriangleAlert className="size-3.5 shrink-0 text-warning-foreground" aria-hidden="true" /> : null}
         <span className={cn('min-w-0 truncate', row.label === headline && !muted ? 'font-medium text-foreground' : 'text-muted-foreground')}>{row.label}</span>
         {relative ? <span className="shrink-0 whitespace-nowrap text-muted-foreground tabular-nums">· {relative}</span> : null}
         <strong className={cn('ms-auto shrink-0 ps-2 font-semibold tabular-nums', muted ? 'text-muted-foreground' : percentText(row.remainingPercent))}>

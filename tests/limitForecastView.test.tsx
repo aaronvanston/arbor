@@ -127,7 +127,7 @@ describe('the forecast panel', () => {
 
   const windows = [{ label: '7-day window', warning: false }, { label: '5-hour window', warning: true }];
 
-  it('says what the pool has left as a share and in accounts, and reads its history before drawing', () => {
+  it('says what share of the pool is left, once, and reads its history before drawing', () => {
     const headline = buildHeadline([{ name: 'a', quota: quota(40) }, { name: 'b', quota: quota(75) }], '7-day window');
     const html = renderToStaticMarkup(
       <I18nProvider>
@@ -135,7 +135,7 @@ describe('the forecast panel', () => {
       </I18nProvider>,
     );
     expect(text(html)).toContain('58% left');
-    expect(text(html)).toContain('1.2 of 2 accounts');
+    expect(text(html)).not.toContain('of 2 accounts');
     expect(text(html)).toContain('Reading limit history…');
     // The window it's measured by is picked here, and one that runs out first on some account says so.
     expect(html).toContain('aria-label="Measure the Claude pool by"');

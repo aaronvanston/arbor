@@ -2,7 +2,7 @@ import { useMemo, type ReactNode } from 'react';
 import { useAppPreferences } from '../appPreferences';
 import type { OutOfPool } from '../services/accountShelf';
 import { useI18n } from '../i18n';
-import { formatDateTime, formatDuration, formatNumber, formatWhen } from '../lib/format';
+import { formatDateTime, formatDuration, formatWhen } from '../lib/format';
 import { cn } from '../lib/utils';
 import { partialHeadline, staleLimits, staleNoteKey, type Headline } from '../services/accountLimits';
 import { diamondPath } from '../services/forecastChart';
@@ -163,13 +163,6 @@ export function LimitForecastPanel({ provider, providerName, headline, windows, 
               {!accounts.length ? '—' : formatPoolPercent(Math.round((left * 100) / capacity))}
             </span>
             <span className="text-sm text-muted-foreground">{t('accounts.left')}</span>
-            {/* The same amount in the chart's terms, once the pool holds more than one account. */}
-            {accounts.length && capacity > 100 ? (
-              <span className="text-sm text-muted-foreground">
-                <span aria-hidden="true">· </span>
-                {t('forecast.ofAccounts', { left: formatNumber(left / 100, left < 1000 ? 1 : 0), count: formatNumber(capacity / 100) })}
-              </span>
-            ) : null}
           </span>
           {verdict ? <span className="text-sm">{verdict}</span> : null}
         </div>
