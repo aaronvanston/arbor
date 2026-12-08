@@ -454,10 +454,10 @@ pub(crate) trait ComputeProvider: Sync {
         None
     }
     /// Provider-specific key syntax check before saving/connecting.
-    fn key_shape_ok(&self, _key: &ComputeKey) -> bool {
-        true
+    fn check_key(&self, _key: &ComputeKey) -> Result<(), CommandError> {
+        Ok(())
     }
-    fn tls_mode(&self) -> ComputeTlsMode {
+    fn tls_mode_for_key(&self, _key: &ComputeKey) -> ComputeTlsMode {
         ComputeTlsMode::Strict
     }
     /// Whether Arbor may GET this path (with its query) on the base. Everything a provider asks for is checked here
@@ -467,13 +467,13 @@ pub(crate) trait ComputeProvider: Sync {
     fn sandbox_id_ok(&self, sandbox_id: &str) -> bool;
     /// The provider's own page for a sandbox, opened by "Open in <provider>".
     fn dashboard_url(&self, sandbox_id: &str) -> String;
-    /// Provider page for a sandbox when the URL depends on the saved endpoint (never includes secrets).
-    fn dashboard_url_for_key(&self, sandbox_id: &str, _key: Option<&ComputeKey>) -> String {
+    /// Provider page for a sandbox when the URL depends on the saved endpoint or guest type (never includes secrets).
+    fn dashboard_url_for_key(&self, sandbox_id: &str, _key: Option<&ComputeKey>, _sandbox: Option<&ListedSandbox>) -> String {
         self.dashboard_url(sandbox_id)
     }
     /// Every sandbox the key can see, all pages up to a cap, with cost where the provider gives it.
     fn list<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>>;
-    fn limits<'a>(&'a self, _api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
+    fn limits<'a>(&'a self, _api: &'a dyn ComputeGet, _listed: &'a [ListedSandbox]) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
         Box::pin(async { Err(ComputeFailure::Unsupported) })
     }
     /// The latest CPU and memory of a running sandbox.
@@ -617,7 +617,7 @@ impl ComputeGet for ProviderApi<'_> {
         Box::pin(async move {
             let url = request_url(self.provider, self.key, path).ok_or(ComputeFailure::Unsupported)?;
             let auth = self.provider.authorization(self.key).ok_or(ComputeFailure::Refused)?;
-            self.http.get(&url, &auth, self.provider.tls_mode()).await
+            self.http.get(&url, &auth, self.provider.tls_mode_for_key(self.key)).await
         })
     }
 
@@ -757,11 +757,13 @@ struct ProviderRead {
     loads: Vec<(String, Result<LoadSample, ComputeFailure>)>,
 }
 
-/// The running sandboxes whose load this round reads: those read longest ago (or never) first, at most
-/// [`LOADS_PER_ROUND`].
+/// The running sandboxes whose load this round fetches over the API: those without an inline `load_hint`, read
+/// longest ago (or never) first, at most [`LOADS_PER_ROUND`].
 fn pick_for_load<'a>(sandboxes: &'a [ListedSandbox], read_at: &HashMap<String, i64>) -> Vec<&'a ListedSandbox> {
-    let mut running: Vec<&ListedSandbox> =
-        sandboxes.iter().filter(|sandbox| sandbox.state == ComputeSandboxState::Running && !sandbox.monitoring_off).collect();
+    let mut running: Vec<&ListedSandbox> = sandboxes
+        .iter()
+        .filter(|sandbox| sandbox.state == ComputeSandboxState::Running && !sandbox.monitoring_off && sandbox.load_hint.is_none())
+        .collect();
     running.sort_by(|a, b| {
         let at = |sandbox: &ListedSandbox| read_at.get(&sandbox.id).copied().unwrap_or(i64::MIN);
         at(a).cmp(&at(b)).then_with(|| a.id.cmp(&b.id))
@@ -771,16 +773,23 @@ fn pick_for_load<'a>(sandboxes: &'a [ListedSandbox], read_at: &HashMap<String, i
 }
 
 /// Reads the list, then (when it worked) the limits, the key and the chosen sandboxes' load, at most
-/// [`LOADS_AT_ONCE`] at a time. Once a load read is rate limited, the ones not yet sent aren't: they stay unread, so
+/// [`LOADS_AT_ONCE`] at a time. Inline `load_hint` readings from the list are taken straight away without counting
+/// against [`LOADS_PER_ROUND`]. Once a load read is rate limited, the ones not yet sent aren't: they stay unread, so
 /// they're first in line next round.
 async fn read_provider(provider: &dyn ComputeProvider, api: &dyn ComputeGet, read_at: &HashMap<String, i64>) -> ProviderRead {
     let listed = match provider.list(api).await {
         Ok(listed) => listed,
         Err(failure) => return ProviderRead { list: Err(failure), limits: None, key: None, loads: Vec::new() },
     };
-    let limits = Some(provider.limits(api).await);
+    let limits = Some(provider.limits(api, &listed.sandboxes).await);
     let key = Some(provider.key_check(api).await);
     let loads = if provider.capabilities().load {
+        let mut results: Vec<(String, Result<LoadSample, ComputeFailure>)> = listed
+            .sandboxes
+            .iter()
+            .filter(|sandbox| sandbox.state == ComputeSandboxState::Running && !sandbox.monitoring_off)
+            .filter_map(|sandbox| sandbox.load_hint.map(|sample| (sandbox.id.clone(), Ok(sample))))
+            .collect();
         let slow_down = AtomicBool::new(false);
         let slow_down = &slow_down;
         // Boxed before they reach the stream: a closure there trips the compiler's proof that a round is Send.
@@ -799,7 +808,10 @@ async fn read_provider(provider: &dyn ComputeProvider, api: &dyn ComputeGet, rea
                 })
             })
             .collect();
-        futures_util::stream::iter(reads).buffer_unordered(LOADS_AT_ONCE).filter_map(std::future::ready).collect().await
+        let fetched: Vec<_> =
+            futures_util::stream::iter(reads).buffer_unordered(LOADS_AT_ONCE).filter_map(std::future::ready).collect().await;
+        results.extend(fetched);
+        results
     } else {
         Vec::new()
     };
@@ -1522,12 +1534,7 @@ pub(crate) async fn connect_compute_provider(
     let source = provider_by_id(provider).ok_or_else(|| CommandError::failed(unknown_provider()))?;
     let key = ComputeKey::new(&key);
     check_key_shape(&key)?;
-    if !source.key_shape_ok(&key) {
-        return Err(CommandError::refused(format!(
-            "That doesn't look like a {} credential. Check the expected format and try again.",
-            source.name()
-        )));
-    }
+    source.check_key(&key)?;
     let http = http_for(&app).map_err(CommandError::failed)?;
     source
         .list(&ProviderApi::new(source, &key, &http))
@@ -1567,8 +1574,18 @@ pub(crate) fn open_compute_sandbox(app: tauri::AppHandle, provider: ComputeProvi
     if !source.sandbox_id_ok(sandbox_id) {
         return Err(format!("That isn't a {} sandbox id.", source.name()));
     }
-    let key = app.state::<ComputeState>().lock().providers.get(&provider).map(|live| live.key.clone());
-    let url = source.dashboard_url_for_key(sandbox_id, key.as_ref());
+    let (key, sandbox) = {
+        let state = app.state::<ComputeState>();
+        let inner = state.lock();
+        match inner.providers.get(&provider) {
+            Some(live) => {
+                let sandbox = live.sandboxes.iter().find(|entry| entry.id == sandbox_id).cloned();
+                (Some(live.key.clone()), sandbox)
+            }
+            None => (None, None),
+        }
+    };
+    let url = source.dashboard_url_for_key(sandbox_id, key.as_ref(), sandbox.as_ref());
     if url.is_empty() {
         return Err(format!("{} has no dashboard URL saved.", source.name()));
     }

@@ -3,6 +3,7 @@ import { COMPUTE_SCENARIOS, computeScenarioSnapshot, mockHistory } from '../src/
 import { computeSandboxView, computeView, mainPageIds, mainPageView, settingsPageIds } from '../src/navigation';
 import type { ComputeSnapshot } from '../src/native/types';
 import { pageModulesFor } from '../src/pageModules';
+import { isComputeProviderId } from '../src/services/computeHint';
 import { SHORTCUTS, shortcutDefinition } from '../src/services/shortcuts';
 import { mergeHistory } from '../src/services/computePage';
 import { openComputeProvider, treeHeightRem, treePage, treePageShown } from '../src/services/sidebarTree';
@@ -56,7 +57,7 @@ describe('the mock’s Compute scenarios', () => {
       const snapshot: ComputeSnapshot = computeScenarioSnapshot(name, NOW);
       expect(JSON.parse(JSON.stringify(snapshot))).toEqual(snapshot);
       for (const provider of snapshot.providers) {
-        expect(provider.id).toBe('boat');
+        expect(isComputeProviderId(provider.id)).toBe(true);
         for (const sandbox of provider.sandboxes) {
           expect(sandbox.points.length).toBeLessThanOrEqual(30);
           const times = sandbox.points.map((point) => point.atMs);
@@ -66,6 +67,8 @@ describe('the mock’s Compute scenarios', () => {
       }
     }
     expect(computeScenarioSnapshot('none', NOW)).toEqual({ providers: [] });
+    expect(computeScenarioSnapshot('proxmox', NOW).providers.map((provider) => provider.id)).toEqual(['proxmox']);
+    expect(computeScenarioSnapshot('both', NOW).providers.map((provider) => provider.id)).toEqual(['boat', 'proxmox']);
   });
 
   it('has a hundred sandboxes in big, three stopped in empty, and no machines in unlinked', () => {

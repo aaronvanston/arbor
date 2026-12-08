@@ -74,6 +74,7 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
 
   if (params?.provider && params.sandbox) {
     const provider = params.provider;
+    const providerSnapshot = findProvider(snapshot, provider);
     const sandbox = findSandbox(snapshot, provider, params.sandbox);
     return (
       <Page width="main">
@@ -84,7 +85,7 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
         </PageTopbar>
         <PageBody gap="gap-6">
           {/* Keyed, so going straight from one sandbox to another never draws the first one's readings under the second's name. */}
-          {sandbox ? <SandboxView key={`${provider}/${sandbox.id}`} provider={provider} sandbox={sandbox} nowMs={nowMs} onNavigate={onNavigate} /> : (
+          {sandbox ? <SandboxView key={`${provider}/${sandbox.id}`} provider={provider} sandbox={sandbox} hasCost={providerSnapshot?.capabilities.cost ?? true} nowMs={nowMs} onNavigate={onNavigate} /> : (
             <Empty>
               <EmptyTitle>{t('compute.sandbox.gone')}</EmptyTitle>
               <Button variant="outline" size="sm" onClick={() => onNavigate(computeView(provider))}>{t('compute.sandbox.back')}</Button>

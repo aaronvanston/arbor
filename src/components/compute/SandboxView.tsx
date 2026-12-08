@@ -107,7 +107,7 @@ function SandboxStats({ provider, sandbox, nowMs }: { provider: ComputeProviderI
       <StatBlock
         label={t('compute.sandbox.memory')}
         value={percent(memory, memoryTone(sandbox))}
-        hint={memory === null ? unread : t('compute.sandbox.memoryUsed', { used: formatNumber(memory * sandbox.memoryGb, 1), total: formatNumber(sandbox.memoryGb) })}
+        hint={memory === null ? unread : t(commands === null ? 'compute.sandbox.memoryUsedDirect' : 'compute.sandbox.memoryUsed', { used: formatNumber(memory * sandbox.memoryGb, 1), total: formatNumber(sandbox.memoryGb) })}
       />
       {/* What the page can say about "is anything still using it": the commands its provider started that haven't finished. */}
       <StatBlock
@@ -135,7 +135,7 @@ function SandboxStats({ provider, sandbox, nowMs }: { provider: ComputeProviderI
  * that ended a while ago is said either way, with what's still running in it: as a warning when the sandbox looks
  * forgotten, as a plain note when it's still working.
  */
-function SandboxBanners({ provider, sandbox, points, nowMs }: { provider: ComputeProviderId; sandbox: ComputeSandbox; points: ComputePoint[]; nowMs: number }) {
+function SandboxBanners({ provider, sandbox, hasCost, points, nowMs }: { provider: ComputeProviderId; sandbox: ComputeSandbox; hasCost: boolean; points: ComputePoint[]; nowMs: number }) {
   const { t } = useI18n();
   const flags = sandboxFlags(sandbox);
   const banners: { key: string; variant: 'error' | 'warning' | 'info'; text: string }[] = [];
@@ -147,7 +147,8 @@ function SandboxBanners({ provider, sandbox, points, nowMs }: { provider: Comput
   }
   const forgotten = flags.includes('forgotten') ? sandbox.forgotten : null;
   if (forgotten && forgotten !== 'sessionEnded') {
-    banners.push({ key: 'forgotten', variant: 'warning', text: t(`compute.sandbox.forgotten.${forgotten}`, { age: formatDuration(sandboxAgeMs(sandbox, nowMs)), provider: providerName }) });
+    const forgottenKey = forgotten === 'noAutoStop' && !hasCost ? 'compute.sandbox.forgotten.noAutoStopNoCost' : `compute.sandbox.forgotten.${forgotten}` as const;
+    banners.push({ key: 'forgotten', variant: 'warning', text: t(forgottenKey, { age: formatDuration(sandboxAgeMs(sandbox, nowMs)), provider: providerName }) });
   }
   const endedAtMs = forgotten === 'sessionEnded' ? sandbox.session?.endedAtMs ?? null : sessionEndedNoteAtMs(sandbox, nowMs);
   if (endedAtMs !== null) {
@@ -163,8 +164,8 @@ function SandboxBanners({ provider, sandbox, points, nowMs }: { provider: Comput
       // Only one that looks forgotten is told what it costs; one still working is using what it was started for.
       forgotten !== 'sessionEnded' ? null
         : sandbox.stopsAtMs !== null
-          ? t('compute.sandbox.usesUntilStops', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }) })
-          : t('compute.sandbox.usesUntilStopped', { provider: providerName }),
+          ? t(hasCost ? 'compute.sandbox.usesUntilStops' : 'compute.sandbox.stopsAtSentence', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }) })
+          : t(hasCost ? 'compute.sandbox.usesUntilStopped' : 'compute.sandbox.runsUntilStopped', { provider: providerName }),
     ].filter(Boolean).join(' ');
     banners.push({ key: 'session', variant: forgotten === 'sessionEnded' ? 'warning' : 'info', text });
   }
@@ -305,14 +306,14 @@ function SandboxDetails({ provider, sandbox, nowMs }: { provider: ComputeProvide
 }
 
 /** One sandbox's own page, under the breadcrumb ComputePage draws. */
-export function SandboxView({ provider, sandbox, nowMs, onNavigate }: { provider: ComputeProviderId; sandbox: ComputeSandbox; nowMs: number; onNavigate: Navigate }) {
+export function SandboxView({ provider, sandbox, hasCost = true, nowMs, onNavigate }: { provider: ComputeProviderId; sandbox: ComputeSandbox; hasCost?: boolean; nowMs: number; onNavigate: Navigate }) {
   const { t } = useI18n();
   const points = useSandboxHistory(provider, sandbox);
   return (
     <>
       <SandboxHeader provider={provider} sandbox={sandbox} />
       <SandboxStats provider={provider} sandbox={sandbox} nowMs={nowMs} />
-      <SandboxBanners provider={provider} sandbox={sandbox} points={points} nowMs={nowMs} />
+      <SandboxBanners provider={provider} sandbox={sandbox} hasCost={hasCost} points={points} nowMs={nowMs} />
       <SettingsSection
         title={t('compute.sandbox.load.title')}
         summary={t('compute.sandbox.load.about')}

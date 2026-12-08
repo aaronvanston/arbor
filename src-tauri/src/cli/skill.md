@@ -120,8 +120,8 @@ Other changes (a cap, routing on or off, a saved setting) happen straight away; 
 | Install, remove or pick the default of Node's versions with a machine's version managers | `arbor call change_node_versions machine=<name> --args '{"changes":[{"manager":"nvm","version":"22","action":"install"}]}'` (needs `--yes`; `uninstall` and `setDefault` take a version the last scan found the manager keeping) |
 | Proxy core | `arbor core start`, `arbor core stop`, `arbor core restart`, `arbor core install [version]` |
 | Mark every alert seen | `arbor alerts seen` |
-| Link a cloud sandbox to the machine and session that made it, so Compute shows where it came from | `arbor call link-compute-sandbox provider=boat sandboxId=<sandbox id> machine=<machine name> session=<session id>` (see "Cloud sandboxes"); `arbor call unlink-compute-sandbox provider=boat sandboxId=<sandbox id>` drops the link |
-| Disconnect a Compute provider: Arbor forgets its key and stops reading it. It can't be undone; connecting again needs the key pasted in the window | `arbor call disconnect_compute_provider provider=boat` (needs `--yes`) |
+| Link a sandbox to the machine and session that made it, so Compute shows where it came from | `arbor call link-compute-sandbox provider=boat sandboxId=<sandbox id> machine=<machine name> session=<session id>` (or `provider=proxmox sandboxId=pve:<vmid>`; see "Sandboxes"); `arbor call unlink-compute-sandbox provider=boat sandboxId=<sandbox id>` drops the link |
+| Disconnect a Compute provider: Arbor forgets its key and stops reading it. It can't be undone; connecting again needs the key pasted in the window | `arbor call disconnect_compute_provider provider=<boat\|proxmox>` (needs `--yes`) |
 | Pause or resume an automation | `arbor call set_automation_enabled id=<id> enabled=false` (or `true`) |
 | Run an automation now, precheck first | `arbor call run_automation_now id=<id>` |
 | Copy another app's automation into Arbor, paused | `arbor call copy_automation_into_arbor id=<id> pauseOriginal=false` (`true` pauses the original too). One whose schedule Arbor can't read, as a Claude scheduled task's, is refused rather than given a made-up one: ask the person for a schedule and make it with `save_automation` |
@@ -144,12 +144,13 @@ Other changes (a cap, routing on or off, a saved setting) happen straight away; 
 Stopping or restarting the proxy cuts off every agent using it for a moment, on every machine. Say so when you show
 the plan.
 
-## Cloud sandboxes
+## Sandboxes
 
-When you make a sandbox at a provider Arbor reads (Boat today), link it straight after, in the same step:
+When you make a sandbox at a provider Arbor reads (Boat, Proxmox), link it straight after, in the same step:
 
 ```sh
 arbor call link-compute-sandbox provider=boat sandboxId=bx_23456789 machine=cam-mbp session=<your session id>
+arbor call link-compute-sandbox provider=proxmox sandboxId=pve:500 machine=cam-mbp session=<your session id>
 ```
 
 - `machine` is the machine you're on: its name as `arbor machines` lists it, or its SSH host, in any case (on the

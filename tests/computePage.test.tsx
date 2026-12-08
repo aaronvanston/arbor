@@ -408,6 +408,36 @@ describe('Fleet › Compute', () => {
     expect(html).toContain('This sandbox isn’t running any more');
     expect(html).toContain('Back to Compute');
   });
+
+  it('leaves out plan-hours stats and columns when only a cost-free provider (Proxmox) is connected, and keeps them when Boat is also connected', () => {
+    const pveOnly = overview('proxmox');
+    expect(pveOnly).toContain('Proxmox');
+    expect(pveOnly).toContain('cam-mbp-pve-feat');
+    expect(pveOnly).toContain('lxc · pve-01');
+    expect(pveOnly).toContain('2 · no limit');
+    expect(pveOnly).not.toContain('Plan hours left');
+    expect(pveOnly).not.toContain('Plan hours this month');
+    expect(pveOnly).not.toContain('No connected provider reports plan hours');
+
+    // Proxmox sandbox detail uses direct memory phrasing and cost-neutral forgotten copy.
+    const pveProvider = providerOf('proxmox');
+    const pveForgotten = byName(pveProvider, 'ci-01-pve-runner');
+    const detail = renderToStaticMarkup(<I18nProvider><SandboxView provider="proxmox" sandbox={pveForgotten} hasCost={false} nowMs={NOW} onNavigate={noop} /></I18nProvider>);
+    expect(detail).toContain('Open in Proxmox');
+    expect(detail).toContain('1.1 of 8 GB in use');
+    expect(detail).not.toContain('summed from its processes');
+    expect(detail).toContain('It keeps running until someone stops it in Proxmox.');
+    expect(detail).not.toContain('plan hours');
+
+    // Both Boat and Proxmox connected together show both providers and keep Boat's plan-hours surfaces.
+    const bothProviders = computeScenarioSnapshot('both', NOW).providers;
+    const bothHtml = renderToStaticMarkup(<I18nProvider><ComputeOverview providers={bothProviders} nowMs={NOW} onNavigate={noop} /></I18nProvider>);
+    expect(bothHtml).toContain('Boat');
+    expect(bothHtml).toContain('Proxmox');
+    expect(bothHtml).toContain('Plan hours left');
+    expect(bothHtml).toContain('Plan hours this month');
+    expect(rows(bothHtml)).toBe(8);
+  });
 });
 
 describe('a sandbox’s own page', () => {

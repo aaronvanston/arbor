@@ -146,6 +146,18 @@ describe('Home’s Compute card', () => {
     words = text(home());
     expect(words).toContain('No plan hours reported');
     expect(home()).not.toContain('role="progressbar"');
+
+    // A provider without plan hours (Proxmox) doesn't claim "No plan hours reported" on Home.
+    show('proxmox');
+    words = text(home());
+    expect(words).toContain('Proxmox');
+    expect(words).toContain('2 running · 12 vCPU · 24 GB');
+    expect(words).not.toContain('No plan hours reported');
+
+    show('both');
+    words = text(home());
+    expect(words).toContain('Boat');
+    expect(words).toContain('Proxmox');
   });
 });
 

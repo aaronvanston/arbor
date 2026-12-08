@@ -105,10 +105,11 @@ function LoadCells({ sandbox }: { sandbox: ComputeSandbox }) {
  * One sandbox. Memoized on the sandbox itself (the store keeps an unchanged one's object) and the minute, so a round
  * that read one sandbox draws one row again; it has no clock of its own.
  */
-const SandboxRow = memo(function SandboxRow({ sandbox, provider, nowMs, dollars, onOpen }: {
+const SandboxRow = memo(function SandboxRow({ sandbox, provider, nowMs, hasCost, dollars, onOpen }: {
   sandbox: ComputeSandbox;
   provider: ComputeProviderId;
   nowMs: number;
+  hasCost: boolean;
   dollars: boolean;
   onOpen: Open;
 }) {
@@ -139,7 +140,7 @@ const SandboxRow = memo(function SandboxRow({ sandbox, provider, nowMs, dollars,
       <TableCell className={cn(TABLE_NUMERIC_CLASS, stopWarns && 'text-warning-foreground')}>
         {!active ? t('compute.state.stopped') : stopsIn ?? t('compute.noAutoStop')}
       </TableCell>
-      <TableCell className={TABLE_NUMERIC_CLASS}>{sandbox.monthHours === null ? '—' : t('compute.hours', { hours: formatHours(sandbox.monthHours) })}</TableCell>
+      {hasCost ? <TableCell className={TABLE_NUMERIC_CLASS}>{sandbox.monthHours === null ? '—' : t('compute.hours', { hours: formatHours(sandbox.monthHours) })}</TableCell> : null}
       {dollars ? <TableCell className={TABLE_NUMERIC_CLASS}>{sandbox.monthDollars === null ? '—' : formatMoney(sandbox.monthDollars)}</TableCell> : null}
       <TableCell className="w-8 text-muted-foreground"><ChevronRight className="size-4" aria-hidden="true" /></TableCell>
     </TableRow>
@@ -236,8 +237,9 @@ export function SandboxTable({ providers: every, grouping: asked, machine, nowMs
   const total = groupRowCount(groups);
   const pages = Math.max(1, Math.ceil(total / pageSize));
   const current = Math.min(page, pages);
+  const hasCost = every.some((provider) => provider.capabilities.cost);
   const shown = total > pageSize ? pageOfGroups(groups, current, pageSize) : groups;
-  const columns = dollars ? 8 : 7;
+  const columns = 6 + (hasCost ? 1 : 0) + (dollars ? 1 : 0);
   const running = total - (showStopped ? stopped : 0);
 
   const chips = (['cpuAtLimit', 'forgotten', 'degraded'] as const satisfies readonly (keyof FlagCounts)[])
@@ -320,7 +322,7 @@ export function SandboxTable({ providers: every, grouping: asked, machine, nowMs
               <TableHead>{t('compute.page.column.memory')}</TableHead>
               <TableHead className={TABLE_NUMERIC_CLASS}>{t('compute.page.column.age')}</TableHead>
               <TableHead className={TABLE_NUMERIC_CLASS}>{t('compute.page.column.stopsIn')}</TableHead>
-              <TableHead className={TABLE_NUMERIC_CLASS}>{t('compute.page.column.monthHours')}</TableHead>
+              {hasCost ? <TableHead className={TABLE_NUMERIC_CLASS}>{t('compute.page.column.monthHours')}</TableHead> : null}
               {dollars ? <TableHead className={TABLE_NUMERIC_CLASS}>{t('compute.page.column.monthDollars')}</TableHead> : null}
               <TableHead className="w-8"><span className="sr-only">{t('compute.sandbox.open')}</span></TableHead>
             </TableRow>
@@ -330,7 +332,7 @@ export function SandboxTable({ providers: every, grouping: asked, machine, nowMs
               <GroupHeading key={`group:${group.key}`} group={wholeGroups.get(group.key) ?? group} columns={columns} />,
               ...group.sandboxes.map((sandbox) => {
                 const key = `${sandbox.provider}/${sandbox.id}`;
-                return <SandboxRow key={key} sandbox={originals.get(key) ?? sandbox} provider={sandbox.provider} nowMs={nowMs} dollars={dollars} onOpen={open} />;
+                return <SandboxRow key={key} sandbox={originals.get(key) ?? sandbox} provider={sandbox.provider} nowMs={nowMs} hasCost={hasCost} dollars={dollars} onOpen={open} />;
               }),
             ])}
           </TableBody>
