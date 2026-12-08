@@ -37,12 +37,13 @@
  * ci-01's own page, as its leaf in the sidebar opens it (`machine:lab-box` for one with no host, only its checklist);
  * `?page=automation:arbor:sentry-watch` starts on one automation's page (any id the Automations list has);
  * `?page=pool:mock-builds` starts on one pool's page (with `?runs=failed`, its runs that went wrong);
- * `?page=compute` starts on Compute, `?page=compute:boat` on one provider's sandboxes and
- * `?page=compute:boat:bx_4k2m9xqa` on one sandbox's page (with a `?compute=` scenario that has a provider connected);
+ * `?page=compute` starts on Compute, `?page=compute:boat` or `?page=compute:proxmox` on one provider's sandboxes and
+ * `?page=compute:boat:bx_4k2m9xqa` or `?page=compute:proxmox:pve:500` on one sandbox's page (with a `?compute=` scenario that has a provider connected);
  * `?compute=` for cloud sandboxes (Fleet › Compute, Settings › Compute): by default no provider is connected, so
  * Compute is hidden and nothing about it is called. `typical` is the prototype's afternoon (Boat connected, six
  * sandboxes from cam-mbp, cedar-02 and ci-01: one at its CPU limit, one degraded, one forgotten, one not linked, one
- * starting; plan hours 343 of 555, running out before they reset), `near` near every limit, `blocked` starts blocked
+ * starting; plan hours 343 of 555, running out before they reset), `proxmox` Proxmox VE connected alone (two running
+ * LXC/KVM sandboxes and one stopped, no plan hours), `both` Boat and Proxmox connected together, `near` near every limit, `blocked` starts blocked
  * with the plan hours used up, `unreachable` Boat not answering for 14 minutes (the last figures stay), `unlinked`
  * nothing linked to a machine or session, `empty` connected with nothing running and three stopped this month,
  * `refused` the key turned down, `limits` a key that can't read the limits; like Boat, these say neither what the key
@@ -509,8 +510,8 @@ import { archiveAnswers } from './mock/archive';
 import { automationsAnswers } from './mock/automations';
 import { cleanupAnswers } from './mock/cleanup';
 import { cliAnswers } from './mock/cli';
-import { computeAnswers, computeFlag } from './mock/compute';
-import { COMPUTE_HINT_KEY } from '../services/computeHint';
+import { computeAnswers, computeFlag, computeFlagProviders } from './mock/compute';
+import { COMPUTE_HINT_KEY, isComputeProviderId } from '../services/computeHint';
 import { PARTIAL_MODEL, coreAnswers, coreScenario, stopCoreLater } from './mock/core';
 import { machinesAnswers } from './mock/machines';
 import { freshInstall, iso, mockLog, now, params, type Json } from './mock/scenario';
@@ -562,8 +563,11 @@ function mockStartView(page: string | null, tab = params.get('tab'), lens = para
   if (page.startsWith('automation:')) return automationView(page.slice('automation:'.length));
   if (page.startsWith('pool:')) return poolsView(page.slice('pool:'.length));
   if (page.startsWith('compute:')) {
-    const [provider, sandbox] = page.slice('compute:'.length).split(':');
-    if (provider === 'boat') return sandbox ? computeSandboxView(provider, sandbox) : computeView(provider);
+    const rest = page.slice('compute:'.length);
+    const colon = rest.indexOf(':');
+    const provider = colon === -1 ? rest : rest.slice(0, colon);
+    const sandbox = colon === -1 ? '' : rest.slice(colon + 1);
+    if (isComputeProviderId(provider)) return sandbox ? computeSandboxView(provider, sandbox) : computeView(provider);
   }
   return mainPageView(page, tab, { lens });
 }
@@ -730,7 +734,8 @@ export function installTauriMock() {
   if (freshInstall) window.localStorage.clear();
   dropFlagSeeds();
   // A scenario with a provider connected starts as the app would: the hint saved, so launch reads Compute.
-  if (computeFlag && computeFlag !== 'none') seedForThisLoad(COMPUTE_HINT_KEY, JSON.stringify(['boat']));
+  const seededCompute = computeFlagProviders(computeFlag);
+  if (seededCompute.length) seedForThisLoad(COMPUTE_HINT_KEY, JSON.stringify(seededCompute));
   // The notification plugin falls back to the Web Notification API outside Tauri; capture it so tests can see it.
   Object.defineProperty(window, 'Notification', { value: MockNotification, configurable: true, writable: true });
   // Answer the status pages locally so the dev shell works offline and can show incidents on demand.

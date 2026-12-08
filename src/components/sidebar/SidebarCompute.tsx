@@ -176,9 +176,9 @@ function LiveComputeCard({ provider }: { provider: ComputeProviderId }) {
           </span>
           {hoursCaption ? <span className={hoursTone === 'primary' ? 'text-muted-foreground' : HOURS_TEXT[hoursTone]}>{hoursCaption}</span> : null}
         </span>
-      ) : (
+      ) : snapshot.capabilities.cost ? (
         <span className="border-t border-border/60 pt-2 text-muted-foreground">{t('compute.home.noHours')}</span>
-      )}
+      ) : null}
     </>
   );
 }

@@ -18,9 +18,12 @@ started it.
 
 The `ComputeProvider` trait has no call that changes anything at the provider, and a provider can't make a request of
 its own: it's handed a `ComputeGet`, which only sends a GET, only for a path on the provider's own allowlist
-(`allows`), and only to its fixed `https` API base (`request_url` refuses a path that would leave it). Adding a call to
-a provider means adding its path to that allowlist; anything not on it fails before a request is made. The one action
-in the window, "Open in …", opens a fixed dashboard address with the sandbox's id through `open_with_system`.
+(`allows`), and only to its validated `https` API base (`request_url` refuses a path that would leave it). For a
+self-hosted provider (Proxmox), the `https` origin comes from the saved credential; self-signed TLS certs and proxy
+bypass apply only to private/LAN/VPN hosts (`ComputeTlsMode::SelfSignedLan`), while public hosts keep strict TLS and
+the configured proxy. Adding a call to a provider means adding its path to that allowlist; anything not on it fails
+before a request is made. The one action in the window, "Open in …", opens a dashboard address on the provider's
+validated origin with the sandbox's id through `open_with_system`.
 
 A key that can only read doesn't get everything, though. Boat answers the process list, the only place a sandbox's CPU
 and memory are, only to a key with `exec`, so Settings offers both keys and says what the stronger one is for. What

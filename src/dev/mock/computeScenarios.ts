@@ -11,8 +11,8 @@ import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbo
  * Like Boat, every scenario's provider says neither what the key can do nor when it expires, except `readonlykey` and
  * `writekey`, a provider that does.
  */
-export type ComputeScenario = 'none' | 'typical' | 'near' | 'blocked' | 'unreachable' | 'unlinked' | 'empty' | 'refused' | 'limits' | 'readonlykey' | 'writekey' | 'trouble' | 'paid' | 'big' | 'partial' | 'noload' | 'working';
-export const COMPUTE_SCENARIOS: readonly ComputeScenario[] = ['none', 'typical', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits', 'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working'];
+export type ComputeScenario = 'none' | 'typical' | 'proxmox' | 'both' | 'near' | 'blocked' | 'unreachable' | 'unlinked' | 'empty' | 'refused' | 'limits' | 'readonlykey' | 'writekey' | 'trouble' | 'paid' | 'big' | 'partial' | 'noload' | 'working';
+export const COMPUTE_SCENARIOS: readonly ComputeScenario[] = ['none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits', 'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working'];
 
 export const isComputeScenario = (value: string | null): value is ComputeScenario => COMPUTE_SCENARIOS.includes(value as ComputeScenario);
 
@@ -241,12 +241,104 @@ const STOPPED: SandboxSeed[] = [
   { id: 'bx_s9g0h1i2', name: 'cedar-02-bisect', size: 'small', state: 'stopped', cpu: null, memory: null, ageMin: 2_000, stopsInMin: null, monthHours: 1.5, machine: 'cedar-02', session: null },
 ];
 
+/** Proxmox VE sandboxes in the `sandboxes` pool: no plan hours or command counts, direct cgroup/VM load readings. */
+export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
+  const running = (
+    id: string,
+    name: string,
+    size: string,
+    vcpus: number,
+    memoryGb: number,
+    cpu: number,
+    memory: number,
+    ageMin: number,
+    stopsInMin: number | null,
+    machine: string | null,
+    linkedSession: ComputeSession | null,
+    forgotten: ComputeSandbox['forgotten'] = null,
+  ): ComputeSandbox => ({
+    id,
+    name,
+    size,
+    vcpus,
+    memoryGb,
+    multiplier: null,
+    state: 'running',
+    issue: null,
+    issueSinceMs: null,
+    createdAtMs: now - ageMin * MINUTE,
+    startedAtMs: now - ageMin * MINUTE,
+    stopsAtMs: stopsInMin === null ? null : now + stopsInMin * MINUTE,
+    autoStopSeconds: stopsInMin === null ? null : (ageMin + stopsInMin) * 60,
+    monthHours: null,
+    monthDollars: null,
+    mine: true,
+    load: { kind: 'read', cpu, memory, atMs: now - 15_000, commands: null, commandStartedMs: null },
+    points: mockPoints(id, cpu, memory, now, Math.min(30, ageMin + 1)),
+    machine,
+    session: linkedSession,
+    linkedBy: machine || linkedSession ? 'link' : null,
+    linkProblem: machine ? null : 'notLinked',
+    forgotten,
+    forgottenHeld: false,
+  });
+  const stopped: ComputeSandbox = {
+    id: 'pve:502',
+    name: 'cedar-02-pve-bench',
+    size: 'lxc · pve-01',
+    vcpus: 4,
+    memoryGb: 8,
+    multiplier: null,
+    state: 'stopped',
+    issue: null,
+    issueSinceMs: null,
+    createdAtMs: now - 480 * MINUTE,
+    startedAtMs: now - 480 * MINUTE,
+    stopsAtMs: null,
+    autoStopSeconds: 7200,
+    monthHours: null,
+    monthDollars: null,
+    mine: true,
+    load: { kind: 'unavailable' },
+    points: [],
+    machine: 'cedar-02',
+    session: null,
+    linkedBy: 'link',
+    linkProblem: null,
+    forgotten: null,
+    forgottenHeld: false,
+  };
+  const sandboxes: ComputeSandbox[] = [
+    running('pve:500', 'cam-mbp-pve-feat', 'lxc · pve-01', 8, 16, 0.32, 0.28, 45, 75, 'cam-mbp', session('2a1f9c88-4d3e-4b2a-910c-5e6f7a8b9c01', 'claude', true)),
+    running('pve:501', 'ci-01-pve-runner', 'kvm · pve-02', 4, 8, 0.02, 0.14, 210, null, 'ci-01', session('9c4b71a2-1e2f-4c3d-8a9b-0c1d2e3f4a5b', 'codex', false, now - 45 * MINUTE), 'sessionEnded'),
+    stopped,
+  ];
+  return {
+    id: 'proxmox',
+    status: 'ok',
+    keyAccess: 'unknown',
+    keyExpiresAtMs: null,
+    checkedAtMs: now - 15_000,
+    capabilities: { limits: true, load: true, cost: false, autoStop: true },
+    limits: [{ kind: 'activeSandboxes', used: 2, max: null, resetsAtMs: null }],
+    canStart: true,
+    startBlock: null,
+    planHoursPerHour: null,
+    runOutAtMs: null,
+    periodEndMs: null,
+    listPartial: false,
+    sandboxes,
+  };
+}
+
 /** A scenario's snapshot at `now`. */
 export function computeScenarioSnapshot(scenario: ComputeScenario, now: number): ComputeSnapshot {
   const typical = () => typicalSeeds(now).map((seed) => sandbox(seed, now));
   switch (scenario) {
     case 'none': return { providers: [] };
     case 'typical': return { providers: [provider(now, typical())] };
+    case 'proxmox': return { providers: [mockProxmoxProvider(now)] };
+    case 'both': return { providers: [provider(now, typical()), mockProxmoxProvider(now)] };
     case 'near': return { providers: [provider(now, typical(), { hours: { used: 551, max: 555 }, starts: [10, 58, 192] })] };
     case 'blocked': {
       const sandboxes = typical();

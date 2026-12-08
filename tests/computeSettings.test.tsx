@@ -61,6 +61,11 @@ describe('Settings › Compute', () => {
     expect(LOAD_KEY_COMMANDS.boat).toBe('boat api-key create arbor --actions sandbox.read,account.read,exec --ttl 365d');
     expect(unescape(html)).toContain(LOAD_KEY_COMMANDS.boat ?? 'missing');
     expect(words).toContain('Arbor never runs any');
+    // Proxmox's read-only audit token already reads CPU and memory, so it shows a single read-only command and its connection format.
+    expect(words).toContain('Proxmox');
+    expect(words).toContain('Make a read-only token where you’re signed in to Proxmox. Arbor only reads with it:');
+    expect(unescape(html)).toContain('PVEAuditor');
+    expect(unescape(html)).toContain('Paste https://<host>:8006|<user>@<realm>!<token>=<secret>');
     // What linking is for is said from the start; its commands wait for a provider that lists sandboxes.
     expect(words).toContain('Tell Arbor when an agent creates one');
     expect(words).toContain('A linked sandbox shows the machine and session that started it');
@@ -93,12 +98,22 @@ describe('Settings › Compute', () => {
     expect(html).toMatch(/<pre class="[^"]*overflow-x-auto[^"]*">arbor call link-compute-sandbox /);
     expect(html).toContain(LINK_LABELS);
     expect(html).toContain(unlinkCommand('boat'));
+    // Unconnected providers' link commands aren't repeated until that provider is connected.
+    expect(html).not.toContain(linkCommand('proxmox'));
     expect(html).not.toContain('break-all');
+    const pve = unescape(show('proxmox'));
+    expect(pve).toContain(linkCommand('proxmox'));
+    expect(pve).toContain(unlinkCommand('proxmox'));
+    expect(pve).not.toContain(linkCommand('boat'));
+    const both = unescape(show('both'));
+    expect(both).toContain(linkCommand('boat'));
+    expect(both).toContain(linkCommand('proxmox'));
   });
 
   it('is found by a provider’s name, which comes from its record rather than a string', () => {
     const index = indexSettings((key, variables) => translate(key, variables));
     expect(searchSettings(index, 'boat').flatMap((group) => group.settings.map((setting) => setting.entry.id))).toContain('compute.providers');
+    expect(searchSettings(index, 'proxmox').flatMap((group) => group.settings.map((setting) => setting.entry.id))).toContain('compute.providers');
   });
 
   it('shows a connected provider: read, the saved key, Check now, Disconnect and what’s linked', () => {
@@ -115,7 +130,9 @@ describe('Settings › Compute', () => {
     expect(words).not.toContain('can also change things');
     // Five of the six running are linked to a machine; cam-mbp-docs isn't.
     expect(words).toContain('5 sandboxes running now are linked to a machine.');
-    expect(html).not.toContain('type="password"');
+    // Connected Boat hides its key input behind Replace; unconnected Proxmox still offers its key input.
+    expect(html).not.toContain('aria-label="Boat API key"');
+    expect(html).toContain('aria-label="Proxmox API key"');
     for (const id of ['compute.key', 'compute.check', 'compute.disconnect']) expect(html).toContain(`data-setting-id="${id}"`);
   });
 

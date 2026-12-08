@@ -133,7 +133,9 @@ function planHoursQuiet(provider: ComputeProviderSnapshot, key: string): boolean
  * time it looks forgotten is news.
  */
 function forgottenStillOpen(provider: ComputeProviderSnapshot, key: string): boolean {
-  const id = key.split(':')[2];
+  const prefix = `${provider.id}:forgotten:`;
+  if (!key.startsWith(prefix)) return false;
+  const id = key.slice(prefix.length);
   return provider.sandboxes.some((sandbox) => sandbox.id === id && sandbox.mine && sandbox.state !== 'stopped' && sandbox.session?.live !== true);
 }
 

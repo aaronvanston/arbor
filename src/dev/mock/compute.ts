@@ -6,10 +6,10 @@
  */
 import { emit } from '@tauri-apps/api/event';
 import type { ComputeCommands } from '../../native/compute';
-import type { CommandError, ComputeSnapshot } from '../../native/types';
-import { COMPUTE_HINT_KEY, COMPUTE_UPDATED_EVENT, parseComputeHint } from '../../services/computeHint';
+import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot } from '../../native/types';
+import { COMPUTE_HINT_KEY, COMPUTE_PROVIDER_IDS, COMPUTE_UPDATED_EVENT, parseComputeHint } from '../../services/computeHint';
 import type { CommandAnswers } from './answers';
-import { computeScenarioSnapshot, isComputeScenario, mockHistory, type ComputeScenario } from './computeScenarios';
+import { computeScenarioSnapshot, isComputeScenario, mockHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
 import { mockLog, params } from './scenario';
 
 const flag = params.get('compute');
@@ -17,8 +17,18 @@ const flag = params.get('compute');
 export const computeFlag: ComputeScenario | null = isComputeScenario(flag) ? flag : null;
 const connectFlag = params.get('computeconnect');
 
+/** The provider ids a `?compute=` scenario connects, for seeding the saved hint. */
+export const computeFlagProviders = (scenario: ComputeScenario | null): ComputeProviderId[] => {
+  if (!scenario || scenario === 'none') return [];
+  if (scenario === 'proxmox') return ['proxmox'];
+  if (scenario === 'both') return ['boat', 'proxmox'];
+  return ['boat'];
+};
+
 let scenario: ComputeScenario | null = null;
-/** Changes made in this load on top of the scenario: sandboxes unlinked. */
+/** Providers connected in this load; overrides the initial scenario once Connect or Disconnect is used. */
+let connectedOverride: Set<ComputeProviderId> | null = null;
+/** Changes made in this load on top of the scenario: sandboxes unlinked (`provider/sandboxId`). */
 const unlinked = new Set<string>();
 
 /** Read on first use, after installTauriMock has seeded the hint, so a hint left by an earlier Connect counts. */
@@ -26,24 +36,32 @@ function current(): ComputeScenario {
   if (scenario) return scenario;
   if (computeFlag) scenario = computeFlag;
   else {
-    let hinted: string[] = [];
+    let hinted: ComputeProviderId[] = [];
     try {
       hinted = parseComputeHint(window.localStorage.getItem(COMPUTE_HINT_KEY));
     } catch {
       hinted = [];
     }
-    scenario = hinted.length ? 'typical' : 'none';
+    scenario = hinted.length === 2 ? 'both' : hinted[0] === 'proxmox' ? 'proxmox' : hinted.length ? 'typical' : 'none';
   }
   return scenario;
 }
 
+function activeProviders(now: number): ComputeProviderSnapshot[] {
+  const base = computeScenarioSnapshot(current(), now).providers;
+  if (!connectedOverride) return base;
+  const boat = base.find((entry) => entry.id === 'boat') ?? computeScenarioSnapshot('typical', now).providers[0];
+  const proxmox = base.find((entry) => entry.id === 'proxmox') ?? mockProxmoxProvider(now);
+  const byId: Partial<Record<ComputeProviderId, ComputeProviderSnapshot>> = { boat, proxmox };
+  return COMPUTE_PROVIDER_IDS.filter((id) => connectedOverride?.has(id)).flatMap((id) => (byId[id] ? [byId[id]] : []));
+}
+
 function snapshot(): ComputeSnapshot {
   const now = Date.now();
-  const read = computeScenarioSnapshot(current(), now);
   return {
-    providers: read.providers.map((provider) => ({
+    providers: activeProviders(now).map((provider) => ({
       ...provider,
-      sandboxes: provider.sandboxes.map((sandbox) => (unlinked.has(sandbox.id) ? { ...sandbox, machine: null, session: null, linkedBy: null, linkProblem: 'notLinked', forgotten: null, forgottenHeld: false } : sandbox)),
+      sandboxes: provider.sandboxes.map((sandbox) => (unlinked.has(`${provider.id}/${sandbox.id}`) ? { ...sandbox, machine: null, session: null, linkedBy: null, linkProblem: 'notLinked', forgotten: null, forgottenHeld: false } : sandbox)),
     })),
   };
 }
@@ -54,12 +72,19 @@ const announce = () => void emit(COMPUTE_UPDATED_EVENT, snapshot());
 let rounds: number | null = null;
 /** A round a minute while something is connected, as Rust's, so "read 12s ago" moves on. None while nothing is. */
 function followRounds() {
-  const connected = current() !== 'none';
+  const connected = connectedOverride ? connectedOverride.size > 0 : current() !== 'none';
   if (connected && rounds === null) rounds = window.setInterval(announce, 60_000);
   if (!connected && rounds !== null) {
     window.clearInterval(rounds);
     rounds = null;
   }
+}
+
+function ensureOverride(): Set<ComputeProviderId> {
+  if (!connectedOverride) {
+    connectedOverride = new Set(computeFlagProviders(current()));
+  }
+  return connectedOverride;
 }
 
 export const computeAnswers: CommandAnswers<ComputeCommands> = {
@@ -88,15 +113,17 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
       const failure: CommandError = { kind: 'unreachable', message: 'The provider didn’t answer.' };
       throw failure;
     }
-    scenario = 'typical';
-    unlinked.clear();
+    ensureOverride().add(provider);
+    for (const entry of unlinked) {
+      if (entry.startsWith(`${provider}/`)) unlinked.delete(entry);
+    }
     followRounds();
     announce();
     return snapshot();
   },
   disconnect_compute_provider: ({ provider }) => {
     mockLog('disconnect_compute_provider', { provider });
-    scenario = 'none';
+    ensureOverride().delete(provider);
     followRounds();
     announce();
     return snapshot();
@@ -106,12 +133,12 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
   },
   link_compute_sandbox: ({ provider, sandboxId, machine, session }) => {
     mockLog('link_compute_sandbox', { provider, sandboxId, machine, session });
-    unlinked.delete(sandboxId);
+    unlinked.delete(`${provider}/${sandboxId}`);
     announce();
   },
   unlink_compute_sandbox: ({ provider, sandboxId }) => {
     mockLog('unlink_compute_sandbox', { provider, sandboxId });
-    unlinked.add(sandboxId);
+    unlinked.add(`${provider}/${sandboxId}`);
     announce();
   },
 };

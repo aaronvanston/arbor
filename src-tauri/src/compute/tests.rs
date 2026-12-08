@@ -40,9 +40,15 @@ impl FakeHttp {
 }
 
 impl ComputeHttp for FakeHttp {
-    fn get<'a>(&'a self, url: &'a reqwest::Url, key: &'a ComputeKey) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
+    fn get<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        authorization: &'a str,
+        tls_mode: ComputeTlsMode,
+    ) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
         Box::pin(async move {
-            assert_eq!(key.expose(), FAKE_KEY);
+            assert_eq!(tls_mode, ComputeTlsMode::Strict);
+            assert_eq!(authorization, format!("Bearer {FAKE_KEY}"));
             let path = url.as_str().strip_prefix(BASE).expect("only the fixed base").to_string();
             self.asked.lock().unwrap().push(url.as_str().to_string());
             let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
@@ -107,7 +113,7 @@ const LIMITS: &str = r#"{"ok":true,"type":"limits.info","canStart":true,"activeS
 
 fn read_from(http: &FakeHttp, live: &Live) -> ProviderRead {
     let key = ComputeKey::new(FAKE_KEY);
-    let api = ProviderApi { provider: boat(), key: &key, http };
+    let api = ProviderApi::new(boat(), &key, http);
     tauri::async_runtime::block_on(read_provider(boat(), &api, &live.load_read_at))
 }
 
@@ -145,6 +151,7 @@ fn listed(id: &str, state: ComputeSandboxState) -> ListedSandbox {
         monitoring_off: false,
         label_machine: None,
         label_session: None,
+        load_hint: None,
     }
 }
 
@@ -191,7 +198,7 @@ fn only_allowed_gets_on_the_fixed_base_leave() {
     let http = FakeHttp::default();
     http.answer(LIST, 200, list_body(vec![wire_sandbox(&id(1), "running")], None));
     let key = ComputeKey::new(FAKE_KEY);
-    let api = ProviderApi { provider: boat(), key: &key, http: &http };
+    let api = ProviderApi::new(boat(), &key, &http);
     for path in ["/sandboxes/bx_23456789/conversations", "/ai-usage", "/sandboxes/bx_23456789/events", "//evil.example/x", "@evil.example/x", "/api-keys"] {
         let answer = tauri::async_runtime::block_on(api.get(path));
         assert_eq!(answer.err(), Some(ComputeFailure::Unsupported), "{path}");
@@ -207,8 +214,9 @@ fn only_allowed_gets_on_the_fixed_base_leave() {
         let path = url.strip_prefix(BASE).unwrap();
         assert!(boat().allows(path), "{path}");
     }
-    assert!(request_url(boat(), "/limits").is_some());
-    assert!(request_url(boat(), "limits").is_none());
+    let key = ComputeKey::new(FAKE_KEY);
+    assert!(request_url(boat(), &key, "/limits").is_some());
+    assert!(request_url(boat(), &key, "limits").is_none());
 }
 
 #[test]
@@ -835,4 +843,278 @@ fn the_saved_keys_are_connected_providers_before_any_round() {
     assert_eq!(snapshot.providers[0].checked_at_ms, None);
     assert!(!serde_json::to_string(&snapshot).unwrap().contains(FAKE_KEY));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+struct ProxmoxFakeHttp {
+    base: String,
+    expected_auth: String,
+    expected_tls: ComputeTlsMode,
+    answers: Mutex<HashMap<String, (u16, String)>>,
+    asked: Mutex<Vec<String>>,
+    open: AtomicUsize,
+    most_open: AtomicUsize,
+}
+
+impl ProxmoxFakeHttp {
+    fn new(base: &str, expected_auth: &str, expected_tls: ComputeTlsMode) -> Self {
+        Self {
+            base: base.to_string(),
+            expected_auth: expected_auth.to_string(),
+            expected_tls,
+            answers: Mutex::new(HashMap::new()),
+            asked: Mutex::new(Vec::new()),
+            open: AtomicUsize::new(0),
+            most_open: AtomicUsize::new(0),
+        }
+    }
+
+    fn answer(&self, path: &str, status: u16, body: impl Into<String>) {
+        self.answers.lock().unwrap().insert(path.to_string(), (status, body.into()));
+    }
+
+    fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl ComputeHttp for ProxmoxFakeHttp {
+    fn get<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        authorization: &'a str,
+        tls_mode: ComputeTlsMode,
+    ) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
+        Box::pin(async move {
+            assert_eq!(tls_mode, self.expected_tls);
+            assert_eq!(authorization, self.expected_auth);
+            let path = url.as_str().strip_prefix(&self.base).expect("only configured Proxmox base").to_string();
+            self.asked.lock().unwrap().push(path.clone());
+            let open = self.open.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_open.fetch_max(open, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            self.open.fetch_sub(1, Ordering::SeqCst);
+            let (status, body) = self.answers.lock().unwrap().get(&path).cloned().unwrap_or((404, "{}".into()));
+            Ok(ComputeReply { status, retry_after_secs: None, body })
+        })
+    }
+}
+
+#[test]
+fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credentials() {
+    let pve = provider_by_id(ComputeProviderId::Proxmox).unwrap();
+    let key = ComputeKey::new("https://10.0.0.10:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
+    let http = ProxmoxFakeHttp::new(
+        "https://10.0.0.10:8006/api2/json",
+        "PVEAPIToken=auditor@pve!arbor=FAKE_PVE_SECRET",
+        ComputeTlsMode::SelfSignedLan,
+    );
+    http.answer(
+        "/cluster/resources?type=vm",
+        200,
+        serde_json::json!({
+            "data": [
+                {
+                    "vmid": 500, "type": "lxc", "node": "pve-01", "name": "cam-mbp-feat",
+                    "status": "running", "pool": "sandboxes", "template": 0,
+                    "maxcpu": 8, "cpu": 0.30, "mem": 4294967296_u64, "maxmem": 17179869184_u64, "uptime": 300
+                },
+                {
+                    "vmid": 501, "type": "qemu", "node": "pve-02", "name": "ci-01-build",
+                    "status": "stopped", "pool": "sandboxes", "template": 0,
+                    "maxcpu": 4, "cpu": 0.0, "mem": 0, "maxmem": 8589934592_u64, "uptime": 0
+                },
+                {
+                    "vmid": 9001, "type": "lxc", "node": "pve-01", "name": "sandbox-ubuntu-2404",
+                    "status": "stopped", "pool": "templates", "template": 1,
+                    "maxcpu": 4, "cpu": 0.0, "mem": 0, "maxmem": 4294967296_u64, "uptime": 0
+                },
+                {
+                    "vmid": 205, "type": "lxc", "node": "pve-02", "name": "backup",
+                    "status": "running", "pool": "infra", "template": 0,
+                    "maxcpu": 2, "cpu": 0.01, "mem": 536870912_u64, "maxmem": 2147483648_u64, "uptime": 86400
+                }
+            ]
+        })
+        .to_string(),
+    );
+    http.answer(
+        "/cluster/resources?type=node",
+        200,
+        serde_json::json!({
+            "data": [
+                { "type": "node", "node": "pve-01", "status": "online", "mem": 4294967296_u64, "maxmem": 32212254720_u64 }
+            ]
+        })
+        .to_string(),
+    );
+    http.answer(
+        "/nodes/pve-01/lxc/500/config",
+        200,
+        serde_json::json!({
+            "data": {
+                "description": "pvebox-meta:{\"created_at\":1799999700,\"expires_at\":1800006900,\"note\":\"PRIVATE_NOTE\"}\n",
+                "sshkeys": "ssh-ed25519 SECRET_SSH_KEY",
+                "ipconfig0": "ip=10.0.0.50/24",
+                "cipassword": "SECRET_CLOUD_INIT_PASSWORD"
+            }
+        })
+        .to_string(),
+    );
+    http.answer(
+        "/nodes/pve-02/qemu/501/config",
+        500,
+        r#"{"message":"SECRET_IN_500_BODY"}"#,
+    );
+
+    let mut state = Live::new(key.clone());
+    let api = ProviderApi::new(pve, &state.key, &http);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read_debug = format!("{read:?}");
+    apply_read(&mut state, read, NOW);
+
+    // `/cluster/resources?type=vm` is read once per round (shared with limits), never fetched twice.
+    let asked = http.asked();
+    assert_eq!(asked.iter().filter(|path| path.as_str() == "/cluster/resources?type=vm").count(), 1);
+    assert_eq!(asked.iter().filter(|path| path.as_str() == "/cluster/resources?type=node").count(), 1);
+
+    let snap = provider_snapshot(pve, &state, NOW);
+    assert_eq!(snap.id, ComputeProviderId::Proxmox);
+    assert_eq!(snap.status, ComputeProviderStatus::Ok);
+    assert_eq!(snap.can_start, Some(true));
+    assert_eq!(snap.limits, [ComputeLimit { kind: ComputeLimitKind::ActiveSandboxes, used: 1.0, max: None, resets_at_ms: None }]);
+    assert_eq!(snap.sandboxes.len(), 2, "only non-template guests in the sandboxes pool");
+    let running = snap.sandboxes.iter().find(|s| s.id == "pve:500").unwrap();
+    assert_eq!(running.size, "lxc · pve-01");
+    assert!(matches!(running.load, ComputeLoad::Read { cpu, memory, .. } if (cpu - 0.30).abs() < 1e-6 && (memory - 0.25).abs() < 1e-6));
+    assert_eq!(running.stops_at_ms, Some(1_800_006_900_000));
+
+    // Direct guest URLs when listed, falling back to pool view when unlisted.
+    let lxc = state.sandboxes.iter().find(|s| s.id == "pve:500");
+    let kvm = state.sandboxes.iter().find(|s| s.id == "pve:501");
+    assert_eq!(pve.dashboard_url_for_key("pve:500", Some(&key), lxc), "https://10.0.0.10:8006/#v1:0:=lxc/500");
+    assert_eq!(pve.dashboard_url_for_key("pve:501", Some(&key), kvm), "https://10.0.0.10:8006/#v1:0:=qemu/501");
+    assert_eq!(pve.dashboard_url_for_key("pve:999", Some(&key), None), "https://10.0.0.10:8006/#v1:0:=pool/sandboxes");
+
+    let json = serde_json::to_string(&snap).unwrap();
+    let kept = format!("{:?}{:?}{:?}{read_debug}", state.sandboxes, state.key, state.loads);
+    for secret in ["FAKE_PVE_SECRET", "PRIVATE_NOTE", "SECRET_SSH_KEY", "10.0.0.50", "SECRET_CLOUD_INIT_PASSWORD", "SECRET_IN_500_BODY"] {
+        assert!(!json.contains(secret), "{secret} in snapshot");
+        assert!(!kept.contains(secret), "{secret} in state/read");
+    }
+}
+
+#[test]
+fn proxmox_limits_handles_empty_nodes_low_ram_http_errors_and_strict_public_tls() {
+    let pve = provider_by_id(ComputeProviderId::Proxmox).unwrap();
+    let lan_key = ComputeKey::new("https://[fd00::10]:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
+    assert!(request_url(pve, &lan_key, "/cluster/resources?type=vm").is_some());
+
+    // Public FQDN enforces Strict TLS, never SelfSignedLan.
+    let pub_key = ComputeKey::new("https://pve.example.com:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
+    let pub_http = ProxmoxFakeHttp::new(
+        "https://pve.example.com:8006/api2/json",
+        "PVEAPIToken=auditor@pve!arbor=FAKE_PVE_SECRET",
+        ComputeTlsMode::Strict,
+    );
+    pub_http.answer("/cluster/resources?type=vm", 200, r#"{"data":[]}"#);
+    // Empty node list (e.g. pool-scoped token without Sys.Audit): readiness is unknown, not blocked.
+    pub_http.answer("/cluster/resources?type=node", 200, r#"{"data":[]}"#);
+    let mut state = Live::new(pub_key.clone());
+    let api = ProviderApi::new(pve, &pub_key, &pub_http);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW);
+    let snap = provider_snapshot(pve, &state, NOW);
+    assert_eq!(snap.status, ComputeProviderStatus::Ok);
+    assert_eq!(snap.can_start, None);
+    assert_eq!(snap.start_block, None);
+
+    // Online node with < 2 GiB free RAM blocks starts with ComputeStartBlock::Other.
+    pub_http.answer(
+        "/cluster/resources?type=node",
+        200,
+        serde_json::json!({
+            "data": [
+                { "type": "node", "node": "pve-01", "status": "online", "mem": 31_000_000_000_u64, "maxmem": 32_000_000_000_u64 }
+            ]
+        })
+        .to_string(),
+    );
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW + 60_000);
+    let snap = provider_snapshot(pve, &state, NOW + 60_000);
+    assert_eq!(snap.can_start, Some(false));
+    assert_eq!(snap.start_block, Some(ComputeStartBlock::Other));
+
+    // 403 on nodes marks LimitsNeedScope without losing the list.
+    pub_http.answer("/cluster/resources?type=node", 403, r#"{"message":"SECRET_403"}"#);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW + 120_000);
+    assert_eq!(state.status, ComputeProviderStatus::LimitsNeedScope);
+
+    // 401 on list marks Refused; 595 (Proxmox node proxy error) marks Unreachable.
+    pub_http.answer("/cluster/resources?type=vm", 401, r#"{"message":"No ticket"}"#);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW + 180_000);
+    assert_eq!(state.status, ComputeProviderStatus::Refused);
+
+    pub_http.answer("/cluster/resources?type=vm", 595, r#"{"message":"No route to host"}"#);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW + 240_000);
+    assert_eq!(state.status, ComputeProviderStatus::Unreachable);
+}
+
+#[test]
+fn proxmox_config_fanout_prioritizes_running_guests_bounds_concurrency_and_reads_all_inline_loads() {
+    let pve = provider_by_id(ComputeProviderId::Proxmox).unwrap();
+    let key = ComputeKey::new("https://10.0.0.10:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
+    let http = ProxmoxFakeHttp::new(
+        "https://10.0.0.10:8006/api2/json",
+        "PVEAPIToken=auditor@pve!arbor=FAKE_PVE_SECRET",
+        ComputeTlsMode::SelfSignedLan,
+    );
+    let mut rows = Vec::new();
+    // 50 stopped guests listed first (low VMIDs), followed by 30 running guests (higher VMIDs).
+    for vmid in 100..150 {
+        rows.push(serde_json::json!({
+            "vmid": vmid, "type": "lxc", "node": "pve-01", "name": format!("stopped-{vmid}"),
+            "status": "stopped", "pool": "sandboxes", "template": 0,
+            "maxcpu": 2, "cpu": 0.0, "mem": 0, "maxmem": 4294967296_u64, "uptime": 0
+        }));
+    }
+    for vmid in 500..530 {
+        rows.push(serde_json::json!({
+            "vmid": vmid, "type": "lxc", "node": "pve-01", "name": format!("running-{vmid}"),
+            "status": "running", "pool": "sandboxes", "template": 0,
+            "maxcpu": 4, "cpu": 0.40, "mem": 2147483648_u64, "maxmem": 8589934592_u64, "uptime": 600
+        }));
+        http.answer(
+            &format!("/nodes/pve-01/lxc/{vmid}/config"),
+            200,
+            serde_json::json!({
+                "data": { "description": "pvebox-meta:{\"created_at\":1799999400,\"expires_at\":1800006600}\n" }
+            })
+            .to_string(),
+        );
+    }
+    http.answer("/cluster/resources?type=vm", 200, serde_json::json!({ "data": rows }).to_string());
+    http.answer(
+        "/cluster/resources?type=node",
+        200,
+        serde_json::json!({ "data": [{ "type": "node", "node": "pve-01", "status": "online", "mem": 4294967296_u64, "maxmem": 68719476736_u64 }] }).to_string(),
+    );
+
+    let mut state = Live::new(key);
+    let api = ProviderApi::new(pve, &state.key, &http);
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    apply_read(&mut state, read, NOW);
+    let snap = provider_snapshot(pve, &state, NOW);
+
+    let config_calls: Vec<String> = http.asked().into_iter().filter(|p| p.ends_with("/config")).collect();
+    assert_eq!(config_calls.len(), 48, "config fan-out stays within MAX_CONFIG_READS");
+    assert!(http.most_open.load(Ordering::SeqCst) <= 8, "config fan-out concurrency is bounded");
+    // Every single running guest (30 > LOADS_PER_ROUND=24) got both its `/config` TTL and its inline load reading.
+    let running: Vec<&ComputeSandbox> = snap.sandboxes.iter().filter(|s| s.state == ComputeSandboxState::Running).collect();
+    assert_eq!(running.len(), 30);
+    assert!(running.iter().all(|s| s.stops_at_ms == Some(1_800_006_600_000)));
+    assert!(running.iter().all(|s| matches!(s.load, ComputeLoad::Read { .. })));
 }

@@ -258,6 +258,7 @@ impl WireSandbox {
             monitoring_off: self.monitoring == Some(false),
             label_machine: labels.machine,
             label_session: labels.session,
+            load_hint: None,
         })
     }
 }
@@ -562,7 +563,7 @@ impl ComputeProvider for Boat {
         })
     }
 
-    fn limits<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
+    fn limits<'a>(&'a self, api: &'a dyn ComputeGet, _listed: &'a [ListedSandbox]) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
         Box::pin(async move {
             let body = boat_reply(api.get("/limits").await?)?;
             let limits: WireLimits = serde_json::from_str(&body).map_err(|_| ComputeFailure::Unexpected)?;

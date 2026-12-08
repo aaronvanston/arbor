@@ -86,7 +86,7 @@ const HomeComputeProvider = memo(function HomeComputeProvider({ provider, onNavi
         disabled={!onNavigate}
         className="grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-3 px-4 py-3.5 text-left outline-none transition-colors hover:bg-accent/40 focus-visible:bg-accent disabled:cursor-default sm:grid-cols-[minmax(0,1fr)_minmax(9rem,16rem)_auto]"
       >
-        <span className="flex min-w-0 items-center gap-3">
+        <span className={cn('flex min-w-0 items-center gap-3', !hours && !provider.capabilities.cost && 'col-span-full')}>
           <span className="flex size-8 shrink-0 items-center justify-center rounded-md border border-border/70 bg-background p-1.5 dark:bg-input/32">
             <ComputeProviderMark provider={provider.id} className="size-full" />
           </span>
@@ -117,9 +117,9 @@ const HomeComputeProvider = memo(function HomeComputeProvider({ provider, onNavi
               <span className="text-xs text-muted-foreground">{t('compute.home.hoursLeft')}</span>
             </span>
           </>
-        ) : (
+        ) : provider.capabilities.cost ? (
           <span className="text-xs text-muted-foreground sm:col-span-2 sm:justify-self-end">{t('compute.home.noHours')}</span>
-        )}
+        ) : null}
       </button>
       {line ? <HomeComputeProblem provider={provider} line={line} now={now} onNavigate={onNavigate} /> : null}
     </div>

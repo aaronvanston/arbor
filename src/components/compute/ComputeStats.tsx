@@ -29,6 +29,7 @@ export function ComputeStats({ providers, nowMs, stale }: {
 }) {
   const { t } = useI18n();
   const sandboxes = allSandboxes(providers);
+  const hasCost = providers.some((provider) => provider.capabilities.cost);
   const totals = computeTotals(sandboxes);
   const agents = agentsFigure(sandboxes);
   const maxes = providers.map((provider) => findLimit(provider, 'activeSandboxes')?.max ?? null);
@@ -72,11 +73,11 @@ export function ComputeStats({ providers, nowMs, stale }: {
           : reset ? t('compute.page.stat.hoursIdle', { when: reset }) : null;
 
   return (
-    <StatsGrid columns={4} className={cn(stale && 'opacity-60')}>
+    <StatsGrid columns={hasCost ? 4 : 3} className={cn(stale && 'opacity-60')}>
       <StatBlock
         label={t('compute.page.stat.running')}
         value={<Figure value={totals.running} rest={max !== null ? t('compute.page.stat.of', { max: formatNumber(max) }) : null} />}
-        hint={totals.running ? `${sizes} · ${t('compute.sizeLine', { vcpus: totals.vcpus, memory: formatNumber(totals.memoryGb) })}` : t('compute.page.stat.runningNone')}
+        hint={totals.running ? `${sizes} · ${t('compute.sizeLine', { vcpus: totals.vcpus, memory: formatNumber(totals.memoryGb) })}` : t(hasCost ? 'compute.page.stat.runningNone' : 'compute.page.stat.runningNoneNoCost')}
       />
       <StatBlock
         label={t('compute.page.stat.agents')}
@@ -92,12 +93,14 @@ export function ComputeStats({ providers, nowMs, stale }: {
           ? t('compute.page.stat.busyHint', { count: totals.hot })
           : !totals.read && providers.some(loadNeedsKey) ? t('compute.load.keyCantRead') : undefined}
       />
-      <StatBlock
-        label={t('compute.page.stat.hoursLeft')}
-        tone={hoursTone === 'error' ? 'danger' : hoursTone === 'warning' ? 'warning' : 'default'}
-        value={hours ? <Figure value={formatNumber(Math.floor(hours.left))} rest={t('compute.page.stat.of', { max: formatNumber(hours.max) })} /> : '—'}
-        hint={hoursHint}
-      />
+      {hasCost ? (
+        <StatBlock
+          label={t('compute.page.stat.hoursLeft')}
+          tone={hoursTone === 'error' ? 'danger' : hoursTone === 'warning' ? 'warning' : 'default'}
+          value={hours ? <Figure value={formatNumber(Math.floor(hours.left))} rest={t('compute.page.stat.of', { max: formatNumber(hours.max) })} /> : '—'}
+          hint={hoursHint}
+        />
+      ) : null}
     </StatsGrid>
   );
 }

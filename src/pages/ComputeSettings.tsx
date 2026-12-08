@@ -41,6 +41,8 @@ export const linkCommand = (provider: ComputeProviderId) =>
 export const LOAD_KEY_COMMANDS: Readonly<Record<ComputeProviderId, string | null>> = {
   // Boat answers its process list, the only place a sandbox's load is, only to a key that may `exec`.
   boat: 'boat api-key create arbor --actions sandbox.read,account.read,exec --ttl 365d',
+  // Proxmox's read-only audit token already reads CPU and memory usage from cluster resources.
+  proxmox: null,
 };
 
 /** The command that drops a link made with `linkCommand`; labels at the provider are the provider's to change. */
@@ -91,7 +93,7 @@ export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => voi
     void loadCompute();
   }, []);
   const linked = linkedCount(snapshot);
-  const anyConnected = Boolean(snapshot?.providers.length);
+  const connectedIds = snapshot?.providers.map((provider) => provider.id) ?? [];
   return (
     <Page>
       <PageTopbar>
@@ -107,10 +109,10 @@ export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => voi
         <SettingsSection settingId="compute.linking" title={t('compute.settings.linking.title')}>
           <SettingsRow title={t('compute.settings.linking.tell')} description={t('compute.settings.linking.description')} />
           {/* The commands are no use before there's a provider to list sandboxes: until then, only what linking is for. */}
-          {anyConnected ? (
+          {connectedIds.length ? (
             <>
-              {COMPUTE_PROVIDER_IDS.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.command')} command={linkCommand(id)} />)}
-              {COMPUTE_PROVIDER_IDS.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.unlink')} command={unlinkCommand(id)} />)}
+              {connectedIds.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.command')} command={linkCommand(id)} />)}
+              {connectedIds.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.unlink')} command={unlinkCommand(id)} />)}
               <CommandRow caption={t('compute.settings.linking.labels')} command={LINK_LABELS} />
             </>
           ) : null}
@@ -141,14 +143,17 @@ function ConnectProvider({ provider }: { provider: ComputeProviderId }) {
   return (
     <>
       <SettingsRow title={<ProviderTitle provider={provider} />} description={t('compute.settings.provider.about')} />
-      <CommandRow caption={t('compute.settings.key.makeReadOnly', { provider: info.name })} command={info.readOnlyKeyCommand} />
+      <CommandRow
+        caption={t(loadKeyCommand === null ? 'compute.settings.key.makeReadOnlyAll' : 'compute.settings.key.makeReadOnly', { provider: info.name })}
+        command={info.readOnlyKeyCommand}
+      />
       {loadKeyCommand === null ? null : (
         <CommandRow caption={t('compute.settings.key.makeLoad', { provider: info.name })} command={loadKeyCommand} />
       )}
       <KeyField
         provider={provider}
         title={t('compute.settings.key.title')}
-        description={t('compute.settings.key.paste')}
+        description={t(provider === 'proxmox' ? 'compute.settings.key.pasteProxmox' : 'compute.settings.key.paste')}
         done={t('compute.settings.connectedToast', { provider: info.name })}
         submit={t('compute.settings.connect')}
       />

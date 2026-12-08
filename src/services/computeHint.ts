@@ -34,6 +34,13 @@ export const COMPUTE_PROVIDERS: Readonly<Record<ComputeProviderId, ComputeProvid
     readOnlyKeyCommand: 'boat api-key create arbor --actions sandbox.read,account.read --ttl 365d',
     limitsScope: 'account.read',
   },
+  proxmox: {
+    id: 'proxmox',
+    name: 'Proxmox',
+    keyPlaceholder: 'https://pve.lan:8006|user@pve!token=secret',
+    readOnlyKeyCommand: 'pveum user token add <user>@pve arbor --privsep 1 && pveum acl modify / -token "<user>@pve!arbor" -role PVEAuditor',
+    limitsScope: null,
+  },
 };
 
 export const COMPUTE_PROVIDER_IDS = Object.keys(COMPUTE_PROVIDERS) as ComputeProviderId[];
