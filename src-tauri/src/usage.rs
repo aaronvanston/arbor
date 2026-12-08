@@ -775,6 +775,10 @@ fn publish_record_changes(app: &tauri::AppHandle, changes: RecordChanges) {
         return;
     }
     app.state::<UsageCollectorState>().adjust_total_records(changes);
+    notify_usage_updated(app);
+}
+
+fn notify_usage_updated(app: &tauri::AppHandle) {
     let send = |app: &tauri::AppHandle| {
         let _ = app.emit(USAGE_UPDATED_EVENT, Local::now().to_rfc3339());
     };
@@ -4258,21 +4262,176 @@ mod tests {
         for (model, prompt, completion) in [
             ("gpt-6-sol", 2.0, 10.0),
             ("gpt-6-luna", 0.1, 0.5),
+            ("gpt-6.1-sol", 2.0, 10.0),
+            ("gpt-6.1-terra", 1.0, 5.0),
+            ("gpt-6.2-sol", 2.0, 10.0),
+            ("gpt-6.2-astra", 8.0, 40.0),
             ("claude-opus-5-5", 4.0, 20.0),
+            ("claude-fable-5-2", 8.0, 40.0),
+            ("claude-sonnet-5-5", 2.0, 10.0),
+            ("claude-haiku-5-5", 0.1, 0.5),
         ] {
             let (price, found) = match_model_price(&bundled, model).unwrap();
             assert_eq!(found, PriceMatch::Exact, "{model}");
             assert_eq!((price.prompt, price.completion), (prompt, completion), "{model}");
         }
-        // The fast tier costs twice as much for the GPT-6 models.
+        // The fast tier costs twice as much for the GPT-6 / 6.1 / 6.2 models, and 272k+ inputs use long-context rates.
         let tokens = CostTokens {
             input: 1_000_000,
             output: 1_000_000,
             ..CostTokens::default()
         };
-        let sol = &bundled["gpt-6-sol"];
-        assert!((cost_for_price("gpt-6-sol", "default", &tokens, sol) - 12.0).abs() < 0.000001);
-        assert!((cost_for_price("gpt-6-sol", "priority", &tokens, sol) - 24.0).abs() < 0.000001);
+        for model in ["gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"] {
+            let sol = &bundled[model];
+            assert!((cost_for_price(model, "default", &tokens, sol) - 12.0).abs() < 0.000001, "{model}");
+            assert!((cost_for_price(model, "priority", &tokens, sol) - 24.0).abs() < 0.000001, "{model}");
+            assert_eq!(long_context_tier(model), Some(1), "{model}");
+        }
+        assert_eq!(long_context_tier("gpt-6.1-terra"), Some(1));
+        assert_eq!(long_context_tier("gpt-6.2-astra"), Some(1));
+    }
+
+    #[test]
+    fn auto_price_sync_tracker_coalesces_bursts_and_respects_cooldown() {
+        let mut tracker = AutoPriceSyncTracker::default();
+        let t0 = std::time::Instant::now();
+        let seen = vec![
+            ("gpt-6.2-sol".to_string(), String::new()),
+            ("brand-new-model".to_string(), String::new()),
+            ("unknown".to_string(), String::new()),
+        ];
+        let candidates = tracker.unchecked_candidates(&seen, t0);
+        assert_eq!(candidates.len(), 2);
+        // One model is already exact-priced, the other is missing -> triggers sync once.
+        assert!(tracker.note_checked(&["gpt-6.2-sol".into()], &["brand-new-model".into()], t0));
+        // While in flight, another missing model does not spawn a second sync.
+        assert!(!tracker.note_checked(&[], &["second-new-model".into()], t0));
+        // After finishing without change, exact model stays cached and missing model waits out its cooldown.
+        tracker.finish(false);
+        assert!(tracker.unchecked_candidates(&seen, t0 + Duration::from_secs(30)).is_empty());
+        // Within burst spacing (60s), a different unknown model is coalesced; after 60s it triggers.
+        let other = vec![("third-new-model".to_string(), String::new())];
+        assert!(!tracker.note_checked(&[], &["third-new-model".into()], t0 + Duration::from_secs(30)));
+        assert!(tracker.note_checked(&[], &["third-new-model".into()], t0 + AUTO_SYNC_MIN_SPACING));
+        tracker.finish(true);
+        // Once the retry cooldown expires, the original unpriced model is eligible again.
+        let retry = tracker.unchecked_candidates(&seen, t0 + UNPRICED_MODEL_RETRY_COOLDOWN);
+        assert_eq!(retry.len(), 2);
+        // Invalidating resets both caches.
+        tracker.invalidate();
+        assert_eq!(tracker.unchecked_candidates(&other, t0).len(), 1);
+        // Periodic sync ignores "unknown" and records permanently unpriced models in the 6h cooldown.
+        let t1 = t0 + UNPRICED_MODEL_RETRY_COOLDOWN + AUTO_SYNC_MIN_SPACING;
+        assert!(!tracker.try_begin_periodic(false, &["unknown".into()], t1));
+        assert!(tracker.try_begin_periodic(false, &["custom-local-llm".into()], t1));
+        tracker.finish(false);
+        // One hour later (still fresh, still within 6h cooldown), periodic sync does not re-fetch.
+        assert!(!tracker.try_begin_periodic(
+            false,
+            &["custom-local-llm".into()],
+            t1 + Duration::from_secs(60 * 60),
+        ));
+        // After the 6h cooldown elapses, periodic sync retries the gap.
+        assert!(tracker.try_begin_periodic(
+            false,
+            &["custom-local-llm".into()],
+            t1 + UNPRICED_MODEL_RETRY_COOLDOWN,
+        ));
+        tracker.finish(false);
+    }
+
+    #[tokio::test]
+    async fn auto_price_sync_fetches_new_model_from_models_dev_and_records_timestamp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let catalog_body = serde_json::json!({
+            "schemaVersion": 1,
+            "updatedAt": "2026-12-09",
+            "models": {
+                "gpt-6-sol": { "inputPer1M": 2.0, "outputPer1M": 10.0, "cacheReadPer1M": 0.2, "cacheCreationPer1M": 2.5 }
+            }
+        })
+        .to_string();
+        let models_dev_body = serde_json::json!({
+            "openai": {
+                "models": {
+                    "gpt-7-helios": {
+                        "id": "gpt-7-helios",
+                        "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.15, "cache_write": 3.75 }
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else { break };
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = if req.contains("/models-dev.json") {
+                    &models_dev_body
+                } else {
+                    &catalog_body
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let root = test_root("auto-price-sync");
+        let mut connection = open_test_database(&root);
+        insert_usage_records(
+            &mut connection,
+            &[sample_record("req-1", "2026-12-09T08:00:00+11:00", "gpt-7-helios")],
+        )
+        .unwrap();
+        upsert_model_price(&connection, &test_price("gpt-6-sol", 99.0, "manual")).unwrap();
+        drop(connection);
+
+        let catalog_url = format!("http://{addr}/model_prices.json");
+        let models_dev_url = format!("http://{addr}/models-dev.json");
+        let (first, changed_first) =
+            sync_model_prices_from_urls(&root, "", &catalog_url, &models_dev_url, 1_796_765_000_000)
+                .await
+                .unwrap();
+        assert!(changed_first);
+        assert_eq!(first.filled, vec!["gpt-7-helios".to_string()]);
+        assert_eq!(first.skipped, 1);
+
+        let connection = open_usage_database_at(&root).unwrap();
+        let prices = load_model_prices(&connection).unwrap();
+        assert_eq!(prices["gpt-7-helios"].prompt, 3.0);
+        assert_eq!(prices["gpt-7-helios"].source, "models.dev");
+        assert_eq!(prices["gpt-6-sol"].source, "manual");
+        assert_eq!(prices["gpt-6-sol"].prompt, 99.0);
+        let synced_at: String = connection
+            .query_row(
+                "SELECT value FROM usage_metadata WHERE key = ?1",
+                params![MODEL_PRICE_AUTO_SYNC_METADATA_KEY],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(synced_at, "1796765000000");
+        drop(connection);
+
+        // Second sync with identical catalogs reports no effective price change.
+        let (_, changed_second) =
+            sync_model_prices_from_urls(&root, "", &catalog_url, &models_dev_url, 1_796_765_000_100)
+                .await
+                .unwrap();
+        assert!(!changed_second);
+
+        server.abort();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -168,6 +168,7 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
     let mut subscription_config: Option<(u16, String)> = None;
     let mut subscribe_retry_at = tokio::time::Instant::now();
     let mut next_inbox_cleanup_at = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
+    let mut next_price_sync_check_at = tokio::time::Instant::now();
     let mut next_inbox_recovery_at = tokio::time::Instant::now();
     let mut next_core_check_at = tokio::time::Instant::now();
     let mut core_ready = false;
@@ -200,11 +201,16 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             storage::apply_usage_retention(&app, &root, &config);
             next_inbox_cleanup_at = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
         }
+        if tokio::time::Instant::now() >= next_price_sync_check_at {
+            maybe_spawn_periodic_price_sync(&app, &root, &config);
+            next_price_sync_check_at = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
+        }
         if tokio::time::Instant::now() >= next_inbox_recovery_at {
             let recovered = open_usage_database_at(&root)
-                .and_then(|mut connection| process_usage_inbox(&mut connection, &config));
+                .and_then(|mut connection| process_usage_inbox_tracking_models(&mut connection, &config));
             match recovered {
-                Ok(saved) if saved > 0 => {
+                Ok((saved, seen_models)) if saved > 0 => {
+                    maybe_spawn_price_sync_for_models(&app, &root, &config, &seen_models);
                     set_collector_status(
                         &app,
                         CollectorState::Collecting,
@@ -252,8 +258,9 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
                     subscription = Some(next_subscription);
                     subscription_config = Some((config.port, config.management_secret_key.clone()));
                     set_collector_status(&app, CollectorState::Collecting, "Connected to the core's live usage feed", None);
-                    match backfill_usage_queue(&root, &config).await {
-                        Ok(saved) => {
+                    match backfill_usage_queue_tracking_models(&root, &config).await {
+                        Ok((saved, seen_models)) => {
+                            maybe_spawn_price_sync_for_models(&app, &root, &config, &seen_models);
                             publish_collected_records(
                                 &app,
                                 saved,
@@ -295,13 +302,14 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             };
             match message {
                 Ok(Ok(payload)) => {
-                    match persist_raw_usage_message_from_source(
+                    match persist_raw_usage_message_tracking_models(
                         &root,
                         "redis_subscribe:usage",
                         payload,
                         &config,
                     ) {
-                        Ok(saved) => {
+                        Ok((saved, seen_models)) => {
+                            maybe_spawn_price_sync_for_models(&app, &root, &config, &seen_models);
                             publish_collected_records(
                                 &app,
                                 saved,
@@ -349,8 +357,9 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
                 retry_seconds = 1;
                 wait_or_cancel(&token, 1).await;
             }
-            Ok(items) => match persist_queue_items(&root, items, &config) {
-                Ok(saved) => {
+            Ok(items) => match persist_queue_items_tracking_models(&root, "http_pull", items, &config) {
+                Ok((saved, seen_models)) => {
+                    maybe_spawn_price_sync_for_models(&app, &root, &config, &seen_models);
                     publish_collected_records(
                         &app,
                         saved,
@@ -374,22 +383,28 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
     }
 }
 
-pub(super) async fn backfill_usage_queue(root: &Path, config: &GuiConfigFile) -> Result<usize, String> {
+pub(super) async fn backfill_usage_queue_tracking_models(
+    root: &Path,
+    config: &GuiConfigFile,
+) -> Result<(usize, Vec<(String, String)>), String> {
     let mut saved_total = 0_usize;
+    let mut seen_models = Vec::new();
     loop {
         let items = fetch_usage_queue(config).await?;
         let fetched = items.len();
         if fetched == 0 {
-            return Ok(saved_total);
+            return Ok((saved_total, seen_models));
         }
-        saved_total = saved_total.saturating_add(persist_queue_items_from_source(
+        let (saved, batch_models) = persist_queue_items_tracking_models(
             root,
             "http_backfill",
             items,
             config,
-        )?);
+        )?;
+        saved_total = saved_total.saturating_add(saved);
+        seen_models.extend(batch_models);
         if fetched < USAGE_QUEUE_BATCH_SIZE {
-            return Ok(saved_total);
+            return Ok((saved_total, seen_models));
         }
     }
 }
@@ -462,23 +477,24 @@ pub(super) fn set_collector_status(
     });
 }
 
+#[cfg(test)]
 pub(super) fn persist_queue_items(
     root: &Path,
     items: Vec<Value>,
     config: &GuiConfigFile,
 ) -> Result<usize, String> {
-    persist_queue_items_from_source(root, "http_pull", items, config)
+    persist_queue_items_tracking_models(root, "http_pull", items, config).map(|(saved, _)| saved)
 }
 
-pub(super) fn persist_queue_items_from_source(
+pub(super) fn persist_queue_items_tracking_models(
     root: &Path,
     source: &str,
     items: Vec<Value>,
     config: &GuiConfigFile,
-) -> Result<usize, String> {
+) -> Result<(usize, Vec<(String, String)>), String> {
     let mut connection = open_usage_database_at(root)?;
     enqueue_usage_queue_items(&mut connection, source, items)?;
-    process_usage_inbox(&mut connection, config)
+    process_usage_inbox_tracking_models(&mut connection, config)
 }
 
 pub(super) fn enqueue_usage_queue_items(
@@ -571,25 +587,43 @@ pub(super) fn is_ignorable_usage_message(raw: &str) -> bool {
             .is_some_and(|enabled| enabled)
 }
 
+#[cfg(test)]
 pub(super) fn persist_raw_usage_message_from_source(
     root: &Path,
     source: &str,
     raw_message: String,
     config: &GuiConfigFile,
 ) -> Result<usize, String> {
-    let mut connection = open_usage_database_at(root)?;
-    enqueue_usage_raw_messages(&mut connection, source, vec![raw_message])?;
-    process_usage_inbox(&mut connection, config)
+    persist_raw_usage_message_tracking_models(root, source, raw_message, config).map(|(saved, _)| saved)
 }
 
+pub(super) fn persist_raw_usage_message_tracking_models(
+    root: &Path,
+    source: &str,
+    raw_message: String,
+    config: &GuiConfigFile,
+) -> Result<(usize, Vec<(String, String)>), String> {
+    let mut connection = open_usage_database_at(root)?;
+    enqueue_usage_raw_messages(&mut connection, source, vec![raw_message])?;
+    process_usage_inbox_tracking_models(&mut connection, config)
+}
+
+#[cfg(test)]
 pub(super) fn process_usage_inbox(
     connection: &mut Connection,
     config: &GuiConfigFile,
 ) -> Result<usize, String> {
+    process_usage_inbox_tracking_models(connection, config).map(|(saved, _)| saved)
+}
+
+pub(super) fn process_usage_inbox_tracking_models(
+    connection: &mut Connection,
+    config: &GuiConfigFile,
+) -> Result<(usize, Vec<(String, String)>), String> {
     let _write_guard = lock_usage_writes();
     let rows = list_processable_usage_inbox(connection, USAGE_INBOX_PROCESS_LIMIT)?;
     if rows.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
     let mut valid_rows = Vec::with_capacity(rows.len());
     let mut records = Vec::with_capacity(rows.len());
@@ -607,8 +641,12 @@ pub(super) fn process_usage_inbox(
         }
     }
     if records.is_empty() {
-        return Ok(0);
+        return Ok((0, Vec::new()));
     }
+    let seen_models: Vec<(String, String)> = records
+        .iter()
+        .map(|record| (record.model.clone(), record.alias.clone()))
+        .collect();
 
     let persist_result = (|| -> Result<usize, String> {
         let transaction = connection
@@ -636,7 +674,7 @@ pub(super) fn process_usage_inbox(
         Ok(inserted)
     })();
     match persist_result {
-        Ok(inserted) => Ok(inserted),
+        Ok(inserted) => Ok((inserted, seen_models)),
         Err(error) => {
             mark_usage_inbox_process_failed(connection, &valid_rows, &error)?;
             Err(error)

@@ -269,6 +269,19 @@ impl Store {
         }
     }
 
+    /// Removes one table's files from the manifest, keeping replaced files around for [`KEPT_AFTER_REPLACING`]
+    /// so concurrent readers finish cleanly. Other tables are untouched.
+    pub fn clear_table(&mut self, name: &str) -> Result<(), String> {
+        let Some(table) = TABLES.iter().find(|table| table.name == name) else {
+            return Err(format!("Unknown table {name}"));
+        };
+        let replaced = self.parts(name).to_vec();
+        if replaced.is_empty() {
+            return Ok(());
+        }
+        self.swap(table, Ok(()), replaced, Vec::new())
+    }
+
     /// Sets how long a file a merge replaced is kept, for whoever knows nothing else reads the tables.
     pub fn keep_replaced_for(&mut self, keep: Duration) {
         self.keep = keep;
@@ -1174,6 +1187,32 @@ mod tests {
         fs::write(root.join(MANIFEST), "{}").unwrap();
         Store::clear(&root);
         assert_eq!(files(&root), ["state.db"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn clear_table_empties_only_that_table_and_preserves_other_tables() {
+        let Some(engine) = engine() else { return };
+        let root = temp_dir("clear-table");
+        let mut store = Store::open(&root).unwrap();
+        let mut batch = store.batch().unwrap();
+        batch.add(&Origin { agent: Agent::Claude, machine: "cam-mbp", source: "one" }, &parse(Agent::Claude, Detail::Everything, &claude::tests::session())).unwrap();
+        batch.add_proxy(&[proxy(1, false), proxy(2, true)]).unwrap();
+        store.write(batch, &engine).unwrap();
+        assert!(!store.parts("lines").is_empty());
+        assert!(!store.parts("proxy_requests").is_empty());
+
+        store.clear_table("proxy_requests").unwrap();
+        assert!(store.parts("proxy_requests").is_empty());
+        assert!(!store.parts("lines").is_empty());
+        assert!(!store.manifest.replaced.is_empty());
+        assert_eq!(ask(&engine, &store, "SELECT count(*) AS n FROM proxy_requests")[0]["n"], 0);
+        assert!(ask(&engine, &store, "SELECT count(*) AS n FROM lines")[0]["n"].as_u64().unwrap() > 0);
+        // Clearing an already-empty table is a no-op; unknown tables error cleanly.
+        let next = store.next();
+        store.clear_table("proxy_requests").unwrap();
+        assert_eq!(store.next(), next);
+        assert!(store.clear_table("no_such_table").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 }

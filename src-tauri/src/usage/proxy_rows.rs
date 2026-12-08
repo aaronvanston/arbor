@@ -16,6 +16,12 @@ impl Pricer {
     pub(crate) fn load(connection: &Connection) -> Result<Self, String> {
         Ok(Self { prices: load_model_prices(connection)?, priced: HashMap::new() })
     }
+
+    /// Deterministic hash of the active pricing table and rules; changes whenever a saved price is added,
+    /// edited, synced or removed so the archive knows when `proxy_requests` needs re-pricing.
+    pub(crate) fn fingerprint(&self) -> String {
+        model_prices_fingerprint(&self.prices)
+    }
 }
 
 /// Up to `limit` requests numbered above `after`, lowest first, each with what it cost at today's prices the way the
@@ -124,5 +130,33 @@ mod tests {
         for kept_back in ["what was said", "10.0.0.9", "sk-display", "cam@example.com"] {
             assert!(!all.contains(kept_back), "{kept_back}");
         }
+    }
+
+    #[test]
+    fn pricer_fingerprint_changes_when_a_saved_price_changes() {
+        let connection = schema::test_database();
+        let before = Pricer::load(&connection).unwrap().fingerprint();
+        assert_eq!(before, Pricer::load(&connection).unwrap().fingerprint());
+        upsert_model_price(
+            &connection,
+            &ModelPrice {
+                model: "made-up-model".to_string(),
+                prompt: 3.0,
+                completion: 15.0,
+                cache: 0.3,
+                cache_read: 0.3,
+                cache_creation: 3.75,
+                prompt_configured: true,
+                completion_configured: true,
+                cache_read_configured: true,
+                cache_creation_configured: true,
+                source: "models.dev".to_string(),
+                source_model_id: "openai/made-up-model".to_string(),
+                updated_at_ms: 1,
+            },
+        )
+        .unwrap();
+        let after = Pricer::load(&connection).unwrap().fingerprint();
+        assert_ne!(before, after);
     }
 }

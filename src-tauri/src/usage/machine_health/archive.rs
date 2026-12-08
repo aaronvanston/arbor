@@ -1264,8 +1264,9 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
                 let started = std::time::Instant::now();
                 let copied = crate::usage::open_usage_database().and_then(|usage| {
                     let mut pricer = crate::usage::proxy_rows::Pricer::load(&usage)?;
+                    let prices_fingerprint = pricer.fingerprint();
                     let mut next = |after: u64, limit: u32| crate::usage::proxy_rows::proxy_requests(&usage, &mut pricer, after, limit);
-                    let mut proxy = analytics::proxy_pass(&tables, &engine, extract_options.detail, analytics::MERGE_AT, &mut next, &|| token.is_cancelled() || started.elapsed() >= ANALYTICS_MAX_TIME)?;
+                    let mut proxy = analytics::proxy_pass(&tables, &engine, extract_options.detail, analytics::MERGE_AT, &prices_fingerprint, &mut next, &|| token.is_cancelled() || started.elapsed() >= ANALYTICS_MAX_TIME)?;
                     // Then how the pull requests the sessions link to stand, from what GitHub has said of them,
                     // and a question to GitHub about the ones it hasn't been asked about lately: a repository and
                     // a number each, as the Projects view asks.

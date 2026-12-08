@@ -618,9 +618,22 @@ pub(crate) struct ProxyReport {
 
 /// Copies the proxy's requests that aren't in the tables yet, lowest number first. `next` gives the requests
 /// numbered above a given one, up to as many as it's asked for; `stop` is asked between writes.
-pub(crate) fn proxy_pass(root: &Path, engine: &dyn Engine, detail: Detail, merge_at: usize, next: &mut dyn FnMut(u64, u32) -> Result<Vec<ProxyRequest>, String>, stop: &dyn Fn() -> bool) -> Result<ProxyReport, String> {
+/// When `prices_fingerprint` differs from the one the existing `proxy_requests` rows were priced at, only
+/// `proxy_requests` is cleared and copied again so newly priced or repriced models backfill automatically
+/// without touching transcript tables.
+pub(crate) fn proxy_pass(root: &Path, engine: &dyn Engine, detail: Detail, merge_at: usize, prices_fingerprint: &str, next: &mut dyn FnMut(u64, u32) -> Result<Vec<ProxyRequest>, String>, stop: &dyn Fn() -> bool) -> Result<ProxyReport, String> {
     let (mut tables, state) = open(root, detail)?;
     settle(&state, &tables)?;
+    if !prices_fingerprint.is_empty() && meta(&state, "proxyPrices")?.as_deref() != Some(prices_fingerprint) {
+        // Clear the table first; if interrupted before the cursor resets, `proxyPrices` still disagrees on
+        // the next pass so the reset finishes cleanly instead of leaving partial or duplicate rows.
+        tables.clear_table("proxy_requests")?;
+        let transaction = state.unchecked_transaction().map_err(state_error)?;
+        transaction.execute("DELETE FROM cursor WHERE name = 'proxy_requests'", []).map_err(state_error)?;
+        transaction.execute("DELETE FROM cursor_staged WHERE name = 'proxy_requests'", []).map_err(state_error)?;
+        transaction.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('proxyPrices', ?1)", [prices_fingerprint]).map_err(state_error)?;
+        transaction.commit().map_err(state_error)?;
+    }
     let mut report = ProxyReport::default();
     while !stop() {
         let after = state.query_row("SELECT value FROM cursor WHERE name = 'proxy_requests'", [], |row| row.get::<_, i64>(0)).optional().map_err(state_error)?.unwrap_or(0).max(0) as u64;
@@ -1236,9 +1249,10 @@ mod tests {
         };
         (1..=5).for_each(add);
         let mut pricer = Pricer::load(&usage).unwrap();
+        let fp = pricer.fingerprint();
         let mut asked: Vec<u64> = Vec::new();
         let mut copy = |engine: &dyn Engine, asked: &mut Vec<u64>| {
-            proxy_pass(&root(&fixture), engine, Detail::Everything, usize::MAX, &mut |after, limit| {
+            proxy_pass(&root(&fixture), engine, Detail::Everything, usize::MAX, &fp, &mut |after, limit| {
                 asked.push(after);
                 proxy_requests(&usage, &mut pricer, after, limit.min(2))
             }, &|| false)
@@ -1264,6 +1278,57 @@ mod tests {
         // What a failed request answered with, and the account's name, are nowhere in the tables.
         let all = serde_json::to_string(&copied).unwrap();
         assert!(!all.contains(SECRET_TEXT) && !all.contains("cam@example.com"));
+        let _ = fs::remove_dir_all(&fixture.base);
+    }
+
+    #[test]
+    fn proxy_requests_are_repriced_when_model_prices_change_without_touching_transcripts() {
+        use crate::usage::proxy_rows::{proxy_requests, Pricer};
+        let fixture = Fixture::new("analytics-proxy-reprice");
+        fixture.write(MAIN, &claude_session(&[("m1", 50)]));
+        assert!(fixture.pass().complete);
+        assert!(extract(&fixture, &everything()).complete);
+        let lines_before = rows(&fixture, "lines").len();
+        assert!(lines_before > 0);
+
+        let usage = crate::usage::schema::test_database();
+        crate::usage::schema::insert_request(
+            &usage,
+            "timestamp_ms, latency_ms, ttft_ms, model, provider, auth_index, session_id, input_tokens, output_tokens, source",
+            params![1_790_000_000_001_i64, 1200, 300, "brand-new-model", "codex", "a1", SID, 100_000, 10_000, "cam@example.com"],
+        );
+
+        // First copy: model is unpriced, so cost is null.
+        let mut pricer = Pricer::load(&usage).unwrap();
+        let fp1 = pricer.fingerprint();
+        let report = proxy_pass(&root(&fixture), &Copier, Detail::Everything, usize::MAX, &fp1, &mut |after, limit| {
+            proxy_requests(&usage, &mut pricer, after, limit)
+        }, &|| false).unwrap();
+        assert_eq!(report.copied, 1);
+        assert_eq!(rows(&fixture, "proxy_requests")[0]["cost"], serde_json::Value::Null);
+
+        // Add a price for the new model; fingerprint changes, so next pass re-copies only proxy_requests.
+        usage.execute(
+            "INSERT INTO model_prices (model, prompt_per_1m, completion_per_1m, cache_per_1m, cache_read_per_1m, cache_creation_per_1m, prompt_configured, completion_configured, cache_read_configured, cache_creation_configured, source, source_model_id, updated_at_ms) VALUES ('brand-new-model', 2.0, 10.0, 0.1, 0.1, 2.5, 1, 1, 1, 1, 'models.dev', 'openai/brand-new-model', 100)",
+            [],
+        ).unwrap();
+        let mut pricer2 = Pricer::load(&usage).unwrap();
+        let fp2 = pricer2.fingerprint();
+        assert_ne!(fp1, fp2);
+        let report2 = proxy_pass(&root(&fixture), &Copier, Detail::Everything, usize::MAX, &fp2, &mut |after, limit| {
+            proxy_requests(&usage, &mut pricer2, after, limit)
+        }, &|| false).unwrap();
+        assert_eq!(report2.copied, 1);
+        let repriced = rows(&fixture, "proxy_requests");
+        assert_eq!(repriced.len(), 1);
+        assert!(repriced[0]["cost"].as_f64().is_some_and(|cost| (cost - 0.3).abs() < 1e-6), "got {:?}", repriced[0]["cost"]);
+        // Transcript tables were left completely untouched.
+        assert_eq!(rows(&fixture, "lines").len(), lines_before);
+        // Same fingerprint again: nothing is copied.
+        let report3 = proxy_pass(&root(&fixture), &Copier, Detail::Everything, usize::MAX, &fp2, &mut |after, limit| {
+            proxy_requests(&usage, &mut pricer2, after, limit)
+        }, &|| false).unwrap();
+        assert_eq!(report3.copied, 0);
         let _ = fs::remove_dir_all(&fixture.base);
     }
 

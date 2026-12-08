@@ -21,6 +21,159 @@ pub(super) const MODELS_DEV_PROVIDERS: &[&str] = &[
     "alibaba",
 ];
 pub(super) const MODELS_DEV_PRICE_SOURCE: &str = "models.dev";
+pub(super) const MODEL_PRICE_AUTO_SYNC_METADATA_KEY: &str = "model_prices_auto_synced_at_ms";
+/// How often background sync refreshes prices from GitHub/models.dev even when no new model appeared.
+pub(super) const MODEL_PRICE_AUTO_SYNC_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
+/// Minimum wait before retrying an unpriced/guessed model that still had no exact catalog entry.
+pub(super) const UNPRICED_MODEL_RETRY_COOLDOWN: Duration = Duration::from_secs(6 * 60 * 60);
+/// Coalesces bursts of distinct unseen models into a single background catalog download.
+pub(super) const AUTO_SYNC_MIN_SPACING: Duration = Duration::from_secs(60);
+
+static PRICE_SYNC_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
+static AUTO_PRICE_SYNC_TRACKER: LazyLock<Mutex<AutoPriceSyncTracker>> =
+    LazyLock::new(|| Mutex::new(AutoPriceSyncTracker::default()));
+
+#[derive(Default)]
+pub(super) struct AutoPriceSyncTracker {
+    /// Models (lower-case) already confirmed to have an exact price in `load_model_prices`.
+    known_exact: HashSet<String>,
+    /// Unpriced or guess-only models we already checked remotely, mapped to when we tried.
+    retried_at: HashMap<String, std::time::Instant>,
+    last_started: Option<std::time::Instant>,
+    in_flight: bool,
+}
+
+impl AutoPriceSyncTracker {
+    pub(super) fn invalidate(&mut self) {
+        self.known_exact.clear();
+        self.retried_at.clear();
+    }
+
+    /// Returns models from `seen` that aren't cached as exact-priced and aren't inside their retry cooldown.
+    pub(super) fn unchecked_candidates(
+        &self,
+        seen: &[(String, String)],
+        now: std::time::Instant,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut batch_keys = HashSet::new();
+        for (model, alias) in seen {
+            let trimmed = model.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if !batch_keys.insert(key.clone()) {
+                continue;
+            }
+            if self.known_exact.contains(&key) {
+                continue;
+            }
+            if self
+                .retried_at
+                .get(&key)
+                .is_some_and(|at| now.saturating_duration_since(*at) < UNPRICED_MODEL_RETRY_COOLDOWN)
+            {
+                continue;
+            }
+            out.push((trimmed.to_string(), alias.trim().to_string()));
+        }
+        out
+    }
+
+    /// Records the result of checking `candidates` against the local price table, and returns whether
+    /// a background sync should launch now.
+    pub(super) fn note_checked(
+        &mut self,
+        exact_models: &[String],
+        missing_models: &[String],
+        now: std::time::Instant,
+    ) -> bool {
+        for model in exact_models {
+            let key = model.to_ascii_lowercase();
+            self.retried_at.remove(&key);
+            self.known_exact.insert(key);
+        }
+        if missing_models.is_empty() {
+            return false;
+        }
+        if self.in_flight {
+            return false;
+        }
+        if self
+            .last_started
+            .is_some_and(|at| now.saturating_duration_since(at) < AUTO_SYNC_MIN_SPACING)
+        {
+            return false;
+        }
+        for model in missing_models {
+            self.retried_at.insert(model.to_ascii_lowercase(), now);
+        }
+        self.in_flight = true;
+        self.last_started = Some(now);
+        true
+    }
+
+    /// Starts a periodic/catch-up sync if `stale` is true or any model in `non_exact_models` has
+    /// passed its retry cooldown. Records all `non_exact_models` in `retried_at` when launching so
+    /// permanently unknown models honor `UNPRICED_MODEL_RETRY_COOLDOWN` instead of re-fetching hourly.
+    pub(super) fn try_begin_periodic(
+        &mut self,
+        stale: bool,
+        non_exact_models: &[String],
+        now: std::time::Instant,
+    ) -> bool {
+        if self.in_flight {
+            return false;
+        }
+        if self
+            .last_started
+            .is_some_and(|at| now.saturating_duration_since(at) < AUTO_SYNC_MIN_SPACING)
+        {
+            return false;
+        }
+        let has_retryable_gap = non_exact_models.iter().any(|model| {
+            let trimmed = model.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("unknown") {
+                return false;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            self.retried_at
+                .get(&key)
+                .is_none_or(|at| now.saturating_duration_since(*at) >= UNPRICED_MODEL_RETRY_COOLDOWN)
+        });
+        if !stale && !has_retryable_gap {
+            return false;
+        }
+        for model in non_exact_models {
+            let trimmed = model.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+                self.retried_at.insert(trimmed.to_ascii_lowercase(), now);
+            }
+        }
+        self.in_flight = true;
+        self.last_started = Some(now);
+        true
+    }
+
+    pub(super) fn finish(&mut self, changed: bool) {
+        self.in_flight = false;
+        if changed {
+            self.known_exact.clear();
+        }
+    }
+}
+
+fn lock_auto_price_tracker() -> MutexGuard<'static, AutoPriceSyncTracker> {
+    AUTO_PRICE_SYNC_TRACKER
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+pub(super) fn invalidate_auto_price_tracker() {
+    lock_auto_price_tracker().invalidate();
+}
 
 #[derive(Clone, Default, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -188,7 +341,18 @@ pub(super) fn long_context_tier(model: &str) -> Option<usize> {
         "gemini-3-pro",
         "gemini-3.1-pro",
     ];
-    const FROM_272K: [&str; 6] = ["gpt-5.4", "gpt-5.5", "gpt-5.6", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"];
+    const FROM_272K: [&str; 10] = [
+        "gpt-5.4",
+        "gpt-5.5",
+        "gpt-5.6",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+        "gpt-6.1-sol",
+        "gpt-6.1-terra",
+        "gpt-6.2-astra",
+        "gpt-6.2-sol",
+    ];
     if FROM_200K.iter().any(|family| is_model_family(model, family)) {
         Some(0)
     } else if FROM_272K.iter().any(|family| is_model_family(model, family)) {
@@ -492,6 +656,10 @@ pub(super) fn service_tier_multiplier(model: &str) -> f64 {
     } else if is_model_family(model, "gpt-6-astra")
         || is_model_family(model, "gpt-6-sol")
         || is_model_family(model, "gpt-6-luna")
+        || is_model_family(model, "gpt-6.1-sol")
+        || is_model_family(model, "gpt-6.1-terra")
+        || is_model_family(model, "gpt-6.2-astra")
+        || is_model_family(model, "gpt-6.2-sol")
         || is_model_family(model, "gpt-5.6")
         || is_model_family(model, "gpt-5.4")
         || is_model_family(model, "gpt-5.4-mini")
@@ -505,6 +673,39 @@ pub(super) fn service_tier_multiplier(model: &str) -> f64 {
 
 pub(super) fn load_model_prices(connection: &Connection) -> Result<HashMap<String, ModelPrice>, String> {
     load_saved_model_prices(connection, true)
+}
+
+/// Deterministic digest of the active pricing table and billing rule version.
+pub(super) fn model_prices_fingerprint(prices: &HashMap<String, ModelPrice>) -> String {
+    let mut rows: Vec<_> = prices
+        .iter()
+        .map(|(key, price)| (key.to_ascii_lowercase(), price))
+        .collect();
+    rows.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut hasher = Sha256::new();
+    // Bump when billing rules (long-context thresholds, service-tier multipliers) change.
+    hasher.update(b"arbor-prices-v2\n");
+    for (key, price) in rows {
+        hasher.update(key.as_bytes());
+        hasher.update(b"\0");
+        for value in [
+            price.prompt,
+            price.completion,
+            price.cache,
+            price.cache_read,
+            price.cache_creation,
+        ] {
+            // Canonicalize -0.0 to 0.0 so equivalent floats hash identically.
+            let normalized = if value == 0.0 { 0.0 } else { value };
+            hasher.update(normalized.to_bits().to_le_bytes());
+        }
+        let flags = u8::from(price.prompt_configured)
+            | (u8::from(price.completion_configured) << 1)
+            | (u8::from(price.cache_read_configured) << 2)
+            | (u8::from(price.cache_creation_configured) << 3);
+        hasher.update([flags]);
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// The bundled prices with saved ones on top. Without `filled`, prices that
@@ -692,17 +893,31 @@ pub(super) fn load_usage_pricing(connection: &Connection, query: &UsageQuery) ->
 }
 
 #[tauri::command]
-pub(crate) async fn save_usage_model_price(mut price: ModelPrice) -> Result<(), String> {
+pub(crate) async fn save_usage_model_price(
+    app: tauri::AppHandle,
+    mut price: ModelPrice,
+) -> Result<(), String> {
     price.model = price.model.trim().to_string();
     price.source = "manual".to_string();
     price.source_model_id.clear();
     price.updated_at_ms = Local::now().timestamp_millis();
-    run_usage_task(move || upsert_model_price(&open_usage_database()?, &price)).await
+    run_usage_task(move || {
+        let _write_guard = lock_usage_writes();
+        upsert_model_price(&open_usage_database()?, &price)
+    })
+    .await?;
+    invalidate_auto_price_tracker();
+    notify_usage_updated(&app);
+    Ok(())
 }
 
 #[tauri::command]
-pub(crate) async fn delete_usage_model_price(model: String) -> Result<(), String> {
+pub(crate) async fn delete_usage_model_price(
+    app: tauri::AppHandle,
+    model: String,
+) -> Result<(), String> {
     run_usage_task(move || {
+        let _write_guard = lock_usage_writes();
         let connection = open_usage_database()?;
         connection
             .execute(
@@ -712,28 +927,100 @@ pub(crate) async fn delete_usage_model_price(model: String) -> Result<(), String
             .map_err(|error| format!("Failed to delete model pricing: {error}"))?;
         Ok(())
     })
-    .await
+    .await?;
+    invalidate_auto_price_tracker();
+    notify_usage_updated(&app);
+    Ok(())
 }
 
 #[tauri::command]
 pub(crate) async fn sync_usage_model_prices(
+    app: tauri::AppHandle,
     query: UsageQuery,
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<ModelPriceSyncResult, String> {
     let config = gui_config_state.snapshot()?;
+    let root = usage_root_dir()?;
+    let _sync_guard = PRICE_SYNC_LOCK.lock().await;
+    let now = Local::now().timestamp_millis();
+    let (mut result, changed) = sync_model_prices_from_urls(
+        &root,
+        config.proxy_url.trim(),
+        MODEL_PRICE_SYNC_URL,
+        MODELS_DEV_CATALOG_URL,
+        now,
+    )
+    .await?;
+    result.unmatched = run_usage_task(move || {
+        let connection = open_usage_database_at(&root)?;
+        let filter = build_usage_filter(&query);
+        let models = load_usage_cost_groups(&connection, &filter)?
+            .into_iter()
+            .map(|group| group.model)
+            .collect::<std::collections::BTreeSet<_>>();
+        let effective_prices = load_model_prices(&connection)?;
+        let mut unmatched = Vec::new();
+        for model in models {
+            if resolve_model_price(&model, "", &effective_prices).is_none() {
+                unmatched.push(model);
+            }
+        }
+        Ok(unmatched)
+    })
+    .await?;
+    invalidate_auto_price_tracker();
+    if changed {
+        notify_usage_updated(&app);
+    }
+    Ok(result)
+}
+
+fn build_price_sync_http_client(proxy_url: &str) -> Option<reqwest::Client> {
     let client_builder = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(30));
-    let proxy_url = config.proxy_url.trim();
-    let client = if proxy_url.is_empty() {
+    if proxy_url.is_empty() {
         client_builder.build().ok()
     } else {
         apply_configured_proxy(client_builder, proxy_url)
             .ok()
             .and_then(|builder| builder.build().ok())
-    };
-    let remote_content = fetch_price_catalog(client.as_ref(), MODEL_PRICE_SYNC_URL).await;
-    let now = Local::now().timestamp_millis();
+    }
+}
+
+fn read_auto_price_synced_at_ms(connection: &Connection) -> Result<Option<i64>, String> {
+    let raw: Option<String> = connection
+        .query_row(
+            "SELECT value FROM usage_metadata WHERE key = ?1",
+            params![MODEL_PRICE_AUTO_SYNC_METADATA_KEY],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| format!("Failed to read model price sync timestamp: {error}"))?;
+    Ok(raw.and_then(|value| value.trim().parse::<i64>().ok()))
+}
+
+fn write_auto_price_synced_at_ms(connection: &Connection, timestamp_ms: i64) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO usage_metadata (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![MODEL_PRICE_AUTO_SYNC_METADATA_KEY, timestamp_ms.to_string()],
+        )
+        .map_err(|error| format!("Failed to record model price sync timestamp: {error}"))?;
+    Ok(())
+}
+
+/// Core 2-tier model price sync (GitHub catalog first, models.dev fill for any remaining unpriced or
+/// guess-only used models). Returns `(sync_result, effective_prices_changed)`.
+pub(super) async fn sync_model_prices_from_urls(
+    root: &Path,
+    proxy_url: &str,
+    catalog_url: &str,
+    models_dev_url: &str,
+    now: i64,
+) -> Result<(ModelPriceSyncResult, bool), String> {
+    let client = build_price_sync_http_client(proxy_url);
+    let remote_content = fetch_price_catalog(client.as_ref(), catalog_url).await;
     let (remote_prices, used_builtin) = match remote_content
         .as_deref()
         .and_then(|content| parse_model_price_catalog(content, "github", now).ok())
@@ -742,9 +1029,12 @@ pub(crate) async fn sync_usage_model_prices(
         None => (bundled_model_prices()?, true),
     };
 
-    let (result, needs_fill) = run_usage_task(move || {
-        let mut connection = open_usage_database()?;
+    let root_first = root.to_path_buf();
+    let (result, needs_fill, before_fingerprint) = run_usage_task(move || {
+        let _write_guard = lock_usage_writes();
+        let mut connection = open_usage_database_at(&root_first)?;
         let current_prices = load_model_prices(&connection)?;
+        let before_fingerprint = model_prices_fingerprint(&current_prices);
         let manual_models = current_prices
             .values()
             .filter(|price| price.source == "manual")
@@ -779,42 +1069,149 @@ pub(crate) async fn sync_usage_model_prices(
         }
         let curated = load_saved_model_prices(&connection, false)?;
         let needs_fill = used_models(&connection)?.iter().any(|model| {
-            !matches!(match_model_price(&curated, model), Some((_, PriceMatch::Exact)))
+            let trimmed = model.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("unknown")
+                && !matches!(match_model_price(&curated, trimmed), Some((_, PriceMatch::Exact)))
         });
-        Ok((result, needs_fill))
+        Ok((result, needs_fill, before_fingerprint))
     })
     .await?;
 
     // Only download models.dev when something is missing. If it can't be read,
     // the prices filled in last time stay.
-    let models_dev = if needs_fill {
-        fetch_price_catalog(client.as_ref(), MODELS_DEV_CATALOG_URL)
+    let models_dev_fetched = if needs_fill {
+        fetch_price_catalog(client.as_ref(), models_dev_url)
             .await
             .and_then(|content| parse_models_dev_prices(&content, now).ok())
     } else {
         Some(HashMap::new())
     };
+    let remote_reached = !used_builtin || (needs_fill && models_dev_fetched.is_some());
 
+    let root_second = root.to_path_buf();
     run_usage_task(move || {
-        let mut connection = open_usage_database()?;
+        let _write_guard = lock_usage_writes();
+        let mut connection = open_usage_database_at(&root_second)?;
         let mut result = result;
-        if let Some(models_dev) = models_dev {
+        if let Some(models_dev) = models_dev_fetched {
             result.filled = replace_filled_model_prices(&mut connection, &models_dev)?;
         }
-        let filter = build_usage_filter(&query);
-        let models = load_usage_cost_groups(&connection, &filter)?
-            .into_iter()
-            .map(|group| group.model)
-            .collect::<std::collections::BTreeSet<_>>();
-        let effective_prices = load_model_prices(&connection)?;
-        for model in models {
-            if resolve_model_price(&model, "", &effective_prices).is_none() {
-                result.unmatched.push(model);
-            }
+        if remote_reached {
+            write_auto_price_synced_at_ms(&connection, now)?;
         }
-        Ok(result)
+        let effective_prices = load_model_prices(&connection)?;
+        let changed = model_prices_fingerprint(&effective_prices) != before_fingerprint;
+        Ok((result, changed))
     })
     .await
+}
+
+fn spawn_background_price_sync(app: tauri::AppHandle, root: PathBuf, proxy_url: String) {
+    tauri::async_runtime::spawn(async move {
+        let changed = match PRICE_SYNC_LOCK.try_lock() {
+            Ok(_sync_guard) => {
+                let now = Local::now().timestamp_millis();
+                match sync_model_prices_from_urls(
+                    &root,
+                    &proxy_url,
+                    MODEL_PRICE_SYNC_URL,
+                    MODELS_DEV_CATALOG_URL,
+                    now,
+                )
+                .await
+                {
+                    Ok((_, changed)) => changed,
+                    Err(error) => {
+                        eprintln!("Automatic model price sync failed: {error}");
+                        false
+                    }
+                }
+            }
+            Err(_) => false,
+        };
+        lock_auto_price_tracker().finish(changed);
+        if changed {
+            notify_usage_updated(&app);
+        }
+    });
+}
+
+/// Triggers a non-blocking background price sync if the last sync is older than 24 hours (or never ran)
+/// or if any previously stored model in `usage_events` lacks an exact price and its retry cooldown elapsed.
+pub(super) fn maybe_spawn_periodic_price_sync(
+    app: &tauri::AppHandle,
+    root: &Path,
+    config: &GuiConfigFile,
+) {
+    let Ok((stale, non_exact_models)) = open_usage_database_at(root).and_then(|connection| {
+        let now_ms = Local::now().timestamp_millis();
+        let stale = read_auto_price_synced_at_ms(&connection)?
+            .is_none_or(|synced_at| synced_at < now_ms - MODEL_PRICE_AUTO_SYNC_INTERVAL_MS);
+        let prices = load_model_prices(&connection)?;
+        let non_exact = used_models(&connection)?
+            .into_iter()
+            .filter(|model| {
+                let trimmed = model.trim();
+                !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("unknown")
+                    && !matches!(match_model_price(&prices, trimmed), Some((_, PriceMatch::Exact)))
+            })
+            .collect::<Vec<_>>();
+        Ok((stale, non_exact))
+    }) else {
+        return;
+    };
+    let now = std::time::Instant::now();
+    if lock_auto_price_tracker().try_begin_periodic(stale, &non_exact_models, now) {
+        spawn_background_price_sync(
+            app.clone(),
+            root.to_path_buf(),
+            config.proxy_url.trim().to_string(),
+        );
+    }
+}
+
+/// Checks freshly ingested `(model, alias)` pairs against an in-memory exact-price cache; only when a
+/// new unseen model arrives does it inspect `model_prices` and kick off a debounced background sync.
+pub(super) fn maybe_spawn_price_sync_for_models(
+    app: &tauri::AppHandle,
+    root: &Path,
+    config: &GuiConfigFile,
+    seen: &[(String, String)],
+) {
+    if seen.is_empty() {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let candidates = lock_auto_price_tracker().unchecked_candidates(seen, now);
+    if candidates.is_empty() {
+        return;
+    }
+    let Ok(prices) = open_usage_database_at(root).and_then(|connection| load_model_prices(&connection)) else {
+        return;
+    };
+    let mut exact_models = Vec::new();
+    let mut missing_models = Vec::new();
+    for (model, alias) in &candidates {
+        let has_exact = [model.as_str(), alias.as_str()].into_iter().any(|candidate| {
+            !candidate.is_empty()
+                && matches!(match_model_price(&prices, candidate), Some((_, PriceMatch::Exact)))
+        });
+        if has_exact {
+            exact_models.push(model.clone());
+        } else {
+            missing_models.push(model.clone());
+        }
+    }
+    let should_spawn = lock_auto_price_tracker().note_checked(&exact_models, &missing_models, now);
+    if should_spawn {
+        spawn_background_price_sync(
+            app.clone(),
+            root.to_path_buf(),
+            config.proxy_url.trim().to_string(),
+        );
+    }
 }
 
 pub(super) async fn fetch_price_catalog(client: Option<&reqwest::Client>, url: &str) -> Option<String> {
