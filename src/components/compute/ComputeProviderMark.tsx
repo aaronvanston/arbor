@@ -16,11 +16,23 @@ function BoatMark({ className }: { className?: string }) {
 }
 
 /**
+ * Proxmox's interlocking chevrons, in Proxmox orange adjusted for light and dark surfaces.
+ */
+function ProxmoxMark({ className }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 24 24" aria-hidden="true" className={cn('size-4 shrink-0 fill-[#D96600] dark:fill-[#FF9436]', className)}>
+      <path d="M4.2 5.2L10.3 12 4.2 18.8h3.6l6.1-6.8-6.1-6.8H4.2zm15.6 0h-3.6L10.1 12l6.1 6.8h3.6L13.7 12l6.1-6.8z" />
+    </svg>
+  );
+}
+
+/**
  * Each provider's own mark, as it draws it. A new provider is a compile error here until it has one. Kept apart from
  * the list of providers (services/computeHint.ts), which launch reads and which holds no drawing.
  */
 const MARKS: Readonly<Record<ComputeProviderId, (props: { className?: string }) => ReactNode>> = {
   boat: BoatMark,
+  proxmox: ProxmoxMark,
 };
 
 /** A provider's mark beside its name. Decorative: wherever it's drawn, the name is written next to it. */

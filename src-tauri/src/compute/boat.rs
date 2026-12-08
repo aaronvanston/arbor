@@ -258,6 +258,7 @@ impl WireSandbox {
             monitoring_off: self.monitoring == Some(false),
             label_machine: labels.machine,
             label_session: labels.session,
+            load_hint: None,
         })
     }
 }

@@ -41,6 +41,8 @@ export const linkCommand = (provider: ComputeProviderId) =>
 export const LOAD_KEY_COMMANDS: Readonly<Record<ComputeProviderId, string | null>> = {
   // Boat answers its process list, the only place a sandbox's load is, only to a key that may `exec`.
   boat: 'boat api-key create arbor --actions sandbox.read,account.read,exec --ttl 365d',
+  // Proxmox's read-only audit token already reads CPU and memory usage from cluster resources.
+  proxmox: null,
 };
 
 /** The command that drops a link made with `linkCommand`; labels at the provider are the provider's to change. */

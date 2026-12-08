@@ -1673,7 +1673,7 @@ export type ComputePoint = {
 /**
  * A provider Arbor can read sandboxes from.
  */
-export type ComputeProviderId = "boat";
+export type ComputeProviderId = "boat" | "proxmox";
 
 /**
  * One provider in the snapshot. Times are unix ms.

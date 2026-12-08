@@ -12,6 +12,7 @@
 
 mod boat;
 mod files;
+mod proxmox;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +41,7 @@ pub(crate) const COMPUTE_UPDATED_EVENT: &str = "compute-updated";
 #[serde(rename_all = "camelCase")]
 pub(crate) enum ComputeProviderId {
     Boat,
+    Proxmox,
 }
 
 /// Every connected provider's sandboxes and limits. A provider with no key saved isn't in it.
@@ -312,10 +314,23 @@ pub(crate) struct ComputeReply {
     pub(crate) body: String,
 }
 
-/// The one way a provider reaches its API: a GET of an allowed path (with its query) on the provider's fixed base,
+/// The one way a provider reaches its API: a GET of an allowed path (with its query) on the provider's base,
 /// with the key filled in by Arbor. An `Err` is a request that got no answer.
 pub(crate) trait ComputeGet: Sync {
     fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>>;
+    /// Optional non-secret scope derived from the saved credential (e.g. Proxmox pool name).
+    fn scope(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// TLS & proxy transport profile for a provider's API.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComputeTlsMode {
+    /// Public HTTPS endpoint with system CA roots and configured proxy.
+    Strict,
+    /// Self-hosted LAN/VPN HTTPS endpoint (e.g. Proxmox VE port 8006): accepts self-signed certs and bypasses HTTP proxies.
+    SelfSignedLan,
 }
 
 /// Why a provider call failed, as a kind. Provider bodies and reasons never ride along.
@@ -378,6 +393,8 @@ pub(crate) struct ListedSandbox {
     /// The `arbor.machine` and `arbor.session` labels, where the provider lets them be set. Resolved, never shown.
     pub(crate) label_machine: Option<String>,
     pub(crate) label_session: Option<String>,
+    /// Optional load reading already returned in the provider's list call (e.g. Proxmox cluster resources).
+    pub(crate) load_hint: Option<LoadSample>,
 }
 
 /// A provider's list of sandboxes.
@@ -424,6 +441,25 @@ pub(crate) trait ComputeProvider: Sync {
     fn capabilities(&self) -> ComputeCapabilities;
     /// The fixed API base every [`ComputeGet`] path is on.
     fn api_base(&self) -> &'static str;
+    /// Per-credential API base (for self-hosted providers whose URL is part of the saved key).
+    fn api_base_for_key(&self, _key: &ComputeKey) -> Option<String> {
+        Some(self.api_base().to_string())
+    }
+    /// Full `Authorization` header value for this provider's key.
+    fn authorization(&self, key: &ComputeKey) -> Option<String> {
+        Some(format!("Bearer {}", key.expose()))
+    }
+    /// Optional non-secret scope parsed from the saved key (e.g. Proxmox pool name).
+    fn key_scope(&self, _key: &ComputeKey) -> Option<String> {
+        None
+    }
+    /// Provider-specific key syntax check before saving/connecting.
+    fn key_shape_ok(&self, _key: &ComputeKey) -> bool {
+        true
+    }
+    fn tls_mode(&self) -> ComputeTlsMode {
+        ComputeTlsMode::Strict
+    }
     /// Whether Arbor may GET this path (with its query) on the base. Everything a provider asks for is checked here
     /// before any request leaves.
     fn allows(&self, path: &str) -> bool;
@@ -431,6 +467,10 @@ pub(crate) trait ComputeProvider: Sync {
     fn sandbox_id_ok(&self, sandbox_id: &str) -> bool;
     /// The provider's own page for a sandbox, opened by "Open in <provider>".
     fn dashboard_url(&self, sandbox_id: &str) -> String;
+    /// Provider page for a sandbox when the URL depends on the saved endpoint (never includes secrets).
+    fn dashboard_url_for_key(&self, sandbox_id: &str, _key: Option<&ComputeKey>) -> String {
+        self.dashboard_url(sandbox_id)
+    }
     /// Every sandbox the key can see, all pages up to a cap, with cost where the provider gives it.
     fn list<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>>;
     fn limits<'a>(&'a self, _api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
@@ -446,7 +486,7 @@ pub(crate) trait ComputeProvider: Sync {
 }
 
 /// Every provider Arbor knows, one module each.
-pub(crate) const PROVIDERS: &[&dyn ComputeProvider] = &[&boat::Boat];
+pub(crate) const PROVIDERS: &[&dyn ComputeProvider] = &[&boat::Boat, &proxmox::Proxmox];
 
 fn provider_by_id(id: ComputeProviderId) -> Option<&'static dyn ComputeProvider> {
     PROVIDERS.iter().copied().find(|provider| provider.id() == id)
@@ -454,38 +494,68 @@ fn provider_by_id(id: ComputeProviderId) -> Option<&'static dyn ComputeProvider>
 
 // Requests.
 
-/// Sends a GET with the key as a bearer token. The only transport there is: nothing here can send another method.
-/// Tests put canned answers behind it, so they never reach the network.
+/// Sends a GET with the provider's Authorization header. The only transport there is: nothing here can send another
+/// method. Tests put canned answers behind it, so they never reach the network.
 pub(crate) trait ComputeHttp: Sync {
-    fn get<'a>(&'a self, url: &'a reqwest::Url, key: &'a ComputeKey) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>>;
+    fn get<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        authorization: &'a str,
+        tls_mode: ComputeTlsMode,
+    ) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>>;
 }
 
 /// The most of a body Arbor reads; a list of every sandbox is far smaller.
 const MAX_BODY_BYTES: usize = 16 << 20;
 
-struct ReqwestHttp(reqwest::Client);
+struct ReqwestHttp {
+    strict: reqwest::Client,
+    self_signed_lan: reqwest::Client,
+}
 
 impl ReqwestHttp {
-    /// Redirects aren't followed, so the key never goes anywhere but the provider's own base. Through the core's proxy
-    /// setting, like the app's other requests, under a plain client name.
+    /// Redirects aren't followed, so the key never goes anywhere but the provider's own base. Public providers go
+    /// through the core's proxy setting; self-hosted LAN providers bypass the proxy and allow self-signed TLS certs.
     fn new(proxy_url: &str) -> Result<ReqwestHttp, String> {
-        let builder = reqwest::Client::builder()
+        let strict_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(20))
             .user_agent("Arbor");
-        crate::core_runtime::build_http_client_with_proxy(builder, proxy_url, "Couldn't set up Compute's requests").map(ReqwestHttp)
+        let strict = crate::core_runtime::build_http_client_with_proxy(
+            strict_builder,
+            proxy_url,
+            "Couldn't set up Compute's requests",
+        )?;
+        let self_signed_lan = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .user_agent("Arbor")
+            .build()
+            .map_err(|error| format!("Couldn't set up local Compute requests: {error}"))?;
+        Ok(ReqwestHttp { strict, self_signed_lan })
     }
 }
 
 impl ComputeHttp for ReqwestHttp {
-    fn get<'a>(&'a self, url: &'a reqwest::Url, key: &'a ComputeKey) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
+    fn get<'a>(
+        &'a self,
+        url: &'a reqwest::Url,
+        authorization: &'a str,
+        tls_mode: ComputeTlsMode,
+    ) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
         Box::pin(async move {
+            let client = match tls_mode {
+                ComputeTlsMode::Strict => &self.strict,
+                ComputeTlsMode::SelfSignedLan => &self.self_signed_lan,
+            };
             // reqwest's errors name the URL and the cause; neither is kept, only that there was no answer.
-            let mut response = self
-                .0
+            let mut response = client
                 .get(url.clone())
-                .bearer_auth(key.expose())
+                .header(reqwest::header::AUTHORIZATION, authorization)
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
                 .await
@@ -509,14 +579,15 @@ impl ComputeHttp for ReqwestHttp {
     }
 }
 
-/// The full address for a path a provider asks for, when it's on the allowlist and stays on the provider's fixed
-/// base: same scheme, host, port and path prefix, nothing a path could steer elsewhere.
-fn request_url(provider: &dyn ComputeProvider, path: &str) -> Option<reqwest::Url> {
+/// The full address for a path a provider asks for, when it's on the allowlist and stays on the provider's base:
+/// same scheme, host, port and path prefix, nothing a path could steer elsewhere.
+fn request_url(provider: &dyn ComputeProvider, key: &ComputeKey, path: &str) -> Option<reqwest::Url> {
     if !path.starts_with('/') || path.starts_with("//") || !provider.allows(path) {
         return None;
     }
-    let base = reqwest::Url::parse(provider.api_base()).ok()?;
-    let url = reqwest::Url::parse(&format!("{}{path}", provider.api_base())).ok()?;
+    let api_base = provider.api_base_for_key(key)?;
+    let base = reqwest::Url::parse(&api_base).ok()?;
+    let url = reqwest::Url::parse(&format!("{}{path}", api_base.trim_end_matches('/'))).ok()?;
     let stays = url.scheme() == "https"
         && url.host_str() == base.host_str()
         && url.port() == base.port()
@@ -531,14 +602,27 @@ struct ProviderApi<'a> {
     provider: &'a dyn ComputeProvider,
     key: &'a ComputeKey,
     http: &'a dyn ComputeHttp,
+    scope: Option<String>,
+}
+
+impl<'a> ProviderApi<'a> {
+    fn new(provider: &'a dyn ComputeProvider, key: &'a ComputeKey, http: &'a dyn ComputeHttp) -> Self {
+        let scope = provider.key_scope(key);
+        Self { provider, key, http, scope }
+    }
 }
 
 impl ComputeGet for ProviderApi<'_> {
     fn get<'a>(&'a self, path: &'a str) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
         Box::pin(async move {
-            let url = request_url(self.provider, path).ok_or(ComputeFailure::Unsupported)?;
-            self.http.get(&url, self.key).await
+            let url = request_url(self.provider, self.key, path).ok_or(ComputeFailure::Unsupported)?;
+            let auth = self.provider.authorization(self.key).ok_or(ComputeFailure::Refused)?;
+            self.http.get(&url, &auth, self.provider.tls_mode()).await
         })
+    }
+
+    fn scope(&self) -> Option<&str> {
+        self.scope.as_deref()
     }
 }
 
@@ -1265,7 +1349,7 @@ async fn run_round(app: &tauri::AppHandle, kind: RoundKind) {
             Ok(http) => {
                 for (id, key, read_at) in due {
                     let Some(provider) = provider_by_id(id) else { continue };
-                    let api = ProviderApi { provider, key: &key, http: &http };
+                    let api = ProviderApi::new(provider, &key, &http);
                     let read = read_provider(provider, &api, &read_at).await;
                     let listed = prunable_ids(&read);
                     {
@@ -1438,9 +1522,15 @@ pub(crate) async fn connect_compute_provider(
     let source = provider_by_id(provider).ok_or_else(|| CommandError::failed(unknown_provider()))?;
     let key = ComputeKey::new(&key);
     check_key_shape(&key)?;
+    if !source.key_shape_ok(&key) {
+        return Err(CommandError::refused(format!(
+            "That doesn't look like a {} credential. Check the expected format and try again.",
+            source.name()
+        )));
+    }
     let http = http_for(&app).map_err(CommandError::failed)?;
     source
-        .list(&ProviderApi { provider: source, key: &key, http: &http })
+        .list(&ProviderApi::new(source, &key, &http))
         .await
         .map_err(|failure| connect_error(source.name(), failure))?;
     let saved = key.clone();
@@ -1477,7 +1567,12 @@ pub(crate) fn open_compute_sandbox(app: tauri::AppHandle, provider: ComputeProvi
     if !source.sandbox_id_ok(sandbox_id) {
         return Err(format!("That isn't a {} sandbox id.", source.name()));
     }
-    crate::system_open::open_with_system(&app, &source.dashboard_url(sandbox_id), None)
+    let key = app.state::<ComputeState>().lock().providers.get(&provider).map(|live| live.key.clone());
+    let url = source.dashboard_url_for_key(sandbox_id, key.as_ref());
+    if url.is_empty() {
+        return Err(format!("{} has no dashboard URL saved.", source.name()));
+    }
+    crate::system_open::open_with_system(&app, &url, None)
 }
 
 /// The link a command is asked to record, checked for shape: the id, the machine's name and the session id.

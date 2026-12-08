@@ -99,6 +99,7 @@ describe('Settings › Compute', () => {
   it('is found by a provider’s name, which comes from its record rather than a string', () => {
     const index = indexSettings((key, variables) => translate(key, variables));
     expect(searchSettings(index, 'boat').flatMap((group) => group.settings.map((setting) => setting.entry.id))).toContain('compute.providers');
+    expect(searchSettings(index, 'proxmox').flatMap((group) => group.settings.map((setting) => setting.entry.id))).toContain('compute.providers');
   });
 
   it('shows a connected provider: read, the saved key, Check now, Disconnect and what’s linked', () => {
@@ -115,7 +116,9 @@ describe('Settings › Compute', () => {
     expect(words).not.toContain('can also change things');
     // Five of the six running are linked to a machine; cam-mbp-docs isn't.
     expect(words).toContain('5 sandboxes running now are linked to a machine.');
-    expect(html).not.toContain('type="password"');
+    // Connected Boat hides its key input behind Replace; unconnected Proxmox still offers its key input.
+    expect(html).not.toContain('aria-label="Boat API key"');
+    expect(html).toContain('aria-label="Proxmox API key"');
     for (const id of ['compute.key', 'compute.check', 'compute.disconnect']) expect(html).toContain(`data-setting-id="${id}"`);
   });
 

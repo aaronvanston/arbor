@@ -510,7 +510,7 @@ import { automationsAnswers } from './mock/automations';
 import { cleanupAnswers } from './mock/cleanup';
 import { cliAnswers } from './mock/cli';
 import { computeAnswers, computeFlag } from './mock/compute';
-import { COMPUTE_HINT_KEY } from '../services/computeHint';
+import { COMPUTE_HINT_KEY, isComputeProviderId } from '../services/computeHint';
 import { PARTIAL_MODEL, coreAnswers, coreScenario, stopCoreLater } from './mock/core';
 import { machinesAnswers } from './mock/machines';
 import { freshInstall, iso, mockLog, now, params, type Json } from './mock/scenario';
@@ -563,7 +563,7 @@ function mockStartView(page: string | null, tab = params.get('tab'), lens = para
   if (page.startsWith('pool:')) return poolsView(page.slice('pool:'.length));
   if (page.startsWith('compute:')) {
     const [provider, sandbox] = page.slice('compute:'.length).split(':');
-    if (provider === 'boat') return sandbox ? computeSandboxView(provider, sandbox) : computeView(provider);
+    if (isComputeProviderId(provider)) return sandbox ? computeSandboxView(provider, sandbox) : computeView(provider);
   }
   return mainPageView(page, tab, { lens });
 }
