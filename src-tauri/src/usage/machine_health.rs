@@ -941,7 +941,7 @@ impl MachineHealthState {
     }
 }
 
-fn is_local_endpoint(endpoint: &str, local_names: &[String]) -> bool {
+pub(super) fn is_local_endpoint(endpoint: &str, local_names: &[String]) -> bool {
     let candidate = endpoint.trim().to_ascii_lowercase();
     if matches!(candidate.as_str(), "localhost" | "127.0.0.1" | "::1") {
         return true;
@@ -952,7 +952,7 @@ fn is_local_endpoint(endpoint: &str, local_names: &[String]) -> bool {
         .any(|name| name == &candidate || name == short)
 }
 
-fn detect_local_names() -> Vec<String> {
+pub(super) fn detect_local_names() -> Vec<String> {
     let mut names = Vec::new();
     #[cfg(unix)]
     if let Ok(output) = std::process::Command::new("uname").arg("-n").output() {
