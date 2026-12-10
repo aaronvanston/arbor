@@ -14,10 +14,14 @@ export const COMPUTE_UPDATED_EVENT = 'compute-updated';
 // The providers Arbor knows. A second one is one more entry here and one module in Rust.
 // ---------------------------------------------------------------------------
 
+export type ComputeProviderKind = 'cloud' | 'selfHosted';
+
 export type ComputeProviderInfo = {
   id: ComputeProviderId;
   /** The provider's own name, never translated. */
   name: string;
+  /** Whether sandboxes run on a hosted cloud or the user's own cluster. */
+  kind: ComputeProviderKind;
   /** What its API keys start with, for the key field's placeholder. */
   keyPlaceholder: string;
   /** The command that makes a key that can only read, where the user is signed in to the provider. */
@@ -30,6 +34,7 @@ export const COMPUTE_PROVIDERS: Readonly<Record<ComputeProviderId, ComputeProvid
   boat: {
     id: 'boat',
     name: 'Boat',
+    kind: 'cloud',
     keyPlaceholder: 'boat_…',
     readOnlyKeyCommand: 'boat api-key create arbor --actions sandbox.read,account.read --ttl 365d',
     limitsScope: 'account.read',
@@ -37,8 +42,9 @@ export const COMPUTE_PROVIDERS: Readonly<Record<ComputeProviderId, ComputeProvid
   proxmox: {
     id: 'proxmox',
     name: 'Proxmox',
-    keyPlaceholder: 'https://pve.lan:8006|user@pve!token=secret',
-    readOnlyKeyCommand: 'pveum user token add <user>@pve arbor --privsep 1 && pveum acl modify / -token "<user>@pve!arbor" -role PVEAuditor',
+    kind: 'selfHosted',
+    keyPlaceholder: 'https://pve.lan:8006|root@pam!arbor=secret',
+    readOnlyKeyCommand: 'pveum user token add root@pam arbor --privsep 1 \\\n  && pveum acl modify / -token "root@pam!arbor" -role PVEAuditor',
     limitsScope: null,
   },
 };

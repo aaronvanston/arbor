@@ -248,6 +248,16 @@ struct WireResource {
     maxmem: Option<f64>,
     #[serde(default)]
     uptime: Option<f64>,
+    #[serde(default)]
+    tags: Option<String>,
+}
+
+/// True for idling warm standby pool guests (tagged `warm`), excluded just like templates until claimed.
+fn is_warm_standby(tags: Option<&str>) -> bool {
+    tags.is_some_and(|raw| {
+        raw.split([';', ',', ' '])
+            .any(|tag| tag.trim().eq_ignore_ascii_case("warm"))
+    })
 }
 
 /// Only timestamps from the `pvebox-meta:` JSON line; free-text notes are dropped as `description` is read.
@@ -320,9 +330,12 @@ fn listed_from(row: &WireResource, meta: PveBoxMeta, now_ms: i64) -> Option<List
     let uptime_ms = i64::try_from(non_neg_u64(row.uptime)).unwrap_or(i64::MAX).saturating_mul(1000);
     let meta_created_ms = meta.created_at.filter(|s| *s > 0).map(|s| s.saturating_mul(1000));
     let run_started_at_ms = if running && uptime_ms > 0 {
-        Some(now_ms.saturating_sub(uptime_ms))
+        let by_uptime = now_ms.saturating_sub(uptime_ms);
+        // Warm-claimed containers keep the pre-booted LXC's uptime while updating `pvebox-meta.created_at`
+        // to the claim time; clamping to `max(by_uptime, meta_created_ms)` reflects the sandbox's true age.
+        Some(meta_created_ms.map_or(by_uptime, |created| by_uptime.max(created)))
     } else if running {
-        Some(now_ms)
+        Some(meta_created_ms.unwrap_or(now_ms))
     } else {
         // Stopped guests keep their recorded creation time so they don't read as "0m" old.
         meta_created_ms
@@ -456,6 +469,7 @@ impl ComputeProvider for Proxmox {
                 .filter(|r| {
                     r.template.unwrap_or(0) == 0
                         && r.pool.as_deref() == Some(pool)
+                        && !is_warm_standby(r.tags.as_deref())
                         && matches!(r.kind.as_deref(), Some("lxc" | "qemu"))
                         && r.vmid.is_some()
                 })
@@ -725,5 +739,27 @@ mod tests {
         // Non-positive created_at never produces a bogus auto_stop_seconds.
         let bad_meta = PveBoxMeta { created_at: Some(0), expires_at: Some(1_800_006_600) };
         assert_eq!(listed_from(&row, bad_meta, 1_800_000_000_000).unwrap().auto_stop_seconds, None);
+    }
+
+    #[test]
+    fn skips_warm_standbys_and_clamps_warm_claimed_start_time() {
+        assert!(is_warm_standby(Some("env-eden;net-open;pvebox;warm")));
+        assert!(is_warm_standby(Some("warm")));
+        assert!(!is_warm_standby(Some("env-eden;net-open;pvebox")));
+        assert!(!is_warm_standby(Some("warming")));
+        assert!(!is_warm_standby(None));
+
+        // Claimed from a 9-hour-old warm standby 10s ago with a 15m TTL: run_started_at_ms reflects claim time.
+        let claimed_row: WireResource = serde_json::from_str(
+            r#"{"vmid":502,"type":"lxc","node":"pve-03","name":"feat-check","status":"running",
+                "pool":"sandboxes","template":0,"tags":"env-base;net-open;pvebox","maxcpu":2,"cpu":0.02,"mem":1073741824,"maxmem":4294967296,"uptime":32400}"#,
+        )
+        .unwrap();
+        let now = 1_800_000_000_000_i64;
+        let claim_sec = 1_799_999_990_i64;
+        let meta = PveBoxMeta { created_at: Some(claim_sec), expires_at: Some(claim_sec + 900) };
+        let sb = listed_from(&claimed_row, meta, now).unwrap();
+        assert_eq!(sb.run_started_at_ms, Some(claim_sec * 1000));
+        assert_eq!(sb.auto_stop_seconds, Some(900));
     }
 }

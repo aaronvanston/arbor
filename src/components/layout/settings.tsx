@@ -1,4 +1,4 @@
-import { useEffect, useState, type MouseEvent, type ReactNode } from 'react';
+import { useEffect, useState, type HTMLAttributes, type MouseEvent, type ReactNode } from 'react';
 import { Info, RotateCcw } from '../ui/icons';
 import { useFocusRequest } from '../../focusRequests';
 import { useI18n } from '../../i18n';
@@ -87,6 +87,48 @@ export function SettingsSection({
 }
 
 /**
+ * A titled group of separate cards, sharing the same header and search-highlight contract as SettingsSection.
+ * Use when each item is its own card (such as compute providers) rather than rows inside one shared card.
+ */
+export function SettingsGroup({
+  title,
+  description,
+  summary,
+  headerAction,
+  children,
+  className,
+  contentClassName,
+  settingId,
+}: {
+  title: ReactNode;
+  description?: ReactNode;
+  summary?: ReactNode;
+  headerAction?: ReactNode;
+  children: ReactNode;
+  className?: string;
+  contentClassName?: string;
+  settingId?: string;
+}) {
+  return (
+    <section className={cn('space-y-2.5', settingId && HIGHLIGHT_CLASS, className)} data-slot="settings-section" data-setting-id={settingId}>
+      <div className={SECTION_HEADER}>
+        <div className={cn(SECTION_TITLE, 'flex min-h-7 flex-wrap items-center gap-x-2.5')}>
+          <h2 className="flex min-h-7 items-center gap-1.5 text-sm font-normal tracking-title text-foreground/70">
+            {title}
+            {description ? <SectionAbout title={title} description={description} /> : null}
+          </h2>
+          {summary ? <p className="py-1 text-xs text-muted-foreground">{summary}</p> : null}
+        </div>
+        {headerAction ? <div className={SECTION_ACTION}>{headerAction}</div> : null}
+      </div>
+      <div className={cn('space-y-3', contentClassName)}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+/**
  * What a section is for, behind an info mark after its title: headings stay one quiet line and the
  * explanation is a hover or a focus away rather than a paragraph above every card. Pages that head a part themselves
  * put it after their title too.
@@ -116,8 +158,8 @@ export const SECTION_CARD =
   'overflow-hidden rounded-2xl border border-border/70 bg-card shadow-xs/5 [&>*+*]:border-t [&>*+*]:border-border/50';
 
 /** A section's card without its header, for a part of a page that's already titled above it. */
-export function SettingsCard({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn(SECTION_CARD, className)} data-slot="settings-card">{children}</div>;
+export function SettingsCard({ children, className, ...props }: HTMLAttributes<HTMLDivElement> & { children: ReactNode; className?: string }) {
+  return <div className={cn(SECTION_CARD, className)} data-slot="settings-card" {...props}>{children}</div>;
 }
 
 /**
@@ -287,8 +329,8 @@ function ResetToDefault({ reset }: { reset: ResetOffer }) {
 }
 
 /** Stacked content row without the two-column grid. */
-export function SettingsBlock({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn('px-4 py-3', className)} data-slot="settings-block">{children}</div>;
+export function SettingsBlock({ children, className, settingId }: { children: ReactNode; className?: string; settingId?: string }) {
+  return <div className={cn('px-4 py-3', settingId && HIGHLIGHT_CLASS, className)} data-slot="settings-block" data-setting-id={settingId}>{children}</div>;
 }
 
 /** Key/value line used inside settings blocks. */

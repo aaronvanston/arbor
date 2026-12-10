@@ -2,7 +2,7 @@
 //! session id a link gave, whether Arbor has seen it and whether it's live. Sessions are matched by exact id only, and
 //! live means what it means everywhere else in Arbor: a request in the last `ACTIVE_SESSION_WINDOW_MS`.
 
-use super::machine_health::{harnesses::Harness, read_hosts, MachineHost};
+use super::machine_health::{detect_local_names, harnesses::Harness, is_local_endpoint, read_hosts, MachineHost};
 use super::{open_usage_database, run_usage_task, ACTIVE_SESSION_WINDOW_MS};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,7 +46,11 @@ pub(crate) enum ListedMachine {
 /// SSH host in any case, with spaces, dashes or dots between words (`cam-dev-01` finds "Cam dev 01"), the way `arbor`
 /// finds a machine. An agent knows its hostname, not the name Arbor shows.
 pub(crate) async fn listed_machine(typed: String) -> Result<ListedMachine, String> {
-    run_usage_task(move || Ok(matching_machine(&read_hosts(&open_usage_database()?)?, &typed))).await
+    run_usage_task(move || {
+        let local_names = detect_local_names();
+        Ok(matching_machine(&read_hosts(&open_usage_database()?)?, &local_names, &typed))
+    })
+    .await
 }
 
 /// How a name or host can be spelled: its letters and digits in lower case, and for a host with a domain, its first
@@ -64,8 +68,9 @@ fn spellings(text: &str) -> Vec<String> {
 }
 
 /// An exact name wins. Otherwise names and hosts are weighed together, so a spelling that is one machine's name and
-/// another's host is refused like any other that fits two: a link records a fact.
-fn matching_machine(hosts: &[MachineHost], typed: &str) -> ListedMachine {
+/// another's host is refused like any other that fits two: a link records a fact. A local machine saved with
+/// `localhost` also matches this host's own detected hostnames (`uname -n`, etc.).
+fn matching_machine(hosts: &[MachineHost], local_names: &[String], typed: &str) -> ListedMachine {
     if let Some(host) = hosts.iter().find(|host| host.machine == typed) {
         return ListedMachine::Found(host.machine.clone());
     }
@@ -73,8 +78,14 @@ fn matching_machine(hosts: &[MachineHost], typed: &str) -> ListedMachine {
     let fits = |text: &str| spellings(text).iter().any(|spelling| wanted.contains(spelling));
     // An SSH host may carry its user (`cam@cam-dev-01`), which is no part of the machine's hostname.
     let ssh_host = |endpoint: &str| endpoint.trim().rsplit('@').next().unwrap_or_default().to_string();
-    let mut found: Vec<String> =
-        hosts.iter().filter(|host| fits(&host.machine) || fits(&ssh_host(&host.endpoint))).map(|host| host.machine.clone()).collect();
+    let fits_local = |endpoint: &str| {
+        is_local_endpoint(endpoint, local_names) && local_names.iter().any(|name| fits(name))
+    };
+    let mut found: Vec<String> = hosts
+        .iter()
+        .filter(|host| fits(&host.machine) || fits(&ssh_host(&host.endpoint)) || fits_local(&host.endpoint))
+        .map(|host| host.machine.clone())
+        .collect();
     found.sort();
     found.dedup();
     match found.len() {
@@ -165,11 +176,16 @@ mod tests {
             host("Cam dev box", "cam@cam-dev-02"),
             host("far", "cam-far.example.net"),
             host("seeded", ""),
+            host("Mac Mini", "localhost"),
         ];
-        let found = |typed: &str| matching_machine(&hosts, typed);
+        let local_names = ["mini-01".to_string(), "mini-01.local".to_string()];
+        let found = |typed: &str| matching_machine(&hosts, &local_names, typed);
         let is = |name: &str| ListedMachine::Found(name.into());
         assert_eq!(found("Cam dev 01"), is("Cam dev 01"));
         assert_eq!(found("cam-dev-01"), is("Cam dev 01"));
+        assert_eq!(found("mini-01"), is("Mac Mini"));
+        assert_eq!(found("mini-01.local"), is("Mac Mini"));
+        assert_eq!(found("localhost"), is("Mac Mini"));
         assert_eq!(found("STUDIO"), is("studio"));
         assert_eq!(found("cam-studio.local"), is("studio"));
         // A host saved with its user or its domain is found by the bare hostname, and a full hostname finds a bare one.

@@ -1,16 +1,27 @@
 import { afterEach, describe, expect, it } from 'bun:test';
 import { clearMocks } from '@tauri-apps/api/mocks';
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { mockCommands } from '../src/dev/mock/answers';
 import { computeScenarioSnapshot, type ComputeScenario } from '../src/dev/mock/computeScenarios';
-import { I18nProvider } from '../src/i18n';
+import { I18nProvider, translate } from '../src/i18n';
 import type { CommandError } from '../src/native/types';
-import { ComputeSettingsPage, LINK_LABELS, LOAD_KEY_COMMANDS, linkCommand, linkedCount, loadHeldBack, submitComputeKey, unlinkCommand } from '../src/pages/ComputeSettings';
+import {
+  ComputeSettingsPage,
+  LINK_LABELS,
+  LOAD_KEY_COMMANDS,
+  linkCommand,
+  linkedCount,
+  loadHeldBack,
+  orderedProviderIds,
+  parseProxmoxPipeString,
+  submitComputeKey,
+  submitProxmoxConnection,
+  unlinkCommand,
+} from '../src/pages/ComputeSettings';
 import { currentCompute, resetComputeStore, takeComputeSnapshot } from '../src/services/compute';
 import { COMPUTE_HINT_KEY, COMPUTE_PROVIDERS } from '../src/services/computeHint';
-import { translate } from '../src/i18n';
 import { indexSettings, SETTINGS_INDEX, searchSettings } from '../src/services/settingsIndex';
-import { readFileSync } from 'node:fs';
 import { present } from './support/items';
 
 const text = (html: string) => html.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
@@ -37,10 +48,15 @@ afterEach(async () => {
 });
 
 describe('Settings › Compute', () => {
-  it('offers the key field, the read-only key command and how to link before anything is connected', () => {
+  it('renders each provider in its own card with setup commands and structured Proxmox fields before anything is connected', () => {
     const html = render();
     const words = text(html);
+    expect(words).toContain('None connected');
+    // Each provider sits in its own separate settings card.
+    expect(html).toContain('data-slot="settings-card" data-provider="boat"');
+    expect(html).toContain('data-slot="settings-card" data-provider="proxmox"');
     expect(words).toContain('Boat');
+    expect(words).toContain('Cloud');
     // In the order it's done: what each of the two keys shows, then where the key goes.
     expect(words).toContain('This one can only read, and shows everything but CPU and memory:');
     expect(words).toContain('Paste the key it prints. Arbor only reads with it, once a minute.');
@@ -61,11 +77,16 @@ describe('Settings › Compute', () => {
     expect(LOAD_KEY_COMMANDS.boat).toBe('boat api-key create arbor --actions sandbox.read,account.read,exec --ttl 365d');
     expect(unescape(html)).toContain(LOAD_KEY_COMMANDS.boat ?? 'missing');
     expect(words).toContain('Arbor never runs any');
-    // Proxmox's read-only audit token already reads CPU and memory, so it shows a single read-only command and its connection format.
+    // Proxmox's card shows Self-hosted copy (no Boat "plan hours"), a read-only audit token command, and structured inputs.
     expect(words).toContain('Proxmox');
-    expect(words).toContain('Make a read-only token where you’re signed in to Proxmox. Arbor only reads with it:');
+    expect(words).toContain('Self-hosted');
+    expect(words).toContain('Self-hosted cluster sandboxes, host capacity, and live CPU and memory from a read-only audit token.');
     expect(unescape(html)).toContain('PVEAuditor');
-    expect(unescape(html)).toContain('Paste https://<host>:8006|<user>@<realm>!<token>=<secret>');
+    expect(words).toContain('Host URL');
+    expect(words).toContain('API token ID');
+    expect(words).toContain('Token secret');
+    expect(words).toContain('Pool');
+    expect(html).toMatch(/<input[^>]*type="password"[^>]*aria-label="Proxmox token secret"/);
     // What linking is for is said from the start; its commands wait for a provider that lists sandboxes.
     expect(words).toContain('Tell Arbor when an agent creates one');
     expect(words).toContain('A linked sandbox shows the machine and session that started it');
@@ -76,6 +97,21 @@ describe('Settings › Compute', () => {
     expect(words).not.toContain('Disconnect');
     expect(words).not.toContain('Linked now');
     for (const unbuilt of ['Fly', 'E2B', 'Daytona']) expect(words).not.toContain(unbuilt);
+  });
+
+  it('sorts connected providers before unconnected ones', () => {
+    const now = Date.now();
+    expect(orderedProviderIds(null)).toEqual(['boat', 'proxmox']);
+    expect(orderedProviderIds(computeScenarioSnapshot('typical', now))).toEqual(['boat', 'proxmox']);
+    expect(orderedProviderIds(computeScenarioSnapshot('proxmox', now))).toEqual(['proxmox', 'boat']);
+    expect(orderedProviderIds(computeScenarioSnapshot('both', now))).toEqual(['boat', 'proxmox']);
+
+    const pveHtml = show('proxmox');
+    expect(pveHtml.indexOf('data-provider="proxmox"')).toBeLessThan(pveHtml.indexOf('data-provider="boat"'));
+    // Proxmox connected copy never mentions Boat plan hours.
+    const pveCard = pveHtml.slice(pveHtml.indexOf('data-provider="proxmox"'), pveHtml.indexOf('data-provider="boat"'));
+    expect(text(pveCard)).toContain('Reads sandboxes, host capacity, and live CPU and memory.');
+    expect(text(pveCard)).not.toContain('plan hours');
   });
 
   it('spells the link commands as `arbor commands` lists them, the same as the CLI’s skill and the docs', () => {
@@ -108,6 +144,9 @@ describe('Settings › Compute', () => {
     const both = unescape(show('both'));
     expect(both).toContain(linkCommand('boat'));
     expect(both).toContain(linkCommand('proxmox'));
+    // When multiple providers are connected, linking captions name each provider.
+    expect(text(both)).toContain('create a Boat sandbox:');
+    expect(text(both)).toContain('create a Proxmox sandbox:');
   });
 
   it('is found by a provider’s name, which comes from its record rather than a string', () => {
@@ -116,10 +155,12 @@ describe('Settings › Compute', () => {
     expect(searchSettings(index, 'proxmox').flatMap((group) => group.settings.map((setting) => setting.entry.id))).toContain('compute.providers');
   });
 
-  it('shows a connected provider: read, the saved key, Check now, Disconnect and what’s linked', () => {
+  it('shows a connected provider card and collapses unconnected providers behind Set up', () => {
     const html = show('typical');
     const words = text(html);
-    expect(words).toContain('Connected · read just now');
+    expect(words).toContain('1 of 2 connected');
+    expect(words).toContain('Connected');
+    expect(words).toContain('Read just now');
     // Boat says neither what a key can do nor when it expires, so nothing is claimed about either.
     expect(words).not.toContain('Read-only key');
     expect(words).not.toContain('Expires');
@@ -130,10 +171,21 @@ describe('Settings › Compute', () => {
     expect(words).not.toContain('can also change things');
     // Five of the six running are linked to a machine; cam-mbp-docs isn't.
     expect(words).toContain('5 sandboxes running now are linked to a machine.');
-    // Connected Boat hides its key input behind Replace; unconnected Proxmox still offers its key input.
+    // Unconnected Proxmox stays compact behind Set up when another provider is connected.
+    expect(words).toContain('Not connected');
+    expect(words).toContain('Set up');
     expect(html).not.toContain('aria-label="Boat API key"');
-    expect(html).toContain('aria-label="Proxmox API key"');
+    expect(html).not.toContain('aria-label="Proxmox token secret"');
     for (const id of ['compute.key', 'compute.check', 'compute.disconnect']) expect(html).toContain(`data-setting-id="${id}"`);
+  });
+
+  it('updates Disconnect copy when more than one provider is connected', () => {
+    const html = show('both');
+    const words = text(html);
+    expect(words).toContain('2 of 2 connected');
+    expect(words).toContain('Forgets the key and removes Boat from Compute. Nothing changes at Boat.');
+    expect(words).toContain('Forgets the key and removes Proxmox from Compute. Nothing changes at Proxmox.');
+    expect(words).not.toContain('hides Compute');
   });
 
   it('names the key that can read CPU and memory only while the saved one can’t', () => {
@@ -151,16 +203,18 @@ describe('Settings › Compute', () => {
   });
 
   it('says a refused key and opens the field for a new one', () => {
-    const words = text(show('refused'));
+    const html = show('refused');
+    const words = text(html);
     // Not "Connected": the key is what's wrong. The button says what the banner and the alert say, and a check that
     // could only be turned down again isn't offered.
-    expect(words).toMatch(/Key refused · last read \d+m ago/);
-    expect(words).not.toContain('Connected');
+    expect(words).toContain('Key refused');
+    expect(words).toMatch(/Last read \d+m ago/);
+    expect(words).not.toMatch(/\bConnected\b/);
     expect(words).toContain('Boat turned down the saved key. Paste a new one to replace it.');
     expect(words).toContain('Replace');
     expect(words).toContain('Paste a new key first');
-    expect(show('refused')).toContain('type="password"');
-    expect(show('refused')).toContain('data-setting-id="compute.key"');
+    expect(html).toContain('type="password"');
+    expect(html).toContain('data-setting-id="compute.key"');
     // The field can't be put away until a new key is in.
     expect(words).not.toContain('Cancel');
   });
@@ -177,10 +231,11 @@ describe('Settings › Compute', () => {
   });
 
   it('says when the provider isn’t answering, and when it asked Arbor to slow down', () => {
-    expect(text(show('unreachable'))).toContain('Connected · not answering');
+    expect(text(show('unreachable'))).toContain('Not answering');
     const slowed = text(show('trouble'));
+    expect(slowed).toContain('Slowed down');
     expect(slowed).toContain('Connected · asked to slow down');
-    expect(slowed).not.toContain('not answering');
+    expect(slowed).not.toContain('Not answering');
   });
 
   it('counts only the user’s own running sandboxes that are linked', () => {
@@ -196,10 +251,27 @@ describe('Settings › Compute', () => {
       expect(SETTINGS_INDEX.find((entry) => entry.id === id)?.fallback).toBe('compute.providers');
     }
   });
+
+  it('splits pasted pipe-delimited Proxmox strings cleanly', () => {
+    expect(parseProxmoxPipeString('https://pve.lan:8006|root@pam!arbor=sec-123|agents')).toEqual({
+      host: 'https://pve.lan:8006',
+      tokenId: 'root@pam!arbor',
+      secret: 'sec-123',
+      pool: 'agents',
+    });
+    expect(parseProxmoxPipeString('https://pve.lan:8006|PVEAPIToken=auditor@pve!arbor=sec-456')).toEqual({
+      host: 'https://pve.lan:8006',
+      tokenId: 'auditor@pve!arbor',
+      secret: 'sec-456',
+      pool: '',
+    });
+    expect(parseProxmoxPipeString('https://pve.lan:8006')).toBeNull();
+  });
 });
 
 describe('the pasted key (SECRET)', () => {
   const KEY = 'boat_SECRET_made_up_5f2c9a';
+  const PVE_SECRET = 'pve-SECRET-uuid-9a8b7c6d';
 
   /** A window and storage to watch, with every console line kept. */
   function watch() {
@@ -256,6 +328,53 @@ describe('the pasted key (SECRET)', () => {
       expect(JSON.stringify(logged)).not.toContain(KEY);
       expect(JSON.stringify(win.__mockLog ?? [])).not.toContain(KEY);
       expect(render()).not.toContain(KEY);
+    } finally {
+      restore();
+    }
+  });
+
+  it('assembles structured Proxmox fields and clears the secret immediately on success or failure', async () => {
+    const { stored, win, logged, restore } = watch();
+    try {
+      const calls = mockCommands({
+        connect_compute_provider: () => computeScenarioSnapshot('proxmox', Date.now()),
+        saved_store_set: () => null,
+      }, { events: true });
+      const fields = {
+        host: { value: 'https://10.0.0.10:8006/' },
+        tokenId: { value: 'auditor@pve!arbor' },
+        secret: { value: PVE_SECRET },
+        pool: { value: 'agents' },
+      };
+
+      expect(await submitProxmoxConnection(fields)).toEqual({ ok: true });
+      expect(fields.secret.value).toBe('');
+      expect(fields.host.value).toBe('');
+      expect(fields.tokenId.value).toBe('');
+      expect(fields.pool.value).toBe('');
+
+      const connectCall = calls.find((call) => call.command === 'connect_compute_provider');
+      expect(connectCall?.args).toEqual({
+        provider: 'proxmox',
+        key: `https://10.0.0.10:8006|auditor@pve!arbor=${PVE_SECRET}|agents`,
+      });
+      expect([...stored.values()].join('\n')).not.toContain(PVE_SECRET);
+      expect(JSON.stringify(currentCompute())).not.toContain(PVE_SECRET);
+      expect(JSON.stringify(logged)).not.toContain(PVE_SECRET);
+      expect(JSON.stringify(win.__mockLog ?? [])).not.toContain(PVE_SECRET);
+
+      // On failure, the secret is still cleared immediately while host/tokenId/pool stay for editing.
+      mockCommands({ connect_compute_provider: () => { const failure: CommandError = { kind: 'refused', message: 'No.' }; throw failure; } });
+      const retryFields = {
+        host: { value: 'https://10.0.0.10:8006' },
+        tokenId: { value: 'auditor@pve!arbor' },
+        secret: { value: PVE_SECRET },
+        pool: { value: '' },
+      };
+      expect(await submitProxmoxConnection(retryFields)).toEqual({ ok: false, kind: 'refused', message: 'No.' });
+      expect(retryFields.secret.value).toBe('');
+      expect(retryFields.host.value).toBe('https://10.0.0.10:8006');
+      expect(JSON.stringify(logged)).not.toContain(PVE_SECRET);
     } finally {
       restore();
     }

@@ -1,15 +1,18 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useRef, useState, type ClipboardEvent } from 'react';
 import { useConfirmation } from '../components/ConfirmationDialog';
+import { ComputeProviderMark } from '../components/compute/ComputeProviderMark';
 import { Page, PageBody, PageBreadcrumb, PageTopbar } from '../components/layout/page';
-import { SettingsRow, SettingsSection } from '../components/layout/settings';
+import { SettingsBlock, SettingsCard, SettingsGroup, SettingsRow, SettingsSection } from '../components/layout/settings';
 import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
 import { Check, Copy, TriangleAlert } from '../components/ui/icons';
 import { Input } from '../components/ui/input';
+import { Label } from '../components/ui/label';
 import { Spinner } from '../components/ui/spinner';
+import { StatusPill, type StatusTone } from '../components/ui/status-dot';
 import { toast } from '../components/ui/toast';
-import { useAgo, useNow } from '../hooks/useNow';
 import { useCopyToClipboard } from '../hooks/useCopyToClipboard';
+import { useAgo, useNow } from '../hooks/useNow';
 import { useI18n } from '../i18n';
 import { formatDate } from '../lib/format';
 import type { AppView } from '../navigation';
@@ -24,7 +27,6 @@ import {
   refreshCompute,
   useCompute,
 } from '../services/compute';
-import { ComputeProviderMark } from '../components/compute/ComputeProviderMark';
 import { COMPUTE_PROVIDER_IDS, COMPUTE_PROVIDERS } from '../services/computeHint';
 
 /**
@@ -52,6 +54,15 @@ export const unlinkCommand = (provider: ComputeProviderId) =>
 /** The labels that link a sandbox where its provider lets them be set as it's created. Any provider, so not one's own. */
 export const LINK_LABELS = 'arbor.machine=<machine name>  arbor.session=<session id>';
 
+/** Connected providers come first, then unconnected ones, keeping registry order within each group. */
+export function orderedProviderIds(snapshot: ComputeSnapshot | null): ComputeProviderId[] {
+  const connected = new Set(snapshot?.providers.map((provider) => provider.id) ?? []);
+  return [
+    ...COMPUTE_PROVIDER_IDS.filter((id) => connected.has(id)),
+    ...COMPUTE_PROVIDER_IDS.filter((id) => !connected.has(id)),
+  ];
+}
+
 /** How many of the user's sandboxes running now are linked to a machine; null before anything is read. */
 export function linkedCount(snapshot: ComputeSnapshot | null): number | null {
   if (!snapshot?.providers.length) return null;
@@ -69,6 +80,67 @@ export async function submitComputeKey(provider: ComputeProviderId, field: { val
   const key = field.value.trim();
   field.value = '';
   if (!key) return { ok: false, kind: 'refused', message: '' };
+  return connectWithKey(provider, key);
+}
+
+export type ProxmoxConnectionFields = {
+  host: { value: string };
+  tokenId: { value: string };
+  secret: { value: string };
+  pool: { value: string };
+};
+
+/** Splits a pasted `https://<host>:8006|<tokenId>=<secret>[|<pool>]` string into its parts, or null if not pipe-delimited. */
+export function parseProxmoxPipeString(raw: string): { host: string; tokenId: string; secret: string; pool: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed.includes('|')) return null;
+  const parts = trimmed.split('|').map((part) => part.trim());
+  if (parts.length < 2 || parts.length > 3) return null;
+  const host = parts[0] ?? '';
+  const rawToken = (parts[1] ?? '').replace(/^PVEAPIToken=/, '');
+  const eq = rawToken.indexOf('=');
+  if (!host || eq <= 0) return null;
+  const tokenId = rawToken.slice(0, eq).trim();
+  const secret = rawToken.slice(eq + 1).trim();
+  const pool = parts[2] ?? '';
+  if (!tokenId || !secret) return null;
+  return { host, tokenId, secret, pool };
+}
+
+/**
+ * Assembles the pipe-delimited Proxmox connection string from uncontrolled DOM inputs and sends it straight to Rust.
+ * The token secret is cleared from its input before any async work runs (and if a raw pipe string was pasted into Host
+ * URL, Host URL is cleared immediately too), so no secret lingers in React state, storage, logs or the DOM.
+ */
+export async function submitProxmoxConnection(fields: ProxmoxConnectionFields): Promise<KeyOutcome> {
+  const rawHost = fields.host.value.trim();
+  const rawTokenId = fields.tokenId.value.trim().replace(/^PVEAPIToken=/, '');
+  const rawSecret = fields.secret.value.trim();
+  const rawPool = fields.pool.value.trim();
+  fields.secret.value = '';
+  if (rawHost.includes('|')) fields.host.value = '';
+
+  let key = '';
+  if (rawHost.includes('|')) {
+    key = rawHost;
+  } else if (rawHost && rawTokenId && rawSecret) {
+    const cleanHost = rawHost.replace(/\/+$/, '');
+    key = rawPool && rawPool !== 'sandboxes'
+      ? `${cleanHost}|${rawTokenId}=${rawSecret}|${rawPool}`
+      : `${cleanHost}|${rawTokenId}=${rawSecret}`;
+  }
+  if (!key) return { ok: false, kind: 'refused', message: '' };
+
+  const outcome = await connectWithKey('proxmox', key);
+  if (outcome.ok) {
+    fields.host.value = '';
+    fields.tokenId.value = '';
+    fields.pool.value = '';
+  }
+  return outcome;
+}
+
+async function connectWithKey(provider: ComputeProviderId, key: string): Promise<KeyOutcome> {
   try {
     await connectComputeProvider(provider, key);
     return { ok: true };
@@ -79,9 +151,9 @@ export async function submitComputeKey(provider: ComputeProviderId, field: { val
 }
 
 /**
- * Settings › Compute: connect a provider with an API key, see that it's read, check now or disconnect, and how to
- * link sandboxes to the machine and session that started them. The only part of Compute shown before a provider is
- * connected. Only providers Arbor has built are listed.
+ * Settings › Compute: connect providers in separate cards (connected first), see that each is read, check now or
+ * disconnect, and how to link sandboxes to the machine and session that started them. The only part of Compute shown
+ * before a provider is connected. Only providers Arbor has built are listed.
  */
 export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => void }) {
   const { t } = useI18n();
@@ -93,26 +165,57 @@ export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => voi
     void loadCompute();
   }, []);
   const linked = linkedCount(snapshot);
-  const connectedIds = snapshot?.providers.map((provider) => provider.id) ?? [];
+  const connectedIds = COMPUTE_PROVIDER_IDS.filter((id) => snapshot?.providers.some((provider) => provider.id === id));
+  const orderedIds = orderedProviderIds(snapshot);
+  const summary = connectedIds.length === 0
+    ? t('compute.settings.providers.summaryNone')
+    : t('compute.settings.providers.summary', { connected: connectedIds.length, total: COMPUTE_PROVIDER_IDS.length });
+  const multipleConnected = connectedIds.length > 1;
   return (
     <Page>
       <PageTopbar>
         <PageBreadcrumb segments={[t('settings.title'), t('settings.nav.compute')]} />
       </PageTopbar>
       <PageBody gap="gap-6">
-        <SettingsSection settingId="compute.providers" title={t('compute.settings.providers.title')} description={t('compute.settings.providers.description')}>
-          {COMPUTE_PROVIDER_IDS.map((id) => {
+        <SettingsGroup
+          settingId="compute.providers"
+          title={t('compute.settings.providers.title')}
+          description={t('compute.settings.providers.description')}
+          summary={summary}
+        >
+          {orderedIds.map((id) => {
             const connected = snapshot?.providers.find((provider) => provider.id === id);
-            return connected ? <ConnectedProvider key={id} provider={connected} /> : <ConnectProvider key={id} provider={id} />;
+            return connected ? (
+              <ConnectedProvider key={id} provider={connected} connectedCount={connectedIds.length} />
+            ) : (
+              <ConnectProvider key={id} provider={id} collapsible={connectedIds.length > 0} />
+            );
           })}
-        </SettingsSection>
+        </SettingsGroup>
         <SettingsSection settingId="compute.linking" title={t('compute.settings.linking.title')}>
           <SettingsRow title={t('compute.settings.linking.tell')} description={t('compute.settings.linking.description')} />
           {/* The commands are no use before there's a provider to list sandboxes: until then, only what linking is for. */}
           {connectedIds.length ? (
             <>
-              {connectedIds.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.command')} command={linkCommand(id)} />)}
-              {connectedIds.map((id) => <CommandRow key={id} caption={t('compute.settings.linking.unlink')} command={unlinkCommand(id)} />)}
+              {connectedIds.map((id) => {
+                const name = COMPUTE_PROVIDERS[id].name;
+                return (
+                  <Fragment key={id}>
+                    <CommandRow
+                      caption={multipleConnected
+                        ? t('compute.settings.linking.commandFor', { provider: name })
+                        : t('compute.settings.linking.command')}
+                      command={linkCommand(id)}
+                    />
+                    <CommandRow
+                      caption={multipleConnected
+                        ? t('compute.settings.linking.unlinkFor', { provider: name })
+                        : t('compute.settings.linking.unlink')}
+                      command={unlinkCommand(id)}
+                    />
+                  </Fragment>
+                );
+              })}
               <CommandRow caption={t('compute.settings.linking.labels')} command={LINK_LABELS} />
             </>
           ) : null}
@@ -130,34 +233,75 @@ export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => voi
   );
 }
 
-/** A provider's name with its own mark before it, as a settings row's title. */
+/** A provider's name with its own mark and kind badge, as a card header's title. */
 function ProviderTitle({ provider }: { provider: ComputeProviderId }) {
-  return <span className="inline-flex items-center gap-2"><ComputeProviderMark provider={provider} />{COMPUTE_PROVIDERS[provider].name}</span>;
+  const { t } = useI18n();
+  const info = COMPUTE_PROVIDERS[provider];
+  return (
+    <span className="inline-flex items-center gap-2">
+      <ComputeProviderMark provider={provider} />
+      <span>{info.name}</span>
+      <Badge variant="muted" size="sm">{t(`compute.settings.provider.kind.${info.kind}`)}</Badge>
+    </span>
+  );
 }
 
-/** A provider with no key yet, in the order it's done: make a key (one of two, and what each gives up), then paste it. */
-function ConnectProvider({ provider }: { provider: ComputeProviderId }) {
+/** A provider with no key yet, in its own card. Collapses behind Set up once another provider is connected. */
+function ConnectProvider({ provider, collapsible }: { provider: ComputeProviderId; collapsible: boolean }) {
   const { t } = useI18n();
   const info = COMPUTE_PROVIDERS[provider];
   const loadKeyCommand = LOAD_KEY_COMMANDS[provider];
+  const [expanded, setExpanded] = useState(false);
+  const open = !collapsible || expanded;
   return (
-    <>
-      <SettingsRow title={<ProviderTitle provider={provider} />} description={t('compute.settings.provider.about')} />
-      <CommandRow
-        caption={t(loadKeyCommand === null ? 'compute.settings.key.makeReadOnlyAll' : 'compute.settings.key.makeReadOnly', { provider: info.name })}
-        command={info.readOnlyKeyCommand}
+    <SettingsCard data-provider={provider}>
+      <SettingsRow
+        title={<ProviderTitle provider={provider} />}
+        description={t(`compute.settings.provider.about.${provider}`)}
+        control={(
+          <span className="flex items-center gap-2">
+            <StatusPill tone="muted">{t('compute.settings.status.notConnected')}</StatusPill>
+            {collapsible ? (
+              <Button
+                variant={expanded ? 'ghost' : 'outline'}
+                size="sm"
+                aria-expanded={expanded}
+                onClick={() => setExpanded((value) => !value)}
+              >
+                {expanded ? t('common.cancel') : t('compute.settings.setUp')}
+              </Button>
+            ) : null}
+          </span>
+        )}
       />
-      {loadKeyCommand === null ? null : (
-        <CommandRow caption={t('compute.settings.key.makeLoad', { provider: info.name })} command={loadKeyCommand} />
-      )}
-      <KeyField
-        provider={provider}
-        title={t('compute.settings.key.title')}
-        description={t(provider === 'proxmox' ? 'compute.settings.key.pasteProxmox' : 'compute.settings.key.paste')}
-        done={t('compute.settings.connectedToast', { provider: info.name })}
-        submit={t('compute.settings.connect')}
-      />
-    </>
+      {open ? (
+        <>
+          <CommandRow
+            caption={t(loadKeyCommand === null ? 'compute.settings.key.makeReadOnlyAll' : 'compute.settings.key.makeReadOnly', { provider: info.name })}
+            command={info.readOnlyKeyCommand}
+          />
+          {loadKeyCommand === null ? null : (
+            <CommandRow caption={t('compute.settings.key.makeLoad', { provider: info.name })} command={loadKeyCommand} />
+          )}
+          {provider === 'proxmox' ? (
+            <ProxmoxConnectionForm
+              title={t('compute.settings.proxmox.title')}
+              description={t('compute.settings.proxmox.hint')}
+              done={t('compute.settings.connectedToast', { provider: info.name })}
+              submit={t('compute.settings.connect')}
+            />
+          ) : (
+            <KeyField
+              provider={provider}
+              title={t('compute.settings.key.title')}
+              description={t('compute.settings.key.paste')}
+              done={t('compute.settings.connectedToast', { provider: info.name })}
+              submit={t('compute.settings.connect')}
+            />
+          )}
+        </>
+      ) : null}
+    </SettingsCard>
   );
 }
 
@@ -166,8 +310,8 @@ export const loadHeldBack = (provider: ComputeProviderSnapshot): boolean =>
   provider.sandboxes.some((sandbox) => sandbox.state === 'running' && sandbox.load.kind === 'keyCantRead');
 
 /**
- * The key field. Uncontrolled on purpose: what's typed stays in the input element until Connect, which empties it, so
- * React never holds the key; only whether there's anything in it.
+ * The single-key field (Boat). Uncontrolled on purpose: what's typed stays in the input element until Connect, which
+ * empties it, so React never holds the key; only whether there's anything in it.
  */
 function KeyField({
   provider,
@@ -204,10 +348,7 @@ function KeyField({
     if (outcome.ok) toast({ title: done, kind: 'success' });
     else setProblem(outcome);
   };
-  const problemText = problem === null ? null
-    : problem.kind === 'refused' ? t('compute.settings.connectRefused', { provider: info.name })
-      : problem.kind === 'unreachable' ? t('compute.settings.connectUnreachable', { provider: info.name })
-        : t('compute.settings.connectFailed', { provider: info.name, error: problem.message });
+  const problemText = outcomeProblemText(problem, info.name, t);
   return (
     <SettingsRow
       settingId={settingId}
@@ -224,7 +365,7 @@ function KeyField({
         >
           <Input
             ref={input}
-            wrapperClassName="w-56"
+            wrapperClassName="w-64"
             font="mono"
             className="text-sm"
             type="password"
@@ -258,16 +399,231 @@ function KeyField({
   );
 }
 
-/** What the status line says: read how long ago, not answering, asked to slow down, or the key turned down. */
+/**
+ * Structured Proxmox connection fields: Host URL, Pool (optional), API token ID, and masked Token secret.
+ * Every input stays uncontrolled in a DOM ref so the token secret never enters React state, storage or logs, and is
+ * emptied immediately on submit whether connection succeeds or fails.
+ */
+function ProxmoxConnectionForm({
+  title,
+  description,
+  done,
+  submit,
+  settingId,
+  onCancel,
+}: {
+  title: string;
+  description: string;
+  done: string;
+  submit: string;
+  settingId?: string;
+  onCancel?: () => void;
+}) {
+  const { t } = useI18n();
+  const info = COMPUTE_PROVIDERS.proxmox;
+  const idPrefix = useId();
+  const hostRef = useRef<HTMLInputElement>(null);
+  const poolRef = useRef<HTMLInputElement>(null);
+  const tokenIdRef = useRef<HTMLInputElement>(null);
+  const secretRef = useRef<HTMLInputElement>(null);
+  const [ready, setReady] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState<Exclude<KeyOutcome, { ok: true }> | null>(null);
+
+  const syncReady = () => {
+    const host = hostRef.current?.value.trim() ?? '';
+    const tokenId = tokenIdRef.current?.value.trim() ?? '';
+    const secret = secretRef.current?.value.trim() ?? '';
+    setReady(host.includes('|') || (host !== '' && tokenId !== '' && secret !== ''));
+  };
+
+  const handleHostPaste = (event: ClipboardEvent<HTMLInputElement>) => {
+    const pasted = event.clipboardData.getData('text');
+    const parsed = parseProxmoxPipeString(pasted);
+    if (!parsed) return;
+    event.preventDefault();
+    if (hostRef.current) hostRef.current.value = parsed.host;
+    if (tokenIdRef.current) tokenIdRef.current.value = parsed.tokenId;
+    if (secretRef.current) secretRef.current.value = parsed.secret;
+    if (poolRef.current && parsed.pool) poolRef.current.value = parsed.pool;
+    syncReady();
+  };
+
+  const connect = async () => {
+    const host = hostRef.current;
+    const tokenId = tokenIdRef.current;
+    const secret = secretRef.current;
+    const pool = poolRef.current;
+    if (!host || !tokenId || !secret || !pool || busy) return;
+    setBusy(true);
+    setProblem(null);
+    const outcome = await submitProxmoxConnection({ host, tokenId, secret, pool });
+    syncReady();
+    setBusy(false);
+    if (outcome.ok) toast({ title: done, kind: 'success' });
+    else setProblem(outcome);
+  };
+
+  const problemText = outcomeProblemText(problem, info.name, t);
+  const onEscape = (key: string) => {
+    if (key === 'Escape' && onCancel) onCancel();
+  };
+
+  return (
+    <SettingsBlock settingId={settingId}>
+      <form
+        className="space-y-3"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void connect();
+        }}
+      >
+        <div className="space-y-1">
+          <h3 className="text-sm font-medium tracking-title text-foreground">{title}</h3>
+          <p className="max-w-2xl text-xs leading-[1.45] text-muted-foreground">{description}</p>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+          <div className="space-y-1.5">
+            <Label htmlFor={`${idPrefix}-host`} className="text-xs text-muted-foreground">{t('compute.settings.proxmox.host')}</Label>
+            <Input
+              id={`${idPrefix}-host`}
+              ref={hostRef}
+              font="mono"
+              className="text-sm"
+              type="url"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              placeholder={t('compute.settings.proxmox.hostPlaceholder')}
+              aria-invalid={problem ? true : undefined}
+              disabled={busy}
+              onPaste={handleHostPaste}
+              onChange={syncReady}
+              onKeyDown={(event) => onEscape(event.key)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`${idPrefix}-pool`} className="text-xs text-muted-foreground">
+              {t('compute.settings.proxmox.pool')}
+              <span className="font-normal text-muted-foreground">({t('compute.settings.proxmox.poolOptional')})</span>
+            </Label>
+            <Input
+              id={`${idPrefix}-pool`}
+              ref={poolRef}
+              font="mono"
+              className="text-sm"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              placeholder={t('compute.settings.proxmox.poolPlaceholder')}
+              disabled={busy}
+              onChange={syncReady}
+              onKeyDown={(event) => onEscape(event.key)}
+            />
+          </div>
+        </div>
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor={`${idPrefix}-token-id`} className="text-xs text-muted-foreground">{t('compute.settings.proxmox.tokenId')}</Label>
+            <Input
+              id={`${idPrefix}-token-id`}
+              ref={tokenIdRef}
+              font="mono"
+              className="text-sm"
+              type="text"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              placeholder={t('compute.settings.proxmox.tokenIdPlaceholder')}
+              aria-invalid={problem ? true : undefined}
+              disabled={busy}
+              onChange={syncReady}
+              onKeyDown={(event) => onEscape(event.key)}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor={`${idPrefix}-secret`} className="text-xs text-muted-foreground">{t('compute.settings.proxmox.tokenSecret')}</Label>
+            <Input
+              id={`${idPrefix}-secret`}
+              ref={secretRef}
+              font="mono"
+              className="text-sm"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue=""
+              placeholder={t('compute.settings.proxmox.tokenSecretPlaceholder')}
+              aria-label={t('compute.settings.proxmox.tokenSecretLabel')}
+              aria-invalid={problem ? true : undefined}
+              disabled={busy}
+              onChange={syncReady}
+              onKeyDown={(event) => onEscape(event.key)}
+            />
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+          <div className="min-w-0 text-xs">
+            {problemText ? <span className="text-error-foreground">{problemText}</span> : null}
+          </div>
+          <div className="ms-auto flex items-center gap-2">
+            {onCancel ? (
+              <Button type="button" variant="ghost" size="sm" onClick={onCancel} disabled={busy}>{t('common.cancel')}</Button>
+            ) : null}
+            <Button
+              type="submit"
+              size="sm"
+              disabled={!ready}
+              disabledReason={busy ? t('compute.settings.connecting') : undefined}
+            >
+              {busy ? <Spinner /> : null}
+              {submit}
+            </Button>
+          </div>
+        </div>
+      </form>
+    </SettingsBlock>
+  );
+}
+
+function outcomeProblemText(
+  problem: Exclude<KeyOutcome, { ok: true }> | null,
+  providerName: string,
+  t: ReturnType<typeof useI18n>['t'],
+): string | null {
+  if (problem === null) return null;
+  if (problem.kind === 'refused') return t('compute.settings.connectRefused', { provider: providerName });
+  if (problem.kind === 'unreachable') return t('compute.settings.connectUnreachable', { provider: providerName });
+  return t('compute.settings.connectFailed', { provider: providerName, error: problem.message });
+}
+
+/** The provider card's status pill: Connected, Key refused, Not answering, or Slowed down. */
+function ProviderStatusPill({ provider }: { provider: ComputeProviderSnapshot }) {
+  const { t } = useI18n();
+  const [tone, label]: [StatusTone, string] = provider.status === 'refused'
+    ? ['error', t('compute.settings.status.refused')]
+    : provider.status === 'unreachable'
+      ? ['warning', t('compute.settings.status.notAnswering')]
+      : provider.status === 'rateLimited'
+        ? ['warning', t('compute.settings.status.rateLimited')]
+        : ['success', t('compute.settings.status.connected')];
+  return <StatusPill tone={tone}>{label}</StatusPill>;
+}
+
+/** What the status line says underneath the provider name: when it was last read, or why it isn't. */
 function StatusLine({ provider }: { provider: ComputeProviderSnapshot }) {
   const { t } = useI18n();
   const ago = useAgo(provider.checkedAtMs);
   if (provider.status === 'refused') {
-    return <span className="text-error-foreground">{ago ? t('compute.settings.connectedRefused', { ago }) : t('compute.settings.connectedRefusedNotRead')}</span>;
+    return <span className="text-error-foreground">{ago ? t('compute.settings.refusedAgo', { ago }) : t('compute.settings.notReadYet')}</span>;
   }
-  if (provider.status === 'unreachable') return <span className="text-warning-foreground">{t('compute.settings.connectedNotAnswering')}</span>;
-  if (provider.status === 'rateLimited') return <span className="text-warning-foreground">{t('compute.settings.connectedRateLimited')}</span>;
-  return <>{ago ? t('compute.settings.connected', { ago }) : t('compute.settings.connectedNotRead')}</>;
+  if (provider.status === 'unreachable') {
+    return <span className="text-warning-foreground">{ago ? t('compute.settings.refusedAgo', { ago }) : t('compute.settings.notReadYet')}</span>;
+  }
+  if (provider.status === 'rateLimited') {
+    return <span className="text-warning-foreground">{t('compute.settings.connectedRateLimited')}</span>;
+  }
+  return <>{ago ? t('compute.settings.readAgo', { ago }) : t('compute.settings.notReadYet')}</>;
 }
 
 /** When the key expires, if the provider says; "Expired" once that's passed. */
@@ -280,19 +636,20 @@ function KeyExpiry({ atMs }: { atMs: number }) {
     : <span className="text-muted-foreground">{t('compute.settings.key.expires', { when })}</span>;
 }
 
-function ConnectedProvider({ provider }: { provider: ComputeProviderSnapshot }) {
+function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProviderSnapshot; connectedCount: number }) {
   const { t } = useI18n();
   const { askConfirmation } = useConfirmation();
   const info = COMPUTE_PROVIDERS[provider.id];
   const loadKeyCommand = LOAD_KEY_COMMANDS[provider.id];
   const refused = provider.status === 'refused';
+  const lastProvider = connectedCount <= 1;
   const [replacing, setReplacing] = useState(false);
   const [checking, setChecking] = useState(false);
   const disconnect = async () => {
     // The key is gone for good once this goes through, so it's asked first rather than offered as Undo.
     const confirmed = await askConfirmation({
       title: t('compute.settings.disconnect.confirmTitle', { provider: info.name }),
-      message: t('compute.settings.disconnect.confirmBody', { provider: info.name }),
+      message: t(lastProvider ? 'compute.settings.disconnect.confirmBody' : 'compute.settings.disconnect.confirmBodyOther', { provider: info.name }),
       confirmText: t('compute.settings.disconnect.button'),
       variant: 'danger',
     });
@@ -315,11 +672,9 @@ function ConnectedProvider({ provider }: { provider: ComputeProviderSnapshot }) 
       setChecking(false);
     }
   };
-  const badge = provider.keyAccess === 'readOnly'
-    ? <Badge variant="success"><Check />{t('compute.readOnlyKey')}</Badge>
-    : null;
+  const credentialTitle = provider.id === 'proxmox' ? t('compute.settings.proxmox.title') : t('compute.settings.key.title');
   return (
-    <>
+    <SettingsCard data-provider={provider.id}>
       <SettingsRow
         title={<ProviderTitle provider={provider.id} />}
         description={<StatusLine provider={provider} />}
@@ -329,23 +684,41 @@ function ConnectedProvider({ provider }: { provider: ComputeProviderSnapshot }) 
             {t('compute.canWriteKey', { provider: info.name })}
           </span>
         ) : null}
-        control={badge}
+        control={(
+          <span className="flex flex-wrap items-center justify-end gap-2">
+            {provider.keyAccess === 'readOnly' ? (
+              <Badge variant="success"><Check />{t('compute.readOnlyKey')}</Badge>
+            ) : null}
+            <ProviderStatusPill provider={provider} />
+          </span>
+        )}
       />
       {/* A refused key can only be fixed with a new one, so the field is open from the start. */}
       {replacing || refused ? (
-        <KeyField
-          provider={provider.id}
-          title={t('compute.settings.key.title')}
-          settingId="compute.key"
-          description={refused ? t('compute.settings.key.refused', { provider: info.name }) : t('compute.settings.key.pasteNew', { provider: info.name })}
-          done={t('compute.settings.key.replaced', { provider: info.name })}
-          submit={t('compute.settings.key.replace')}
-          onCancel={refused ? undefined : () => setReplacing(false)}
-        />
+        provider.id === 'proxmox' ? (
+          <ProxmoxConnectionForm
+            settingId="compute.key"
+            title={credentialTitle}
+            description={refused ? t('compute.settings.proxmox.refused') : t('compute.settings.proxmox.replaceHint')}
+            done={t('compute.settings.key.replaced', { provider: info.name })}
+            submit={t('compute.settings.key.replace')}
+            onCancel={refused ? undefined : () => setReplacing(false)}
+          />
+        ) : (
+          <KeyField
+            provider={provider.id}
+            title={credentialTitle}
+            settingId="compute.key"
+            description={refused ? t('compute.settings.key.refused', { provider: info.name }) : t('compute.settings.key.pasteNew', { provider: info.name })}
+            done={t('compute.settings.key.replaced', { provider: info.name })}
+            submit={t('compute.settings.key.replace')}
+            onCancel={refused ? undefined : () => setReplacing(false)}
+          />
+        )
       ) : (
         <SettingsRow
           settingId="compute.key"
-          title={t('compute.settings.key.title')}
+          title={credentialTitle}
           description={t('compute.settings.key.saved')}
           status={provider.keyExpiresAtMs === null ? null : <KeyExpiry atMs={provider.keyExpiresAtMs} />}
           control={<Button variant="outline" size="sm" onClick={() => setReplacing(true)}>{t('compute.settings.key.replace')}</Button>}
@@ -357,7 +730,7 @@ function ConnectedProvider({ provider }: { provider: ComputeProviderSnapshot }) 
       <SettingsRow
         settingId="compute.check"
         title={t('compute.settings.check.title')}
-        description={t('compute.settings.check.description')}
+        description={t(provider.capabilities.cost ? 'compute.settings.check.description' : 'compute.settings.check.descriptionNoCost')}
         control={(
           <Button
             variant="outline"
@@ -374,10 +747,10 @@ function ConnectedProvider({ provider }: { provider: ComputeProviderSnapshot }) 
       <SettingsRow
         settingId="compute.disconnect"
         title={t('compute.settings.disconnect.title')}
-        description={t('compute.settings.disconnect.description', { provider: info.name })}
+        description={t(lastProvider ? 'compute.settings.disconnect.description' : 'compute.settings.disconnect.descriptionOther', { provider: info.name })}
         control={<Button variant="outline" size="sm" onClick={() => void disconnect()}>{t('compute.settings.disconnect.button')}</Button>}
       />
-    </>
+    </SettingsCard>
   );
 }
 
