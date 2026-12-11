@@ -2048,16 +2048,31 @@ pub(crate) fn stop_core_for_exit(process_state: &CoreProcessState) {
     }
 }
 
+const CORE_STOP_GRACE_SECONDS: u64 = 2;
+const MAX_CORE_SHUTDOWN_DRAIN_SECONDS: u64 = 60;
+
+/// How long Arbor waits after SIGTERM before forcing SIGKILL. With default `server.shutdown-timeout: 0`
+/// this stays at 2 seconds; when the user enables graceful draining, it adds a 2-second teardown margin
+/// (capped so shutdown cannot hang forever).
+pub(crate) fn core_shutdown_wait_budget(shutdown_timeout_seconds: u64) -> Duration {
+    let drain = shutdown_timeout_seconds.min(MAX_CORE_SHUTDOWN_DRAIN_SECONDS);
+    Duration::from_secs(drain.saturating_add(CORE_STOP_GRACE_SECONDS))
+}
+
 pub(crate) fn terminate_child(child: &mut Child) -> Result<(), String> {
     let process_id = child.id();
     send_process_signal(process_id, "TERM")?;
+    let deadline = Instant::now() + core_shutdown_wait_budget(current_core_shutdown_timeout_seconds());
 
-    for _ in 0..20 {
+    while Instant::now() < deadline {
         match child.try_wait() {
             Ok(Some(_)) => return Ok(()),
             Ok(None) => thread::sleep(Duration::from_millis(100)),
             Err(err) => return Err(format!("Couldn't check the core's process: {err}")),
         }
+    }
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return Ok(());
     }
 
     child
@@ -2072,12 +2087,16 @@ pub(crate) fn terminate_child(child: &mut Child) -> Result<(), String> {
 
 pub(crate) fn terminate_process_id(process_id: u32) -> Result<(), String> {
     send_process_signal(process_id, "TERM")?;
+    let deadline = Instant::now() + core_shutdown_wait_budget(current_core_shutdown_timeout_seconds());
 
-    for _ in 0..20 {
+    while Instant::now() < deadline {
         if !is_process_alive(process_id) {
             return Ok(());
         }
         thread::sleep(Duration::from_millis(100));
+    }
+    if !is_process_alive(process_id) {
+        return Ok(());
     }
 
     send_process_signal(process_id, "KILL")
@@ -2210,9 +2229,9 @@ pub(crate) fn copy_core_file_replace(source_path: &Path, target_path: &Path) -> 
 
     let replace_result = (|| -> io::Result<()> {
         fs::copy(source_path, &temporary_path)?;
-        let temporary_file = File::options().write(true).open(&temporary_path)?;
-        temporary_file.sync_all()?;
-        drop(temporary_file);
+        #[cfg(unix)]
+        restore_owner_write_for_replacement(&temporary_path)?;
+        sync_copied_file(&temporary_path)?;
         replace_file_atomically(&temporary_path, target_path)
     })();
 
@@ -2225,6 +2244,26 @@ pub(crate) fn copy_core_file_replace(source_path: &Path, target_path: &Path) -> 
     }
 
     Ok(())
+}
+
+/// `fs::copy` reproduces source permission bits, so copying a read-only core file (0555/0444) produces a
+/// read-only temporary file. Restoring owner read/write keeps future updates replaceable without clearing execute bits.
+#[cfg(unix)]
+fn restore_owner_write_for_replacement(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let permissions = fs::metadata(path)?.permissions();
+    fs::set_permissions(path, fs::Permissions::from_mode(permissions.mode() | 0o600))
+}
+
+#[cfg(not(windows))]
+fn sync_copied_file(path: &Path) -> io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+#[cfg(windows)]
+fn sync_copied_file(path: &Path) -> io::Result<()> {
+    File::options().write(true).open(path)?.sync_all()
 }
 
 pub(crate) fn rematerialize_core_binary(binary_path: &Path) -> Result<(), String> {

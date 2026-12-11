@@ -1114,3 +1114,41 @@ fn core_archive_download_holds_a_listed_size_to_the_limit_too() {
     assert!(!archive_path.exists());
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn copy_core_file_replace_handles_read_only_files_and_keeps_execute_bit() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = agent_test_home("core-replace-readonly");
+    let source = root.join("source-cli-proxy-api");
+    let target = root.join("cli-proxy-api");
+    fs::write(&source, b"new-core-binary").unwrap();
+    fs::write(&target, b"old-core-binary").unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o555)).unwrap();
+
+    copy_core_file_replace(&source, &target).unwrap();
+
+    assert_eq!(fs::read(&target).unwrap(), b"new-core-binary");
+    let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o755);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn core_shutdown_timeout_reads_v8_and_legacy_and_bounds_wait_budget() {
+    let parse = |yaml: &str| {
+        let value = serde_norway::from_str::<serde_norway::Value>(yaml).unwrap();
+        core_shutdown_timeout_seconds_from_value(&value)
+    };
+    assert_eq!(parse("config-version: 8\nserver:\n  port: 8317\n"), 0);
+    assert_eq!(parse("config-version: 8\nserver:\n  shutdown-timeout: 15\n"), 15);
+    assert_eq!(parse("shutdown-timeout: 10\n"), 10);
+    assert_eq!(parse("shutdown-timeout: 10\nserver:\n  shutdown-timeout: 25\n"), 25);
+    assert_eq!(parse("server:\n  shutdown-timeout: -5\n"), 0);
+
+    assert_eq!(core_shutdown_wait_budget(0), Duration::from_secs(2));
+    assert_eq!(core_shutdown_wait_budget(15), Duration::from_secs(17));
+    assert_eq!(core_shutdown_wait_budget(600), Duration::from_secs(62));
+}

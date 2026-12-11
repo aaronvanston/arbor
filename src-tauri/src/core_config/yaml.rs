@@ -152,6 +152,33 @@ pub(crate) fn core_tls_settings_from_value(
     })
 }
 
+/// How long CLIProxyAPI is configured to drain in-flight requests on SIGTERM (`server.shutdown-timeout`, core 8.1+).
+/// Missing, unreadable or invalid files fall back to 0 so stopping the core never fails on a broken config.
+pub(crate) fn current_core_shutdown_timeout_seconds() -> u64 {
+    let Ok(install_dir) = core_install_dir() else {
+        return 0;
+    };
+    let _config_guard = lock_core_config_file();
+    let config_path = install_dir.join(CORE_CONFIG_FILE);
+    let Ok(content) = fs::read_to_string(&config_path) else {
+        return 0;
+    };
+    let Ok(document) = serde_norway::from_str::<serde_norway::Value>(&content) else {
+        return 0;
+    };
+    core_shutdown_timeout_seconds_from_value(&document)
+}
+
+pub(crate) fn core_shutdown_timeout_seconds_from_value(document: &serde_norway::Value) -> u64 {
+    let Some(root) = document.as_mapping() else {
+        return 0;
+    };
+    // Core v8 keeps shutdown-timeout under server.shutdown-timeout; a present v8 value wins over the legacy spelling.
+    let raw = nested_yaml_value(root, &["server", "shutdown-timeout"])
+        .or_else(|| yaml_mapping_value(root, "shutdown-timeout"));
+    raw.and_then(serde_norway::Value::as_u64).unwrap_or(0)
+}
+
 pub(crate) fn patch_core_tls_settings_yaml(
     content: &str,
     settings: &CoreTlsSettings,
