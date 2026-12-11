@@ -1099,46 +1099,64 @@ pub(super) fn normalize_usage_record(value: Value, config: &GuiConfigFile) -> Re
         raw_cached_tokens
     };
     let raw_input_tokens = token_u64(tokens_object, "input_tokens");
-    let mut tokens = UsageTokenStats {
-        input_tokens: raw_input_tokens,
-        output_tokens: token_u64(tokens_object, "output_tokens"),
-        reasoning_tokens: token_u64(tokens_object, "reasoning_tokens"),
-        cache_read_tokens: normalized_cache_read_tokens,
-        cache_creation_tokens,
-        total_tokens: token_u64(tokens_object, "total_tokens"),
-    };
+    let breakdown_tokens = parse_verified_token_breakdown(object, tokens_object, cache_read_present);
+    let used_breakdown = breakdown_tokens.is_some();
+    let tokens = if let Some(verified) = breakdown_tokens {
+        verified
+    } else {
+        let mut tokens = UsageTokenStats {
+            input_tokens: raw_input_tokens,
+            output_tokens: token_u64(tokens_object, "output_tokens"),
+            reasoning_tokens: token_u64(tokens_object, "reasoning_tokens"),
+            cache_read_tokens: normalized_cache_read_tokens,
+            cache_creation_tokens,
+            total_tokens: token_u64(tokens_object, "total_tokens"),
+        };
 
-    let provider_lower = provider.to_ascii_lowercase();
-    let is_claude_executor = executor_type.eq_ignore_ascii_case("ClaudeExecutor")
-        || provider_lower == "claude"
-        || provider_lower.contains("anthropic");
-    let cache_components = tokens
-        .cache_read_tokens
-        .saturating_add(tokens.cache_creation_tokens);
-    let raw_total_without_cache = raw_input_tokens.saturating_add(tokens.output_tokens);
-    let raw_total_with_cache = raw_total_without_cache.saturating_add(cache_components);
-    let claude_excludes_cache = is_claude_executor
-        && cache_components > 0
-        && (raw_input_tokens < cache_components || tokens.total_tokens == raw_total_with_cache);
-    if claude_excludes_cache {
-        tokens.input_tokens = raw_input_tokens
-            .saturating_add(tokens.cache_read_tokens)
+        let provider_lower = provider.to_ascii_lowercase();
+        let is_claude_executor = executor_type.eq_ignore_ascii_case("ClaudeExecutor")
+            || provider_lower == "claude"
+            || provider_lower.contains("anthropic");
+        let cache_components = tokens
+            .cache_read_tokens
             .saturating_add(tokens.cache_creation_tokens);
-    }
-    let input_before_invariant = tokens.input_tokens;
-    if cache_components > input_before_invariant {
-        tokens.input_tokens = input_before_invariant.saturating_add(cache_components);
+        let raw_total_without_cache = raw_input_tokens.saturating_add(tokens.output_tokens);
+        let raw_total_with_cache = raw_total_without_cache.saturating_add(cache_components);
+        let claude_excludes_cache = is_claude_executor
+            && cache_components > 0
+            && (raw_input_tokens < cache_components || tokens.total_tokens == raw_total_with_cache);
+        if claude_excludes_cache {
+            tokens.input_tokens = raw_input_tokens
+                .saturating_add(tokens.cache_read_tokens)
+                .saturating_add(tokens.cache_creation_tokens);
+        }
+        let input_before_invariant = tokens.input_tokens;
+        if cache_components > input_before_invariant {
+            tokens.input_tokens = input_before_invariant.saturating_add(cache_components);
+            if tokens.total_tokens == 0
+                || tokens.total_tokens == input_before_invariant.saturating_add(tokens.output_tokens)
+            {
+                tokens.total_tokens = tokens.input_tokens.saturating_add(tokens.output_tokens);
+            }
+        }
         if tokens.total_tokens == 0
-            || tokens.total_tokens == input_before_invariant.saturating_add(tokens.output_tokens)
+            || (claude_excludes_cache && tokens.total_tokens == raw_total_without_cache)
         {
             tokens.total_tokens = tokens.input_tokens.saturating_add(tokens.output_tokens);
         }
-    }
-    if tokens.total_tokens == 0
-        || (claude_excludes_cache && tokens.total_tokens == raw_total_without_cache)
-    {
-        tokens.total_tokens = tokens.input_tokens.saturating_add(tokens.output_tokens);
-    }
+        tokens
+    };
+    let cached_tokens = if used_breakdown {
+        tokens
+            .cache_read_tokens
+            .saturating_add(tokens.cache_creation_tokens)
+    } else {
+        raw_cached_tokens.max(
+            tokens
+                .cache_read_tokens
+                .saturating_add(tokens.cache_creation_tokens),
+        )
+    };
     let id = request_id.clone();
     let endpoint = string_field(object, "endpoint").unwrap_or_default();
     let failed = object
@@ -1203,14 +1221,96 @@ pub(super) fn normalize_usage_record(value: Value, config: &GuiConfigFile) -> Re
         api_key_remark,
         request_id,
         generate,
-        cached_tokens: raw_cached_tokens.max(
-            tokens
-                .cache_read_tokens
-                .saturating_add(tokens.cache_creation_tokens),
-        ),
+        cached_tokens,
         collector_source: "http_pull".to_string(),
         tokens,
         lineage: UsageLineage::from_record(object),
+    })
+}
+
+/// Validates and reads CLIProxyAPI's schema-v2 `token_breakdown` partition.
+///
+/// The breakdown already separates uncached/cache-read/cache-write input tokens and
+/// non-reasoning/reasoning output tokens across native and plugin executors. Every
+/// field must be present and sum cleanly, and must match the flat `tokens` dialect
+/// beside it; malformed or `inconsistent` breakdowns return `None` so callers fall
+/// back to the legacy heuristics.
+fn parse_verified_token_breakdown(
+    object: &serde_json::Map<String, Value>,
+    tokens_object: Option<&serde_json::Map<String, Value>>,
+    cache_read_present: bool,
+) -> Option<UsageTokenStats> {
+    let breakdown = object.get("token_breakdown")?.as_object()?;
+    if breakdown.get("schema_version").and_then(Value::as_u64) != Some(2) {
+        return None;
+    }
+    let quality = breakdown
+        .get("quality")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())?;
+    let complete = match quality.as_str() {
+        "complete" => true,
+        "unclassified" => false,
+        _ => return None,
+    };
+
+    let input = breakdown.get("input")?.as_object()?;
+    let output = breakdown.get("output")?.as_object()?;
+    let req_u64 = |scope: &serde_json::Map<String, Value>, key: &str| scope.get(key)?.as_u64();
+
+    let input_total = req_u64(input, "total_tokens")?;
+    let uncached = req_u64(input, "uncached_tokens")?;
+    let cache_read = req_u64(input, "cache_read_tokens")?;
+    let cache_write = req_u64(input, "cache_write_tokens")?;
+    let output_total = req_u64(output, "total_tokens")?;
+    let non_reasoning = req_u64(output, "non_reasoning_tokens")?;
+    let reasoning = req_u64(output, "reasoning_tokens")?;
+    let total = req_u64(breakdown, "total_tokens")?;
+    let unclassified = req_u64(breakdown, "unclassified_tokens")?;
+
+    if complete && unclassified != 0 {
+        return None;
+    }
+    if !complete && unclassified == 0 {
+        return None;
+    }
+    if uncached.checked_add(cache_read)?.checked_add(cache_write)? != input_total {
+        return None;
+    }
+    if non_reasoning.checked_add(reasoning)? != output_total {
+        return None;
+    }
+    if input_total.checked_add(output_total)?.checked_add(unclassified)? != total {
+        return None;
+    }
+    if input_total == 0 && output_total == 0 && total == 0 {
+        return None;
+    }
+
+    let raw_input = token_u64(tokens_object, "input_tokens");
+    let raw_output = token_u64(tokens_object, "output_tokens");
+    let raw_reasoning = token_u64(tokens_object, "reasoning_tokens");
+    let raw_cache_read = token_u64(tokens_object, "cache_read_tokens");
+    let raw_cache_creation = token_u64(tokens_object, "cache_creation_tokens");
+    let raw_total = token_u64(tokens_object, "total_tokens");
+
+    let raw_total_ok = raw_total == 0 || raw_total == total;
+    let raw_input_ok = raw_input == input_total || raw_input == uncached;
+    let raw_output_ok = raw_output == output_total || raw_output == non_reasoning;
+    let raw_reasoning_ok = raw_reasoning == reasoning;
+    let raw_cache_read_ok = !(cache_read_present || raw_cache_read != 0) || raw_cache_read == cache_read;
+    let raw_cache_write_ok = raw_cache_creation == cache_write;
+    if !(raw_total_ok && raw_input_ok && raw_output_ok && raw_reasoning_ok && raw_cache_read_ok && raw_cache_write_ok) {
+        return None;
+    }
+
+    Some(UsageTokenStats {
+        input_tokens: input_total,
+        output_tokens: output_total,
+        reasoning_tokens: reasoning,
+        cache_read_tokens: cache_read,
+        cache_creation_tokens: cache_write,
+        total_tokens: total,
     })
 }
 

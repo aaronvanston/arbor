@@ -3110,6 +3110,163 @@ mod tests {
     }
 
     #[test]
+    fn prefers_verified_v2_token_breakdown_for_plugin_and_gemini_records() {
+        // Plugin executor carrying Claude-style write-only cache tokens where legacy `cached_tokens`
+        // would otherwise misclassify the cache write as a cache read.
+        let claude_plugin = normalize_usage_record(
+            serde_json::json!({
+                "executor_type": "executorAdapter",
+                "provider": "custom-relay",
+                "request_id": "plugin-write-only-cache",
+                "tokens": {
+                    "input_tokens": 15,
+                    "output_tokens": 50,
+                    "cached_tokens": 1000,
+                    "cache_creation_tokens": 1000,
+                    "total_tokens": 1065
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "complete",
+                    "total_tokens": 1065,
+                    "input": {
+                        "total_tokens": 1015,
+                        "uncached_tokens": 15,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 1000
+                    },
+                    "output": {
+                        "total_tokens": 50,
+                        "non_reasoning_tokens": 50,
+                        "reasoning_tokens": 0
+                    },
+                    "unclassified_tokens": 0
+                }
+            }),
+            &GuiConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(claude_plugin.tokens.input_tokens, 1015);
+        assert_eq!(claude_plugin.tokens.cache_read_tokens, 0);
+        assert_eq!(claude_plugin.tokens.cache_creation_tokens, 1000);
+        assert_eq!(claude_plugin.tokens.output_tokens, 50);
+        assert_eq!(claude_plugin.tokens.total_tokens, 1065);
+        assert_eq!(claude_plugin.cached_tokens, 1000);
+
+        // Gemini-style separate reasoning tokens normalized into output_tokens via token_breakdown.
+        let gemini_plugin = normalize_usage_record(
+            serde_json::json!({
+                "executor_type": "executorAdapter",
+                "provider": "copilot",
+                "request_id": "plugin-gemini-reasoning",
+                "tokens": {
+                    "input_tokens": 200,
+                    "output_tokens": 40,
+                    "reasoning_tokens": 120,
+                    "total_tokens": 360
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "complete",
+                    "total_tokens": 360,
+                    "input": {
+                        "total_tokens": 200,
+                        "uncached_tokens": 200,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                    },
+                    "output": {
+                        "total_tokens": 160,
+                        "non_reasoning_tokens": 40,
+                        "reasoning_tokens": 120
+                    },
+                    "unclassified_tokens": 0
+                }
+            }),
+            &GuiConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(gemini_plugin.tokens.input_tokens, 200);
+        assert_eq!(gemini_plugin.tokens.output_tokens, 160);
+        assert_eq!(gemini_plugin.tokens.reasoning_tokens, 120);
+        assert_eq!(gemini_plugin.tokens.total_tokens, 360);
+    }
+
+    #[test]
+    fn falls_back_to_legacy_heuristics_on_inconsistent_or_malformed_token_breakdown() {
+        let inconsistent = normalize_usage_record(
+            serde_json::json!({
+                "executor_type": "ClaudeExecutor",
+                "provider": "anthropic",
+                "request_id": "inconsistent-breakdown",
+                "tokens": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "cache_read_tokens": 600,
+                    "cache_creation_tokens": 20,
+                    "total_tokens": 120
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "inconsistent",
+                    "total_tokens": 999,
+                    "input": {
+                        "total_tokens": 900,
+                        "uncached_tokens": 280,
+                        "cache_read_tokens": 600,
+                        "cache_write_tokens": 20
+                    },
+                    "output": {
+                        "total_tokens": 99,
+                        "non_reasoning_tokens": 99,
+                        "reasoning_tokens": 0
+                    },
+                    "unclassified_tokens": 0
+                }
+            }),
+            &GuiConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(inconsistent.tokens.input_tokens, 720);
+        assert_eq!(inconsistent.tokens.output_tokens, 20);
+        assert_eq!(inconsistent.tokens.total_tokens, 740);
+
+        let unclassified = normalize_usage_record(
+            serde_json::json!({
+                "provider": "openai",
+                "request_id": "unclassified-breakdown",
+                "tokens": {
+                    "input_tokens": 100,
+                    "output_tokens": 20,
+                    "total_tokens": 150
+                },
+                "token_breakdown": {
+                    "schema_version": 2,
+                    "quality": "unclassified",
+                    "total_tokens": 150,
+                    "input": {
+                        "total_tokens": 100,
+                        "uncached_tokens": 100,
+                        "cache_read_tokens": 0,
+                        "cache_write_tokens": 0
+                    },
+                    "output": {
+                        "total_tokens": 20,
+                        "non_reasoning_tokens": 20,
+                        "reasoning_tokens": 0
+                    },
+                    "unclassified_tokens": 30
+                }
+            }),
+            &GuiConfigFile::default(),
+        )
+        .unwrap();
+        assert_eq!(unclassified.tokens.input_tokens, 100);
+        assert_eq!(unclassified.tokens.output_tokens, 20);
+        assert_eq!(unclassified.tokens.total_tokens, 150);
+    }
+
+    #[test]
     fn filters_usage_control_messages_before_inbox() {
         assert!(is_ignorable_usage_message(""));
         assert!(is_ignorable_usage_message("  null\n"));
