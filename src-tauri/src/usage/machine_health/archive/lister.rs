@@ -19,6 +19,7 @@
 
 use super::super::agent_homes::{self, HomeUse};
 use super::super::attention::shell_quote;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const LIST_BODY: &str = r##"set -u
 export LC_ALL=C
@@ -40,11 +41,13 @@ retention() {
 walk1() {
   p=$2
   { [ -e "$p" ] || [ -L "$p" ]; } || return 0
-  { find -L "$p" \( -name .git -o -name node_modules \) -prune -o -type f ! -path "*${nl}*" ! -path "*${tab}*" -exec stat -L $sf "$fmt" {} + 2>/dev/null; echo $? >> "$work/rc$1"; } | sed "s/^/F${tab}$1${tab}/"
-  find -H "$p" -type l ! -path "*${nl}*" ! -path "*${tab}*" 2>/dev/null | sed "s/^/L${tab}$1${tab}/"
-  find -L "$p" -type l ! -path "*${nl}*" ! -path "*${tab}*" 2>/dev/null | sed "s/^/D${tab}$1${tab}/"
-  n=$(find -L "$p" \( -path "*${nl}*" -o -path "*${tab}*" \) -print 2>/dev/null | wc -l | tr -d ' ')
-  if [ "$n" != 0 ]; then printf 'K\t%s\t%s\n' "$1" "$n"; fi
+  find -L "$p" \( -name .git -o -name node_modules \) -prune \
+    -o \( -path "*${nl}*" -o -path "*${tab}*" \) -exec sh -c 'printf "K\t%s\t%s\n" "$1" "$(($# - 1))"' _ "$1" {} + \
+    -o -type f -exec stat -L $sf "F${tab}$1${tab}${fmt}" {} + \
+    -o -type l -exec sh -c 'i=$1; shift; for x do printf "D\t%s\t%s\n" "$i" "$x"; done' _ "$1" {} + \
+    2>/dev/null
+  echo $? >> "$work/rc$1"
+  find -H "$p" \( -name .git -o -name node_modules \) -prune -o -type l ! -path "*${nl}*" ! -path "*${tab}*" -exec sh -c 'i=$1; shift; for x do printf "L\t%s\t%s\n" "$i" "$x"; done' _ "$1" {} + 2>/dev/null
 }
 subs() {
   case $1 in
@@ -191,9 +194,19 @@ pub(crate) fn parse(stdout: &str) -> Listing {
             _ => {}
         }
     }
-    for (index, rel) in links {
-        if let Some(file) = listing.roots.get_mut(index).and_then(|root| root.files.iter_mut().find(|file| file.rel_path == rel)) {
-            file.via_link = true;
+    if !links.is_empty() {
+        let mut by_root: HashMap<usize, HashSet<String>> = HashMap::new();
+        for (index, rel) in links {
+            by_root.entry(index).or_default().insert(rel);
+        }
+        for (index, rels) in by_root {
+            if let Some(root) = listing.roots.get_mut(index) {
+                for file in &mut root.files {
+                    if rels.contains(&file.rel_path) {
+                        file.via_link = true;
+                    }
+                }
+            }
         }
     }
     // A home listed more than once (a link and where it leads, say) keeps its first listing.

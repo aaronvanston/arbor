@@ -479,6 +479,9 @@ impl Lines {
             }
             self.end += length;
             self.partial.clear();
+            if self.partial.capacity() > 1 << 20 {
+                self.partial = Vec::new();
+            }
             bytes = rest;
         }
         if self.passing_over {
@@ -500,6 +503,9 @@ impl Lines {
         }
         self.end += self.partial.len() as u64;
         self.partial.clear();
+        if self.partial.capacity() > 1 << 20 {
+            self.partial = Vec::new();
+        }
         self.passing_over = false;
     }
 }
@@ -672,16 +678,11 @@ fn count_version(db: &Connection, blobs: &dyn Blobs, progress: Progress, throttl
 
     if version.encoding == "zstd" {
         // A compressed file is read from its start each time it changes; its calls already
-        // counted are the same calls.
-        let mut frame = Vec::with_capacity(version.size as usize);
-        for piece in pieces(&version, 0) {
-            let bytes = read_piece(blobs, &version, &piece, throttle)?;
-            frame.extend_from_slice(&bytes);
-            enough(bytes.len() as u64);
-        }
+        // counted are the same calls. Stream chunk-by-chunk instead of buffering the whole
+        // compressed file in memory.
         let mut parser = Parser::new(progress.agent, Carry::default(), fallback_day);
-        // Read as a stream, and no further than a real transcript could decompress to.
-        let mut decoder = codec::transcript(&frame)?;
+        let reader = PiecesReader::new(blobs, &version, pieces(&version, 0), throttle, enough);
+        let mut decoder = codec::transcript_reader(reader, version.size)?;
         let mut lines = Lines::new(0);
         let mut buffer = vec![0u8; 1 << 20];
         loop {
@@ -725,6 +726,65 @@ fn count_version(db: &Connection, blobs: &dyn Blobs, progress: Progress, throttl
     let (calls, carry) = parser.into_calls();
     let counted = save(db, version.id, source_id, agent_name, (counted_len, seen_len), &carry, &calls)?;
     Ok((counted, finished))
+}
+
+/// Streams a version's stored pieces one chunk at a time so reading a large `.jsonl.zst`
+/// never buffers the entire compressed archive in memory.
+pub(super) struct PiecesReader<'a> {
+    blobs: &'a dyn Blobs,
+    version: &'a Version,
+    pieces: std::vec::IntoIter<Piece>,
+    throttle: &'a mut Throttle,
+    on_bytes: &'a mut dyn FnMut(u64) -> bool,
+    current: Vec<u8>,
+    offset: usize,
+}
+
+impl<'a> PiecesReader<'a> {
+    pub(super) fn new(
+        blobs: &'a dyn Blobs,
+        version: &'a Version,
+        pieces: Vec<Piece>,
+        throttle: &'a mut Throttle,
+        on_bytes: &'a mut dyn FnMut(u64) -> bool,
+    ) -> Self {
+        Self {
+            blobs,
+            version,
+            pieces: pieces.into_iter(),
+            throttle,
+            on_bytes,
+            current: Vec::new(),
+            offset: 0,
+        }
+    }
+}
+
+impl Read for PiecesReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.offset >= self.current.len() {
+            let Some(piece) = self.pieces.next() else {
+                return Ok(0);
+            };
+            let bytes = read_piece(self.blobs, self.version, &piece, self.throttle)
+                .map_err(std::io::Error::other)?;
+            (self.on_bytes)(bytes.len() as u64);
+            self.current = bytes;
+            self.offset = 0;
+        }
+        let available = &self.current[self.offset..];
+        let count = available.len().min(buf.len());
+        buf[..count].copy_from_slice(&available[..count]);
+        self.offset += count;
+        if self.offset == self.current.len() {
+            self.current = Vec::new();
+            self.offset = 0;
+        }
+        Ok(count)
+    }
 }
 
 pub(super) fn read_piece(blobs: &dyn Blobs, version: &Version, piece: &Piece, throttle: &mut Throttle) -> Result<Vec<u8>, String> {

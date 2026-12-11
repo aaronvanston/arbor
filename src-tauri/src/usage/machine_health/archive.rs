@@ -1258,22 +1258,22 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
                 merge_at: analytics::MERGE_AT,
                 now,
             };
-            let mut extracted = analytics::extract_pass(&db, &places, &tables, &engine, &extract_options, &|| token.is_cancelled());
-            // The proxy's own requests follow, from usage.db: ids, names and numbers.
-            if let Ok(report) = &mut extracted {
+            let extracted = analytics::AnalyticsSession::open(&tables, extract_options.detail).and_then(|mut session| {
+                let mut report = session.extract_pass(&db, &places, &engine, &extract_options, &|| token.is_cancelled())?;
+                // The proxy's own requests follow, from usage.db: ids, names and numbers.
                 let started = std::time::Instant::now();
                 let copied = crate::usage::open_usage_database().and_then(|usage| {
                     let mut pricer = crate::usage::proxy_rows::Pricer::load(&usage)?;
                     let prices_fingerprint = pricer.fingerprint();
                     let mut next = |after: u64, limit: u32| crate::usage::proxy_rows::proxy_requests(&usage, &mut pricer, after, limit);
-                    let mut proxy = analytics::proxy_pass(&tables, &engine, extract_options.detail, analytics::MERGE_AT, &prices_fingerprint, &mut next, &|| token.is_cancelled() || started.elapsed() >= ANALYTICS_MAX_TIME)?;
+                    let mut proxy = session.proxy_pass(&engine, analytics::MERGE_AT, &prices_fingerprint, &mut next, &|| token.is_cancelled() || started.elapsed() >= ANALYTICS_MAX_TIME)?;
                     // Then how the pull requests the sessions link to stand, from what GitHub has said of them,
                     // and a question to GitHub about the ones it hasn't been asked about lately: a repository and
                     // a number each, as the Projects view asks.
-                    let linked = analytics::linked_pull_requests(&tables)?;
+                    let linked = session.linked_pull_requests()?;
                     if !linked.is_empty() && !token.is_cancelled() {
                         let checks = crate::usage::pull_requests::check_rows(&usage, extract_options.detail == session_tables::Detail::Everything)?;
-                        (proxy.table_rows, proxy.table_bytes) = analytics::pull_request_pass(&tables, &engine, extract_options.detail, analytics::MERGE_AT, &checks)?;
+                        (proxy.table_rows, proxy.table_bytes) = session.pull_request_pass(&engine, analytics::MERGE_AT, &checks)?;
                         crate::usage::pull_requests::check_linked(&usage, &linked, index::now_ms())?;
                     }
                     Ok(proxy)
@@ -1287,7 +1287,8 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
                         report.first_failure.get_or_insert(error);
                     }
                 }
-            }
+                Ok(report)
+            });
             let _ = analytics::note(&db, &extracted);
             report.analytics_left = extracted.is_ok_and(|extract| !extract.complete);
         }

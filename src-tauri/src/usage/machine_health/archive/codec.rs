@@ -48,6 +48,14 @@ pub(crate) fn transcript(frame: &[u8]) -> Result<impl Read + '_, String> {
     capped(frame, transcript_max(frame.len() as u64))
 }
 
+/// What a compressed transcript holds, read from any streaming reader (such as stored chunks)
+/// without buffering the entire compressed file in memory, failing past `transcript_max`.
+pub(crate) fn transcript_reader<R: Read>(frame: R, compressed_len: u64) -> Result<impl Read, String> {
+    let max = transcript_max(compressed_len);
+    let inner = zstd::stream::Decoder::new(frame).map_err(|error| format!("Couldn't decompress: {error}"))?;
+    Ok(Capped { inner, left: max, max })
+}
+
 fn capped(frame: &[u8], max: u64) -> Result<Capped<impl Read + '_>, String> {
     let inner = zstd::stream::Decoder::new(frame).map_err(|error| format!("Couldn't decompress: {error}"))?;
     Ok(Capped { inner, left: max, max })

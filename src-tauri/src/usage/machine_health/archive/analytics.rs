@@ -22,7 +22,7 @@
 use super::classify::{load_version, Blobs, Version};
 use super::codec;
 use super::ingest::Throttle;
-use super::tokens::{pieces, read_piece, retry_wait, Piece};
+use super::tokens::{pieces, read_piece, retry_wait, Piece, PiecesReader};
 use rusqlite::{params, Connection, OptionalExtension};
 use session_tables::store::{Batch, Engine, Origin, Store as Tables, DUCKDB_ARCHIVES, DUCKDB_VERSION};
 use session_tables::{Agent, At, Detail, Line, LineKey, Parser, ProxyRequest, PullRequestCheck, Rows, Seen, State, RULE};
@@ -39,16 +39,16 @@ pub(crate) const MERGE_AT: usize = 8;
 /// A write is made once this much is waiting.
 const BATCH_BYTES: u64 = 64 << 20;
 /// A version's rows wait in memory until it's read to its end, unless it has this much to read: then what's
-/// waiting is written first, and the version's rows follow as they're read.
-const HELD_BYTES: u64 = 64 << 20;
+/// waiting is written first, and the version's rows follow as they're read. Kept modest so parsing a huge
+/// transcript spills to disk instead of holding hundreds of megabytes of parsed structs in heap.
+const HELD_BYTES: u64 = 8 << 20;
 /// A longer line isn't read into rows: it's noted with its size.
 const LONG_LINE: usize = 256 << 20;
 
 /// The versions that are an agent's transcripts, newest first so the latest months fill in first.
-/// The members are the ones token counting reads (`tokens::UNCOUNTED`).
-const TRANSCRIPTS: &str = "SELECT v.version_id, s.agent, v.size, v.state,
-       (SELECT o_s.machine FROM observations o JOIN files f USING (file_id) JOIN sources o_s USING (source_id)
-         WHERE o.version_id = v.version_id ORDER BY o.first_at, o.file_id LIMIT 1)
+/// The members are the ones token counting reads (`tokens::UNCOUNTED`). The machine is fetched
+/// only for versions that actually need reading, not for every settled version on every pass.
+const TRANSCRIPTS: &str = "SELECT v.version_id, s.agent, v.size, v.state
      FROM versions v JOIN members m USING (member_id) JOIN sessions s USING (session_pk)
      WHERE v.encoding IN ('plain', 'zstd')
        AND ((s.agent = 'claude' AND (m.member = 'main' OR m.member LIKE 'main~%' OR (m.member LIKE 'subagents/%' AND m.member LIKE '%.jsonl')))
@@ -349,8 +349,9 @@ fn open_state(root: &Path) -> Result<Connection, String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(root.join("state.db"), std::fs::Permissions::from_mode(0o600));
     }
-    // Every line read is looked up among the keys, so more of them stay in memory than SQLite keeps by itself.
-    state.execute_batch("PRAGMA cache_size = -65536;").map_err(state_error)?;
+    // Keep the default cache modest (8 MiB) so quiet 5-minute checks don't grow dirty heap;
+    // extraction raises it temporarily only when there are transcripts to process.
+    state.execute_batch("PRAGMA cache_size = -8192;").map_err(state_error)?;
     state.execute_batch(STATE_SCHEMA).map_err(state_error)?;
     Ok(state)
 }
@@ -390,6 +391,17 @@ fn open(root: &Path, detail: Detail) -> Result<(Tables, Connection), String> {
 
 /// Settles what a pass that stopped mid-write left staged: progress if its write landed, nothing if it didn't.
 fn settle(state: &Connection, tables: &Tables) -> Result<(), String> {
+    let has_staged: bool = state
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM staged) OR EXISTS(SELECT 1 FROM seen_staged) OR EXISTS(SELECT 1 FROM cursor_staged)",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(state_error)?;
+    if !has_staged {
+        return Ok(());
+    }
     let transaction = state.unchecked_transaction().map_err(state_error)?;
     transaction
         .execute(
@@ -443,7 +455,7 @@ fn save(state: &Connection, steps: &[Step], keys: &HashMap<LineKey, i64>, batch:
 
 /// The rows waiting to be written, and how far each version will be read once they are.
 struct Writer<'a> {
-    tables: Tables,
+    tables: &'a mut Tables,
     state: &'a Connection,
     keys: &'a RefCell<Keys>,
     engine: &'a dyn Engine,
@@ -488,7 +500,7 @@ impl Writer<'_> {
         }
         save(self.state, &steps, &keys, Some(self.tables.next()))?;
         self.rows += self.tables.write(batch, self.engine)?;
-        settle(self.state, &self.tables)
+        settle(self.state, self.tables)
     }
 
     /// Drops what's waiting. The versions in it are read again from where they were.
@@ -499,108 +511,202 @@ impl Writer<'_> {
     }
 }
 
+/// One open handle to the analytics tables and `state.db`, shared across transcript extraction,
+/// proxy copying, and pull-request checks within a single archive pass so `state.db` is opened once.
+pub(crate) struct AnalyticsSession {
+    tables: Tables,
+    state: Connection,
+}
+
+impl AnalyticsSession {
+    pub(crate) fn open(root: &Path, detail: Detail) -> Result<Self, String> {
+        let (tables, state) = open(root, detail)?;
+        Ok(Self { tables, state })
+    }
+
+    pub(crate) fn extract_pass(&mut self, db: &Connection, blobs: &dyn Blobs, engine: &dyn Engine, options: &ExtractOptions, stop: &dyn Fn() -> bool) -> Result<ExtractReport, String> {
+        let started = Instant::now();
+        settle(&self.state, &self.tables)?;
+        self.tables.sweep()?;
+        let (waiting, set_aside) = todo(db, &self.state, options.now)?;
+        let mut report = ExtractReport { complete: true, set_aside, ..ExtractReport::default() };
+        if waiting.is_empty() {
+            self.tables.merge(engine, options.merge_at)?;
+            self.tables.sweep()?;
+            (report.table_rows, report.table_bytes) = self.tables.size();
+            return Ok(report);
+        }
+        // Temporarily expand state.db's page cache while probing `seen` keys, then release it.
+        let _ = self.state.execute_batch("PRAGMA cache_size = -32768;");
+        let batch = self.tables.batch()?;
+        let keys = RefCell::new(Keys::default());
+        let mut writer = Writer { tables: &mut self.tables, state: &self.state, keys: &keys, engine, batch, steps: Vec::new(), rows: 0, linked: HashSet::new() };
+        let mut throttle = Throttle::new(options.bytes_per_second);
+        let out_of_time = |read: u64| stop() || read >= options.max_bytes || started.elapsed() >= options.max_time;
+        for item in waiting {
+            if out_of_time(report.bytes_read) {
+                report.complete = false;
+                break;
+            }
+            let mut read = report.bytes_read;
+            let mut enough = |more: u64| {
+                read += more;
+                out_of_time(read)
+            };
+            let mut rows = Rows::default();
+            let mut spilled = false;
+            let source = item.version_id.to_string();
+            let from = state_of(&self.state, item.version_id)?;
+            let mut seen = |key: LineKey| keys.borrow_mut().seen(&self.state, item.version_id, key);
+            let result = match &item.machine {
+                None => Err("A kept version has no file it was seen in".to_string()),
+                Some(machine) => {
+                    let origin = Origin { agent: item.agent, machine, source: &source };
+                    let mut spill = |rows: &mut Rows| -> Result<(), String> {
+                        // What other versions left waiting is written first, so dropping this version's rows, should
+                        // it fail further on, drops only its own.
+                        if !spilled {
+                            writer.write()?;
+                            spilled = true;
+                        }
+                        // They wait there for the version's end: mid-version, nothing says how far it's read.
+                        writer.add(&origin, rows)?;
+                        *rows = Rows::default();
+                        Ok(())
+                    };
+                    read_version(db, blobs, &item, &from, options.detail, &mut throttle, &mut enough, &mut seen, &mut rows, &mut spill).and_then(|done| {
+                        writer.add(&origin, &rows)?;
+                        Ok(done)
+                    })
+                }
+            };
+            report.bytes_read = read;
+            // Without the keys nothing says which lines are repeats, so the pass stops with what it has written.
+            if let Some(error) = keys.borrow_mut().error.take() {
+                return Err(error);
+            }
+            match result {
+                Ok((step, finished)) => {
+                    {
+                        let mut keys = keys.borrow_mut();
+                        let read: Vec<LineKey> = keys.reading.drain().collect();
+                        keys.waiting.extend(read.into_iter().map(|key| (key, item.version_id)));
+                    }
+                    if item.tries > 0 {
+                        self.state.execute("DELETE FROM failed WHERE version_id = ?1", [item.version_id]).map_err(state_error)?;
+                    }
+                    writer.steps.push(step);
+                    report.versions += 1;
+                    if writer.batch.bytes() >= BATCH_BYTES || !finished {
+                        writer.write()?;
+                    }
+                    if !finished {
+                        report.complete = false;
+                        break;
+                    }
+                }
+                // Read again later: soon the first time, then less and less often.
+                Err(error) => {
+                    keys.borrow_mut().reading.clear();
+                    if spilled {
+                        writer.forget()?;
+                    }
+                    self.state
+                        .execute(
+                            "INSERT OR REPLACE INTO failed(version_id, size, tries, retry_at) VALUES(?1, ?2, ?3, ?4)",
+                            params![item.version_id, item.size as i64, item.tries + 1, options.now.saturating_add(retry_wait(item.tries)) as i64],
+                        )
+                        .map_err(state_error)?;
+                    report.failures += 1;
+                    report.first_failure.get_or_insert(error);
+                }
+            }
+        }
+        writer.write()?;
+        let written_rows = writer.rows;
+        drop(writer);
+        self.tables.merge(engine, options.merge_at)?;
+        // The sweep takes the batch left open with nothing in it.
+        self.tables.sweep()?;
+        report.rows = written_rows;
+        if report.complete && report.failures == 0 {
+            report.versions_left = 0;
+        } else {
+            let (left, set_aside) = todo(db, &self.state, options.now)?;
+            (report.versions_left, report.set_aside) = (left.len() as u64, set_aside);
+        }
+        (report.table_rows, report.table_bytes) = self.tables.size();
+        let _ = self.state.execute_batch("PRAGMA cache_size = -8192; PRAGMA shrink_memory;");
+        Ok(report)
+    }
+
+    pub(crate) fn proxy_pass(&mut self, engine: &dyn Engine, merge_at: usize, prices_fingerprint: &str, next: &mut dyn FnMut(u64, u32) -> Result<Vec<ProxyRequest>, String>, stop: &dyn Fn() -> bool) -> Result<ProxyReport, String> {
+        settle(&self.state, &self.tables)?;
+        if !prices_fingerprint.is_empty() && meta(&self.state, "proxyPrices")?.as_deref() != Some(prices_fingerprint) {
+            // Clear the table first; if interrupted before the cursor resets, `proxyPrices` still disagrees on
+            // the next pass so the reset finishes cleanly instead of leaving partial or duplicate rows.
+            self.tables.clear_table("proxy_requests")?;
+            let transaction = self.state.unchecked_transaction().map_err(state_error)?;
+            transaction.execute("DELETE FROM cursor WHERE name = 'proxy_requests'", []).map_err(state_error)?;
+            transaction.execute("DELETE FROM cursor_staged WHERE name = 'proxy_requests'", []).map_err(state_error)?;
+            transaction.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('proxyPrices', ?1)", [prices_fingerprint]).map_err(state_error)?;
+            transaction.commit().map_err(state_error)?;
+        }
+        let mut report = ProxyReport::default();
+        while !stop() {
+            let after = self.state.query_row("SELECT value FROM cursor WHERE name = 'proxy_requests'", [], |row| row.get::<_, i64>(0)).optional().map_err(state_error)?.unwrap_or(0).max(0) as u64;
+            let rows = next(after, PROXY_ROWS)?;
+            let Some(last) = rows.last().map(|row| row.id) else {
+                report.complete = true;
+                break;
+            };
+            let mut batch = self.tables.batch()?;
+            batch.add_proxy(&rows)?;
+            self.state.execute("INSERT OR REPLACE INTO cursor_staged(name, value, batch) VALUES('proxy_requests', ?1, ?2)", params![last as i64, self.tables.next() as i64]).map_err(state_error)?;
+            report.copied += self.tables.write(batch, engine)?;
+            settle(&self.state, &self.tables)?;
+        }
+        self.tables.merge(engine, merge_at)?;
+        self.tables.sweep()?;
+        (report.table_rows, report.table_bytes) = self.tables.size();
+        Ok(report)
+    }
+
+    pub(crate) fn linked_pull_requests(&self) -> Result<Vec<(String, u64)>, String> {
+        Ok(links(&self.state)?.into_keys().filter_map(|name| name[LINK.len()..].rsplit_once('#').and_then(|(repository, number)| Some((repository.to_string(), number.parse().ok()?)))).collect())
+    }
+
+    pub(crate) fn pull_request_pass(&mut self, engine: &dyn Engine, merge_at: usize, checks: &[(i64, PullRequestCheck)]) -> Result<(u64, u64), String> {
+        settle(&self.state, &self.tables)?;
+        let copied = links(&self.state)?;
+        let fresh: Vec<(String, i64, PullRequestCheck)> = checks
+            .iter()
+            .filter_map(|(at, check)| {
+                let name = link_name(&check.repository, check.number);
+                copied.get(&name).is_some_and(|copied| copied < at).then(|| (name, *at, check.clone()))
+            })
+            .collect();
+        if !fresh.is_empty() {
+            let mut batch = self.tables.batch()?;
+            batch.add_pull_request_checks(&fresh.iter().map(|(.., check)| check.clone()).collect::<Vec<_>>())?;
+            let staged = self.state.unchecked_transaction().map_err(state_error)?;
+            for (name, at, _) in &fresh {
+                staged.execute("INSERT OR REPLACE INTO cursor_staged(name, value, batch) VALUES(?1, ?2, ?3)", params![name, at, self.tables.next() as i64]).map_err(state_error)?;
+            }
+            staged.commit().map_err(state_error)?;
+            self.tables.write(batch, engine)?;
+            settle(&self.state, &self.tables)?;
+        }
+        self.tables.merge(engine, merge_at)?;
+        self.tables.sweep()?;
+        Ok(self.tables.size())
+    }
+}
+
 /// Reads what's new in every kept transcript into the tables in `root`. `stop` is asked
 /// between pieces.
 pub(crate) fn extract_pass(db: &Connection, blobs: &dyn Blobs, root: &Path, engine: &dyn Engine, options: &ExtractOptions, stop: &dyn Fn() -> bool) -> Result<ExtractReport, String> {
-    let started = Instant::now();
-    let (tables, state) = open(root, options.detail)?;
-    settle(&state, &tables)?;
-    tables.sweep()?;
-    let (waiting, _) = todo(db, &state, options.now)?;
-    let batch = tables.batch()?;
-    let keys = RefCell::new(Keys::default());
-    let mut writer = Writer { tables, state: &state, keys: &keys, engine, batch, steps: Vec::new(), rows: 0, linked: HashSet::new() };
-    let mut report = ExtractReport { complete: true, ..ExtractReport::default() };
-    let mut throttle = Throttle::new(options.bytes_per_second);
-    let out_of_time = |read: u64| stop() || read >= options.max_bytes || started.elapsed() >= options.max_time;
-    for item in waiting {
-        if out_of_time(report.bytes_read) {
-            report.complete = false;
-            break;
-        }
-        let mut read = report.bytes_read;
-        let mut enough = |more: u64| {
-            read += more;
-            out_of_time(read)
-        };
-        let mut rows = Rows::default();
-        let mut spilled = false;
-        let source = item.version_id.to_string();
-        let from = state_of(&state, item.version_id)?;
-        let mut seen = |key: LineKey| keys.borrow_mut().seen(&state, item.version_id, key);
-        let result = match &item.machine {
-            None => Err("A kept version has no file it was seen in".to_string()),
-            Some(machine) => {
-                let origin = Origin { agent: item.agent, machine, source: &source };
-                let mut spill = |rows: &mut Rows| -> Result<(), String> {
-                    // What other versions left waiting is written first, so dropping this version's rows, should
-                    // it fail further on, drops only its own.
-                    if !spilled {
-                        writer.write()?;
-                        spilled = true;
-                    }
-                    // They wait there for the version's end: mid-version, nothing says how far it's read.
-                    writer.add(&origin, rows)?;
-                    *rows = Rows::default();
-                    Ok(())
-                };
-                read_version(db, blobs, &item, &from, options.detail, &mut throttle, &mut enough, &mut seen, &mut rows, &mut spill).and_then(|done| {
-                    writer.add(&origin, &rows)?;
-                    Ok(done)
-                })
-            }
-        };
-        report.bytes_read = read;
-        // Without the keys nothing says which lines are repeats, so the pass stops with what it has written.
-        if let Some(error) = keys.borrow_mut().error.take() {
-            return Err(error);
-        }
-        match result {
-            Ok((step, finished)) => {
-                {
-                    let mut keys = keys.borrow_mut();
-                    let read: Vec<LineKey> = keys.reading.drain().collect();
-                    keys.waiting.extend(read.into_iter().map(|key| (key, item.version_id)));
-                }
-                if item.tries > 0 {
-                    state.execute("DELETE FROM failed WHERE version_id = ?1", [item.version_id]).map_err(state_error)?;
-                }
-                writer.steps.push(step);
-                report.versions += 1;
-                if writer.batch.bytes() >= BATCH_BYTES || !finished {
-                    writer.write()?;
-                }
-                if !finished {
-                    report.complete = false;
-                    break;
-                }
-            }
-            // Read again later: soon the first time, then less and less often.
-            Err(error) => {
-                keys.borrow_mut().reading.clear();
-                if spilled {
-                    writer.forget()?;
-                }
-                state
-                    .execute(
-                        "INSERT OR REPLACE INTO failed(version_id, size, tries, retry_at) VALUES(?1, ?2, ?3, ?4)",
-                        params![item.version_id, item.size as i64, item.tries + 1, options.now.saturating_add(retry_wait(item.tries)) as i64],
-                    )
-                    .map_err(state_error)?;
-                report.failures += 1;
-                report.first_failure.get_or_insert(error);
-            }
-        }
-    }
-    writer.write()?;
-    writer.tables.merge(engine, options.merge_at)?;
-    // The sweep takes the batch left open with nothing in it.
-    writer.tables.sweep()?;
-    report.rows = writer.rows;
-    let (left, set_aside) = todo(db, &state, options.now)?;
-    (report.versions_left, report.set_aside) = (left.len() as u64, set_aside);
-    (report.table_rows, report.table_bytes) = writer.tables.size();
-    Ok(report)
+    AnalyticsSession::open(root, options.detail)?.extract_pass(db, blobs, engine, options, stop)
 }
 
 /// How many of the proxy's requests go into one write.
@@ -622,36 +728,7 @@ pub(crate) struct ProxyReport {
 /// `proxy_requests` is cleared and copied again so newly priced or repriced models backfill automatically
 /// without touching transcript tables.
 pub(crate) fn proxy_pass(root: &Path, engine: &dyn Engine, detail: Detail, merge_at: usize, prices_fingerprint: &str, next: &mut dyn FnMut(u64, u32) -> Result<Vec<ProxyRequest>, String>, stop: &dyn Fn() -> bool) -> Result<ProxyReport, String> {
-    let (mut tables, state) = open(root, detail)?;
-    settle(&state, &tables)?;
-    if !prices_fingerprint.is_empty() && meta(&state, "proxyPrices")?.as_deref() != Some(prices_fingerprint) {
-        // Clear the table first; if interrupted before the cursor resets, `proxyPrices` still disagrees on
-        // the next pass so the reset finishes cleanly instead of leaving partial or duplicate rows.
-        tables.clear_table("proxy_requests")?;
-        let transaction = state.unchecked_transaction().map_err(state_error)?;
-        transaction.execute("DELETE FROM cursor WHERE name = 'proxy_requests'", []).map_err(state_error)?;
-        transaction.execute("DELETE FROM cursor_staged WHERE name = 'proxy_requests'", []).map_err(state_error)?;
-        transaction.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('proxyPrices', ?1)", [prices_fingerprint]).map_err(state_error)?;
-        transaction.commit().map_err(state_error)?;
-    }
-    let mut report = ProxyReport::default();
-    while !stop() {
-        let after = state.query_row("SELECT value FROM cursor WHERE name = 'proxy_requests'", [], |row| row.get::<_, i64>(0)).optional().map_err(state_error)?.unwrap_or(0).max(0) as u64;
-        let rows = next(after, PROXY_ROWS)?;
-        let Some(last) = rows.last().map(|row| row.id) else {
-            report.complete = true;
-            break;
-        };
-        let mut batch = tables.batch()?;
-        batch.add_proxy(&rows)?;
-        state.execute("INSERT OR REPLACE INTO cursor_staged(name, value, batch) VALUES('proxy_requests', ?1, ?2)", params![last as i64, tables.next() as i64]).map_err(state_error)?;
-        report.copied += tables.write(batch, engine)?;
-        settle(&state, &tables)?;
-    }
-    tables.merge(engine, merge_at)?;
-    tables.sweep()?;
-    (report.table_rows, report.table_bytes) = tables.size();
-    Ok(report)
+    AnalyticsSession::open(root, detail)?.proxy_pass(engine, merge_at, prices_fingerprint, next, stop)
 }
 
 /// The pull requests the tables' sessions link to, as `owner/name` in lower case and a number.
@@ -669,30 +746,13 @@ fn links(state: &Connection) -> Result<HashMap<String, i64>, String> {
 /// Writes what a host said of the linked pull requests it has been asked about since their last row. `checks`
 /// has each with when it was asked, in milliseconds. Gives what the tables hold afterwards: rows and bytes.
 pub(crate) fn pull_request_pass(root: &Path, engine: &dyn Engine, detail: Detail, merge_at: usize, checks: &[(i64, PullRequestCheck)]) -> Result<(u64, u64), String> {
-    let (mut tables, state) = open(root, detail)?;
-    settle(&state, &tables)?;
-    let copied = links(&state)?;
-    let fresh: Vec<(String, i64, PullRequestCheck)> = checks
-        .iter()
-        .filter_map(|(at, check)| {
-            let name = link_name(&check.repository, check.number);
-            copied.get(&name).is_some_and(|copied| copied < at).then(|| (name, *at, check.clone()))
-        })
-        .collect();
-    if !fresh.is_empty() {
-        let mut batch = tables.batch()?;
-        batch.add_pull_request_checks(&fresh.iter().map(|(.., check)| check.clone()).collect::<Vec<_>>())?;
-        let staged = state.unchecked_transaction().map_err(state_error)?;
-        for (name, at, _) in &fresh {
-            staged.execute("INSERT OR REPLACE INTO cursor_staged(name, value, batch) VALUES(?1, ?2, ?3)", params![name, at, tables.next() as i64]).map_err(state_error)?;
-        }
-        staged.commit().map_err(state_error)?;
-        tables.write(batch, engine)?;
-        settle(&state, &tables)?;
-    }
-    tables.merge(engine, merge_at)?;
-    tables.sweep()?;
-    Ok(tables.size())
+    AnalyticsSession::open(root, detail)?.pull_request_pass(engine, merge_at, checks)
+}
+
+#[cfg(test)]
+pub(crate) fn bench_todo(db: &Connection, state: &Connection, now: u64) -> Result<(Vec<i64>, u64), String> {
+    let (items, set_aside) = todo(db, state, now)?;
+    Ok((items.into_iter().map(|item| item.version_id).collect(), set_aside))
 }
 
 /// The versions with something left to read: ones that grew, and ones that have stopped growing since their last
@@ -711,12 +771,12 @@ fn todo(db: &Connection, state: &Connection, now: u64) -> Result<(Vec<Todo>, u64
         rows.collect::<Result<_, _>>().map_err(state_error)?
     };
     let mut statement = db.prepare(TRANSCRIPTS).map_err(index_error)?;
-    let rows = statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?.max(0) as u64, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)))
-        .map_err(index_error)?;
-    let mut todo = Vec::new();
-    for row in rows {
-        let (version_id, agent, size, version_state, machine) = row.map_err(index_error)?;
+    let mut rows = statement.query([]).map_err(index_error)?;
+    let mut pending: Vec<(i64, Agent, u64, u32)> = Vec::new();
+    while let Some(row) = rows.next().map_err(index_error)? {
+        let version_id: i64 = row.get(0).map_err(index_error)?;
+        let size = row.get::<_, i64>(2).map_err(index_error)?.max(0) as u64;
+        let version_state = row.get_ref(3).map_err(index_error)?.as_str().map_err(|error| format!("The archive index failed: {error}"))?;
         let (seen_len, done) = read.get(&version_id).copied().unwrap_or((0, false));
         if seen_len < size || (!done && version_state != "growing") {
             let tries = match failed.get(&version_id) {
@@ -727,8 +787,28 @@ fn todo(db: &Connection, state: &Connection, now: u64) -> Result<(Vec<Todo>, u64
                 Some((_, tries, _)) => *tries,
                 None => 0,
             };
+            let agent = row.get_ref(1).map_err(index_error)?.as_str().map_err(|error| format!("The archive index failed: {error}"))?;
             // The query above names every agent it takes.
-            let Some(agent) = Agent::named(&agent) else { continue };
+            let Some(agent) = Agent::named(agent) else { continue };
+            pending.push((version_id, agent, size, tries));
+        }
+    }
+    drop(rows);
+    drop(statement);
+
+    let mut todo = Vec::with_capacity(pending.len());
+    if !pending.is_empty() {
+        let mut machine_stmt = db
+            .prepare(
+                "SELECT o_s.machine FROM observations o JOIN files f USING (file_id) JOIN sources o_s USING (source_id)
+                 WHERE o.version_id = ?1 ORDER BY o.first_at, o.file_id LIMIT 1",
+            )
+            .map_err(index_error)?;
+        for (version_id, agent, size, tries) in pending {
+            let machine: Option<String> = machine_stmt
+                .query_row([version_id], |row| row.get(0))
+                .optional()
+                .map_err(index_error)?;
             todo.push(Todo { version_id, agent, machine, size, tries });
         }
     }
@@ -771,13 +851,9 @@ fn read_version(
 
     if version.encoding == "zstd" {
         // A compressed file is read from its start each time it changes; the lines read before are passed by.
-        let mut frame = Vec::with_capacity(version.size as usize);
-        for piece in pieces(&version, 0) {
-            let bytes = read_piece(blobs, &version, &piece, throttle)?;
-            frame.extend_from_slice(&bytes);
-            enough(bytes.len() as u64);
-        }
-        let mut decoder = codec::transcript(&frame)?;
+        // Stream chunk-by-chunk instead of buffering the entire compressed archive in memory.
+        let reader = PiecesReader::new(blobs, &version, pieces(&version, 0), throttle, enough);
+        let mut decoder = codec::transcript_reader(reader, version.size)?;
         lines = Lines::new(0, 0, from.lines);
         let mut buffer = vec![0u8; 1 << 20];
         loop {
@@ -887,6 +963,9 @@ impl Lines {
             self.end += length;
             self.count += 1;
             self.partial.clear();
+            if self.partial.capacity() > 1 << 20 {
+                self.partial = Vec::new();
+            }
             bytes = rest;
         }
         match &mut self.passing {
@@ -920,6 +999,9 @@ impl Lines {
         }
         self.end += self.partial.len() as u64;
         self.partial.clear();
+        if self.partial.capacity() > 1 << 20 {
+            self.partial = Vec::new();
+        }
     }
 }
 

@@ -444,44 +444,132 @@ pub(crate) fn run_pass(db: &Connection, places: &Places, listing: &Listing, opti
     run_pass_from(db, places, listing, options, &mut files, stop)
 }
 
+/// A file already recorded in `archive.db` for a source, loaded once per pass so unchanged
+/// files need no SQLite write.
+struct ExistingFile {
+    file_id: i64,
+    version_id: Option<i64>,
+    dev: Option<i64>,
+    ino: Option<i64>,
+    size: Option<i64>,
+    mtime_ns: Option<i64>,
+    ctime_ns: Option<i64>,
+    state: String,
+    via_link: bool,
+    missing_lists: i64,
+}
+
 /// Runs one pass of a machine's listing, reading its files from `files`.
 pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing, options: &PassOptions, files: &mut dyn Files, stop: &dyn Fn() -> bool) -> Result<PassReport, String> {
     let started = Instant::now();
     let now = super::index::now_ms();
+    let now_s = now / 1_000;
     let mut report = PassReport { complete: true, ..PassReport::default() };
     let mut work: Vec<Work> = Vec::new();
-    let mut complete_sources: Vec<i64> = Vec::new();
+    let mut complete_sources: Vec<(i64, Vec<i64>)> = Vec::new();
     for root in &listing.roots {
         let label = identity::home_label(&root.home, options.user_home.as_deref());
         let source_id = ensure_source(db, &options.machine, root, &label, if options.import { "import" } else { "home" }, now)?;
-        // A backup is listed until it's all kept, and never again after, so nothing in it is ever gone.
-        if root.complete && listing.ended && !options.import {
-            complete_sources.push(source_id);
+        let mut existing: HashMap<String, ExistingFile> = {
+            let mut stmt = db
+                .prepare(
+                    "SELECT rel_path, file_id, version_id, dev, ino, size, mtime_ns, ctime_ns, state, via_link, missing_lists
+                     FROM files WHERE source_id = ?1",
+                )
+                .map_err(db_error)?;
+            let rows = stmt
+                .query_map([source_id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        ExistingFile {
+                            file_id: row.get(1)?,
+                            version_id: row.get(2)?,
+                            dev: row.get(3)?,
+                            ino: row.get(4)?,
+                            size: row.get(5)?,
+                            mtime_ns: row.get(6)?,
+                            ctime_ns: row.get(7)?,
+                            state: row.get(8)?,
+                            via_link: row.get::<_, i64>(9)? != 0,
+                            missing_lists: row.get(10)?,
+                        },
+                    ))
+                })
+                .map_err(db_error)?;
+            rows.collect::<Result<_, _>>().map_err(db_error)?
+        };
+
+        // Open a write transaction only when at least one file is new or changed so unchanged
+        // passes perform zero writes to the `files` table.
+        fn ensure_tx<'a, 'b>(
+            db: &'a Connection,
+            slot: &'b mut Option<(std::sync::MutexGuard<'static, ()>, rusqlite::Transaction<'a>)>,
+        ) -> Result<&'b rusqlite::Transaction<'a>, String> {
+            if slot.is_none() {
+                let guard = lock_writes();
+                let tx = db.unchecked_transaction().map_err(db_error)?;
+                *slot = Some((guard, tx));
+            }
+            Ok(&slot.as_ref().expect("write transaction initialized").1)
         }
-        let _writes = lock_writes();
-        let transaction = db.unchecked_transaction().map_err(db_error)?;
+        let mut write_tx: Option<(std::sync::MutexGuard<'static, ()>, rusqlite::Transaction<'_>)> = None;
+
         for dangling in &root.dangling {
-            transaction.execute("UPDATE files SET state = 'unreachable', last_seen_at = ?3, missing_lists = 0 WHERE source_id = ?1 AND rel_path = ?2", params![source_id, dangling, now]).map_err(db_error)?;
+            if let Some(row) = existing.remove(dangling.as_str()) {
+                if row.state != "unreachable" || row.missing_lists != 0 {
+                    let tx = ensure_tx(db, &mut write_tx)?;
+                    tx.execute(
+                        "UPDATE files SET state = 'unreachable', last_seen_at = ?2, missing_lists = 0 WHERE file_id = ?1",
+                        params![row.file_id, now],
+                    )
+                    .map_err(db_error)?;
+                }
+            }
         }
         for file in root.files.iter().filter(|file| allowed(&root.agent, &file.rel_path)) {
             report.files_listed += 1;
-            let row: (i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, String) = transaction
-                .query_row(
-                    "INSERT INTO files(source_id, rel_path, via_link, first_seen_at, last_seen_at) VALUES(?1, ?2, ?3, ?4, ?4)
-                     ON CONFLICT(source_id, rel_path) DO UPDATE SET via_link = excluded.via_link, last_seen_at = excluded.last_seen_at, missing_lists = 0,
-                       state = CASE WHEN files.state = 'skipped' THEN 'skipped' ELSE 'live' END, gone_at = NULL
-                     RETURNING file_id, version_id, dev, ino, size, mtime_ns, ctime_ns, state",
-                    params![source_id, file.rel_path, file.via_link, now],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
-                )
-                .map_err(db_error)?;
-            let (file_id, version_id, dev, ino, size, mtime_ns, ctime_ns, state) = row;
+            let (file_id, version_id, dev, ino, size, mtime_ns, ctime_ns, state) = match existing.remove(file.rel_path.as_str()) {
+                Some(row) => {
+                    let next_state = if row.state == "skipped" { "skipped" } else { "live" };
+                    if row.via_link != file.via_link || row.missing_lists != 0 || row.state != next_state {
+                        let tx = ensure_tx(db, &mut write_tx)?;
+                        tx.execute(
+                            "UPDATE files SET via_link = ?2, last_seen_at = ?3, missing_lists = 0, state = ?4, gone_at = NULL WHERE file_id = ?1",
+                            params![row.file_id, file.via_link, now, next_state],
+                        )
+                        .map_err(db_error)?;
+                    }
+                    (row.file_id, row.version_id, row.dev, row.ino, row.size, row.mtime_ns, row.ctime_ns, next_state.to_string())
+                }
+                None => {
+                    let tx = ensure_tx(db, &mut write_tx)?;
+                    tx.query_row(
+                        "INSERT INTO files(source_id, rel_path, via_link, first_seen_at, last_seen_at) VALUES(?1, ?2, ?3, ?4, ?4)
+                         ON CONFLICT(source_id, rel_path) DO UPDATE SET via_link = excluded.via_link, last_seen_at = excluded.last_seen_at, missing_lists = 0,
+                           state = CASE WHEN files.state = 'skipped' THEN 'skipped' ELSE 'live' END, gone_at = NULL
+                         RETURNING file_id, version_id, dev, ino, size, mtime_ns, ctime_ns, state",
+                        params![source_id, file.rel_path, file.via_link, now],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
+                    )
+                    .map_err(db_error)?
+                }
+            };
             if state == "skipped" {
                 continue;
             }
             // Still seen, so it isn't taken for gone, but not read.
             if !options.sessions.keeps(identity::session_hint(&root.agent, &file.rel_path).as_deref()) {
                 report.files_left_out += 1;
+                continue;
+            }
+            // Old files whose listing stat matches what was already archived can't have changed
+            // sub-second since the previous pass, so skip a redundant stat() per file.
+            if version_id.is_some()
+                && (dev, ino, size) == (Some(file.dev as i64), Some(file.ino as i64), Some(file.size as i64))
+                && mtime_ns.map(|ns| ns.div_euclid(1_000_000_000)) == Some(file.mtime)
+                && ctime_ns.map(|ns| ns.div_euclid(1_000_000_000)) == Some(file.ctime)
+                && now_s.saturating_sub(file.mtime) >= 2
+            {
                 continue;
             }
             let path = Path::new(&root.home).join(&file.rel_path);
@@ -493,7 +581,8 @@ pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing,
             }
             let retention = root.retention_days.map(i64::from).or((root.agent == "claude").then_some(CLAUDE_DEFAULT_RETENTION_DAYS)).filter(|_| !options.import);
             let at_risk_at = retention.filter(|days| *days < LONG_RETENTION_DAYS).map(|days| seen.mtime_ns / 1_000_000 + (days - AT_RISK_DAYS) * DAY_MS);
-            transaction.execute("UPDATE files SET at_risk_at = ?2 WHERE file_id = ?1", params![file_id, at_risk_at]).map_err(db_error)?;
+            let tx = ensure_tx(db, &mut write_tx)?;
+            tx.execute("UPDATE files SET at_risk_at = ?2 WHERE file_id = ?1", params![file_id, at_risk_at]).map_err(db_error)?;
             work.push(Work {
                 file_id,
                 rel_path: file.rel_path.clone(),
@@ -505,7 +594,18 @@ pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing,
                 never: version_id.is_none(),
             });
         }
-        transaction.commit().map_err(db_error)?;
+        if let Some((_guard, transaction)) = write_tx {
+            transaction.commit().map_err(db_error)?;
+        }
+        // A backup is listed until it's all kept, and never again after, so nothing in it is ever gone.
+        if root.complete && listing.ended && !options.import {
+            let missing: Vec<i64> = existing
+                .into_values()
+                .filter(|row| row.state == "live")
+                .map(|row| row.file_id)
+                .collect();
+            complete_sources.push((source_id, missing));
+        }
     }
 
     // Files about to be cleaned up first, then ones never kept (oldest first), then the rest.
@@ -537,8 +637,8 @@ pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing,
         }
     }
 
-    for source_id in complete_sources {
-        mark_gone(db, places, source_id, now, options.limits)?;
+    for (source_id, missing) in complete_sources {
+        mark_gone(db, places, source_id, &missing, now, options.limits)?;
     }
     settle_idle(db, places, now, options.limits)?;
     Ok(report)
@@ -563,14 +663,27 @@ fn take_file(db: &Connection, places: &Places, options: &PassOptions, item: &Wor
 
 /// Files a complete listing didn't have, twice running, are gone. A version one of them was
 /// the growing end of settles.
-fn mark_gone(db: &Connection, places: &Places, source_id: i64, now: i64, limits: Limits) -> Result<(), String> {
+fn mark_gone(db: &Connection, places: &Places, source_id: i64, missing: &[i64], now: i64, limits: Limits) -> Result<(), String> {
     let _writes = lock_writes();
     let transaction = db.unchecked_transaction().map_err(db_error)?;
     transaction.execute("UPDATE sources SET complete_lists = complete_lists + 1 WHERE source_id = ?1", [source_id]).map_err(db_error)?;
-    transaction.execute("UPDATE files SET missing_lists = missing_lists + 1 WHERE source_id = ?1 AND state = 'live' AND last_seen_at < ?2", params![source_id, now]).map_err(db_error)?;
-    let gone: Vec<(i64, String, Option<i64>, Option<i64>)> = {
-        let mut statement = transaction.prepare("SELECT file_id, rel_path, version_id, matched_len FROM files WHERE source_id = ?1 AND state = 'live' AND missing_lists >= 2").map_err(db_error)?;
-        let rows = statement.query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))).map_err(db_error)?;
+    let gone: Vec<(i64, String, Option<i64>, Option<i64>)> = if missing.is_empty() {
+        Vec::new()
+    } else {
+        {
+            let mut inc = transaction
+                .prepare("UPDATE files SET missing_lists = missing_lists + 1 WHERE file_id = ?1 AND state = 'live'")
+                .map_err(db_error)?;
+            for &file_id in missing {
+                inc.execute([file_id]).map_err(db_error)?;
+            }
+        }
+        let mut statement = transaction
+            .prepare("SELECT file_id, rel_path, version_id, matched_len FROM files WHERE source_id = ?1 AND state = 'live' AND missing_lists >= 2")
+            .map_err(db_error)?;
+        let rows = statement
+            .query_map([source_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))
+            .map_err(db_error)?;
         rows.collect::<Result<_, _>>().map_err(db_error)?
     };
     for (file_id, path, _, _) in &gone {
