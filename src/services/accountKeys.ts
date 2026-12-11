@@ -7,7 +7,7 @@ import { renamePlanCosts } from './planCosts';
 import type { AuthFileRecord } from './authFiles';
 import { renameQuotaCacheKeys } from './quotaCache';
 import { readString } from './managementApi';
-import { quotaKey } from './quotaService';
+import { quotaKey, renameClaudeAccountCacheKeys } from './quotaService';
 
 export type AccountKeyRename = {
   from: string;
@@ -47,6 +47,7 @@ export function migrateAccountKeys(renames: AccountKeyRename[]) {
   renameAccountProfiles(moves);
   renameAccountOrderKeys(moves);
   renameQuotaCacheKeys(moves);
+  renameClaudeAccountCacheKeys(moves);
   renamePlanCosts(moves);
   renameReserveKeys(moves);
   void renameLimitHistory(moves);

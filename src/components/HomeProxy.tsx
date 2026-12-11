@@ -167,7 +167,7 @@ export const HomeProxy = memo(function HomeProxy({ machines, onNavigate }: { mac
   // The page's own refresh, and the account limits' below it.
   useShortcut('page.refresh', () => {
     if (!refreshing) void refresh();
-    if (coreReady) void refreshAccountQuotas(getAccountsSnapshot().files);
+    if (coreReady) void refreshAccountQuotas(getAccountsSnapshot().files, { force: true });
   });
 
   const tone: StatusTone = statusError ? 'error' : coreStatusBusy ? 'warning' : coreRunning ? 'success' : coreInstalled ? 'muted' : 'error';

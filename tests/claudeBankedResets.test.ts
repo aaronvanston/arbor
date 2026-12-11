@@ -3,7 +3,7 @@ import { managementApi } from '../src/services/managementApi';
 import { canResetClaudeQuota, resetClaudeQuotaWithConfirmation } from '../src/services/quotaActions';
 import { getQuotaCacheSnapshot, updateQuotaCache } from '../src/services/quotaCache';
 import {
-  claimClaudeBankedReset, claudeBankedResetFor, loadQuota, quotaKey, quotaRowsFor, usableClaudeReset, type AuthFile,
+  claimClaudeBankedReset, claudeBankedResetFor, clearClaudeAccountCache, loadQuota, quotaKey, quotaRowsFor, usableClaudeReset, type AuthFile,
 } from '../src/services/quotaService';
 import { itemAt, present } from './support/items';
 
@@ -279,26 +279,36 @@ beforeEach(() => {
     throw new Error('Unexpected API request ' + request.url);
   });
 });
-afterEach(() => post.mockRestore());
+afterEach(() => {
+  clearClaudeAccountCache();
+  post.mockRestore();
+});
 
 describe('checking Claude banked resets with the quota', () => {
-  it('reads them the way Claude Code does, beside the usual usage request', async () => {
-    const result = await loadQuota(claudeFile());
+  it('reads usage windows and banked resets in one Claude Code request, then reuses cached profile/credits', async () => {
+    const file = claudeFile();
+    const result = await loadQuota(file);
     expect(result).toMatchObject({
       status: 'success', plan: 'Max', resetCredits: 2,
       bankedReset: { kinds: [{ kind: 'full', grantId: 'launch_week', refills: '5-hour window and 7-day window' }] },
     });
     expect(result.resetCreditsApplicable).toBeUndefined();
-    expect(calls.map((request) => request.url).sort()).toEqual([BANKED_URL, PREPAID_URL, PROFILE_URL, USAGE_URL].sort());
+    expect(calls.map((request) => request.url).sort()).toEqual([BANKED_URL, PREPAID_URL, PROFILE_URL].sort());
     const banked = calls.find((request) => request.url === BANKED_URL)!;
     expect(banked.method).toBe('GET');
     expect(banked.header).toEqual({
       Authorization: 'Bearer $TOKEN$', 'Content-Type': 'application/json',
       'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': 'claude-cli/2.1.280 (external, cli)',
     });
-    expect(itemAt(post.mock.calls, calls.indexOf(banked))[2]).toEqual({ timeoutMs: 8000 });
-    // The usual usage request is unchanged.
-    expect(calls.find((request) => request.url === USAGE_URL)?.header['User-Agent']).toBeUndefined();
+    // Routine follow-up checks reuse the cached paid profile and prepaid credits, hitting only /api/oauth/usage once.
+    calls = [];
+    const second = await loadQuota(file);
+    expect(second).toMatchObject({ status: 'success', plan: 'Max', resetCredits: 2 });
+    expect(calls.map((request) => request.url)).toEqual([BANKED_URL]);
+    // Force refresh re-reads profile and prepaid credits too.
+    calls = [];
+    await loadQuota(file, { force: true });
+    expect(calls.map((request) => request.url).sort()).toEqual([BANKED_URL, PREPAID_URL, PROFILE_URL].sort());
   });
 
   it('reads prepaid usage credits for the organization, and leaves them out when the read fails', async () => {
@@ -311,22 +321,34 @@ describe('checking Claude banked resets with the quota', () => {
     expect(await loadQuota(claudeFile())).toMatchObject({ status: 'success', plan: 'Max', usageCredits: undefined });
   });
 
-  it('stays quiet about a failed check until the account has been offered banked resets', async () => {
+  it('falls back to bare /api/oauth/usage only on 400/404 or unrecognized payload, never on 429 or 503', async () => {
     const file = claudeFile();
+    // On 429 or 503, never double-hit /api/oauth/usage.
+    bankedStatus = () => ({ status_code: 429, body: JSON.stringify({ error: { message: 'Rate limited' } }) });
+    const limited = await loadQuota(file);
+    expect(limited).toMatchObject({ status: 'error', errorKind: 'rate-limit' });
+    expect(calls.filter((request) => request.url.includes('/api/oauth/usage'))).toHaveLength(1);
+
+    calls = [];
     bankedStatus = () => ({ status_code: 503, body: 'overloaded' });
+    expect(await loadQuota(file)).toMatchObject({ status: 'error', errorKind: 'server' });
+    expect(calls.filter((request) => request.url.includes('/api/oauth/usage'))).toHaveLength(1);
+
+    // On 404 or unrecognized 200 payload, fall back to bare /api/oauth/usage, staying quiet until banked resets were offered.
+    bankedStatus = () => ({ status_code: 404, body: 'not found' });
     expect(await loadQuota(file)).toMatchObject({ status: 'success', resetCreditsError: undefined, resetCredits: undefined });
     bankedStatus = () => success({ unexpected: true });
     expect((await loadQuota(file)).resetCreditsError).toBeUndefined();
     bankedStatus = () => success(liveStatus());
     expect((await loadQuota(file)).resetCredits).toBe(2);
-    bankedStatus = () => ({ status_code: 503, body: 'overloaded' });
-    expect(await loadQuota(file)).toMatchObject({ status: 'success', resetCreditsError: 'overloaded', resetCredits: undefined });
+    bankedStatus = () => ({ status_code: 404, body: 'not found' });
+    expect(await loadQuota(file)).toMatchObject({ status: 'success', resetCreditsError: 'not found', resetCredits: undefined });
     bankedStatus = () => success({ unexpected: true });
     expect((await loadQuota(file)).resetCreditsError).toBe('The banked resets check returned unrecognized data');
     // Once a check says none are offered, the account is quiet again.
-    bankedStatus = () => success({ five_hour: {} });
+    bankedStatus = () => success({ five_hour: { utilization: 20 } });
     expect((await loadQuota(file)).resetCreditsError).toBeUndefined();
-    bankedStatus = () => ({ status_code: 503, body: 'overloaded' });
+    bankedStatus = () => ({ status_code: 404, body: 'not found' });
     expect((await loadQuota(file)).resetCreditsError).toBeUndefined();
   });
 });
@@ -344,10 +366,10 @@ describe('claiming a Claude banked reset', () => {
     expect(body).toEqual({ program: 'cedar_ember', grant_id: 'launch_week', request_id: body.request_id });
     expect(body.request_id).toMatch(/^[A-Za-z0-9_-]{1,64}$/);
     expect(itemAt(post.mock.calls, calls.indexOf(claim))[2]).toEqual({ timeoutMs: 25000 });
-    // Checked the reset just before claiming it, then read the quota again.
+    // Checked the reset just before claiming it, then read the quota again in one usage call plus profile/credits.
     const claimAt = calls.indexOf(claim);
     expect(calls.slice(0, claimAt).map((request) => request.url).sort()).toEqual([BANKED_URL, PROFILE_URL].sort());
-    expect(calls.slice(claimAt + 1).map((request) => request.url).sort()).toEqual([BANKED_URL, PREPAID_URL, PROFILE_URL, USAGE_URL].sort());
+    expect(calls.slice(claimAt + 1).map((request) => request.url).sort()).toEqual([BANKED_URL, PREPAID_URL, PROFILE_URL].sort());
   });
 
   it('has the core stop resting the account, which it otherwise keeps up until the reset time it saw at the limit', async () => {

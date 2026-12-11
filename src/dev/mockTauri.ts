@@ -88,6 +88,7 @@
  * too, the account order on Settings › Routing points out an account that would only reach its limit for one by going
  * first, and `&order=lapsing` turns on the setting that moves it there;
  * `?quota=fail-after-first` to have each account's first limit check work and every later one fail to reach the provider,
+ * `?quota=rate-limited` to have Claude's first limit check work and later checks return HTTP 429 with `Retry-After: 300`,
  * or `?quota=error` to have one Claude and one Codex account fail to read their limits;
  * `?plan=free` for one Claude and one Codex account whose billing was paused, so their providers have them on the free
  * plan: Claude refuses the limits read, and Accounts says neither has a paid plan and offers to shelve them;

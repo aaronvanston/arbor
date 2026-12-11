@@ -4,11 +4,12 @@ import { managementApi, readBoolean, readString, responseList } from './manageme
 import { plainError } from './plainError';
 import { authFileAvailabilityChangesAt, dedupeAuthFiles, isAuthFileGoneFromDisk } from './authFiles';
 import { rememberCredentialEmails } from './emailPrivacy';
-import { idleQuota, loadQuota, providerForFile, quotaKey, type AuthFile } from './quotaService';
+import { idleQuota, loadQuota, providerForFile, pruneClaudeAccountCache, quotaKey, type AuthFile } from './quotaService';
 import {
   captureQuotaCacheGeneration,
   commitQuotaCacheIfCurrent,
   getQuotaCacheSnapshot,
+  isRateLimited,
   pruneQuotaCache,
   storeQuotaResult,
   updateQuotaCache,
@@ -42,6 +43,8 @@ const EMPTY: AccountsState = {
 let state: AccountsState = EMPTY;
 const listeners = new Set<() => void>();
 const REFRESH_CONCURRENCY = 4;
+/** Claude's /api/oauth/usage rate-limits tight bursts from one IP, so keep fewer Claude accounts in flight at once. */
+const CLAUDE_REFRESH_CONCURRENCY = 2;
 
 const emit = (next: Partial<AccountsState>) => {
   state = { ...state, ...next };
@@ -109,7 +112,9 @@ export async function loadAccountFiles({ quiet = false }: { quiet?: boolean } = 
     const allFiles = dedupeAuthFiles(responseList(payload, 'files'));
     const files = accountFilesFromListing(allFiles);
     rememberCredentialEmails(allFiles);
-    pruneQuotaCache(new Set(allFiles.map(quotaKey)));
+    const validKeys = new Set(allFiles.map(quotaKey));
+    pruneQuotaCache(validKeys);
+    pruneClaudeAccountCache(validKeys);
     updateQuotaCache((current) => {
       const next = { ...current };
       files.forEach((file) => {
@@ -207,8 +212,37 @@ export function useLiveAccounts() {
   return store;
 }
 
-export async function refreshAccountQuotas(targets: AuthFile[]): Promise<void> {
-  const pending = targets.filter((file) => getQuotaCacheSnapshot()[quotaKey(file)]?.status !== 'loading');
+export type RefreshQuotaOptions = {
+  /** Bypass active 429 cooldowns and cached provider profile metadata (for explicit user refreshes). */
+  force?: boolean;
+  nowMs?: number;
+};
+
+const runRefreshBatches = async (
+  files: AuthFile[],
+  concurrency: number,
+  cacheGeneration: number,
+  force: boolean,
+) => {
+  for (let index = 0; index < files.length; index += concurrency) {
+    const batch = files.slice(index, index + concurrency);
+    await Promise.all(batch.map(async (file) => {
+      const result = await loadQuota(file, { force });
+      commitQuotaCacheIfCurrent(cacheGeneration, () => storeQuotaResult(quotaKey(file), result));
+    }));
+  }
+};
+
+export async function refreshAccountQuotas(targets: AuthFile[], options: RefreshQuotaOptions = {}): Promise<void> {
+  const force = options.force === true;
+  const nowMs = options.nowMs ?? Date.now();
+  const snapshot = getQuotaCacheSnapshot();
+  const pending = targets.filter((file) => {
+    const cached = snapshot[quotaKey(file)];
+    if (cached?.status === 'loading') return false;
+    if (!force && isRateLimited(cached, nowMs)) return false;
+    return true;
+  });
   if (!pending.length) return;
   emit({ refreshing: true, error: '' });
   const cacheGeneration = captureQuotaCacheGeneration();
@@ -221,13 +255,12 @@ export async function refreshAccountQuotas(targets: AuthFile[]): Promise<void> {
     })),
   }));
   try {
-    for (let index = 0; index < pending.length; index += REFRESH_CONCURRENCY) {
-      const batch = pending.slice(index, index + REFRESH_CONCURRENCY);
-      await Promise.all(batch.map(async (file) => {
-        const result = await loadQuota(file);
-        commitQuotaCacheIfCurrent(cacheGeneration, () => storeQuotaResult(quotaKey(file), result));
-      }));
-    }
+    const claude = pending.filter((file) => providerForFile(file) === 'claude');
+    const others = pending.filter((file) => providerForFile(file) !== 'claude');
+    await Promise.all([
+      runRefreshBatches(claude, CLAUDE_REFRESH_CONCURRENCY, cacheGeneration, force),
+      runRefreshBatches(others, REFRESH_CONCURRENCY, cacheGeneration, force),
+    ]);
   } finally {
     emit({ refreshing: false });
   }

@@ -80,18 +80,23 @@ Requests, tokens and cost over the range (today when left out).
     ),
     (
         "accounts",
-        "arbor accounts [refresh]
+        "arbor accounts [--provider <provider>]
+arbor accounts refresh [provider] [--force]
 arbor accounts pause|resume <account>
 arbor accounts cap <account> <percent|off>
 
-Signed-in accounts and their limits; refresh reads the limits again. An account is named by the short id in the first
-column (like a6bd830). Its state is on, paused (at its cap, back by itself at the reset) or shelved (turned off on
-purpose, with the reason when Arbor knows it, like a free plan): a shelved account's limits aren't spare capacity.
-Pausing shelves an account, and asks first: it prints the plan and needs --yes. A cap pauses the account once it has
-used that percent of its limits and resumes it at the reset.
+Signed-in accounts and their limits; refresh reads the limits again, respecting active rate-limit cooldowns unless
+--force is passed. Name a provider (like codex or claude) to narrow the list and refresh to that provider alone. An
+account is named by the short id in the first column (like a6bd830). Its state is on, paused (at its cap, back by itself
+at the reset) or shelved (turned off on purpose, with the reason when Arbor knows it, like a free plan): a shelved
+account's limits aren't spare capacity. Pausing shelves an account, and asks first: it prints the plan and needs --yes.
+A cap pauses the account once it has used that percent of its limits and resumes it at the reset.
 
   arbor accounts
+  arbor accounts --provider codex
   arbor accounts refresh
+  arbor accounts refresh codex
+  arbor accounts refresh claude --force
   arbor accounts pause a6bd830           (prints the plan)
   arbor accounts pause a6bd830 --yes
   arbor accounts cap a6bd830 80

@@ -116,7 +116,7 @@ export function usePaletteActions({ onNavigate, confirmCore = false }: { onNavig
       confirmText: t(CORE_CONFIRM[command].confirm),
     });
     const run: Record<PaletteActionId, PaletteItem['run']> = {
-      'refresh-limits': () => void refreshAccountQuotas(getAccountsSnapshot().files),
+      'refresh-limits': () => void refreshAccountQuotas(getAccountsSnapshot().files, { force: true }),
       'start-core': async () => {
         if (await confirmed('start_core_process')) await coreCommand('start_core_process');
       },

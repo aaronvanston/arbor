@@ -69,7 +69,7 @@ export const HomeAccounts = memo(function HomeAccounts({ onNavigate, waiting = f
     if (gap || !limits.length) return;
     rememberHomeShape({ providers: limits.map((limit) => homeAccounts(limit, now, filesByKey).length + Object.values(paused).filter((item) => item.provider === limit.provider).length) });
   }, [gap, limits, now, filesByKey, paused]);
-  const refresh = () => void refreshAccountQuotas(getAccountsSnapshot().files);
+  const refresh = () => void refreshAccountQuotas(getAccountsSnapshot().files, { force: true });
 
   return (
     <SettingsSection

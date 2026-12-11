@@ -57,6 +57,7 @@ import { accountsView, isAccountsTab, sessionsView, type AccountsParams, type Ac
 import { addAccount } from '../services/addAccount';
 import type { ViewChange } from '../services/viewHistory';
 import {
+  accountErrorStatusKey,
   buildHeadline,
   capWarnings,
   displayRows,
@@ -328,7 +329,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
   }, []);
 
   // Turned-off accounts too, whose limits show grayed out.
-  const refreshAll = () => void refreshFiles([...files, ...disabled]);
+  const refreshAll = () => void refreshFiles([...files, ...disabled], { force: true });
   const refreshDisabled = loading || refreshing || querying || files.length + disabled.length === 0;
   useShortcut('page.refresh', () => {
     if (!refreshDisabled) refreshAll();
@@ -523,7 +524,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                         availability={availabilityOf(account.file)}
                         commands={commands}
                         reordering={reordering === provider}
-                        onRefresh={() => void refreshFiles([account.file])}
+                        onRefresh={() => void refreshFiles([account.file], { force: true })}
                         onEdit={() => setProfileTarget(profileTargetFor(account.file, profiles))}
                         onExplain={(row, scope) => setLimitTarget({
                           account: account.key,
@@ -739,7 +740,7 @@ function OffDetails({ file, quota, now }: { file: AuthFile; quota: QuotaState; n
             <Button
               variant="ghost-muted"
               size="icon-xs"
-              onClick={() => void refreshAccountQuotas([file])}
+              onClick={() => void refreshAccountQuotas([file], { force: true })}
               disabled={loading}
               focusableWhenDisabled
               aria-label={t('quota.refresh')}
@@ -918,15 +919,23 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
             : quota.bankedReset?.blockedReason ?? t('quota.resetRefreshFirst');
   const freePlan = onFreePlan(providerForFile(account.file), quota.plan);
   // A fresh reading says nothing here: when it was taken is in the refresh button's tooltip.
-  const status = quota.status === 'error' && freePlan
-    ? t('accounts.status.noPaidPlan')
-    : quota.status === 'error'
-    ? stale && checkedAt ? t('accounts.status.stale', { time: checkedAt }) : t('accounts.status.error')
+  const status = quota.status === 'error'
+    ? t(accountErrorStatusKey(quota, stale, Boolean(checkedAt), freePlan), { time: checkedAt })
     : loading
       ? t(quota.pendingAction === 'reset' ? 'quota.resetting' : refreshingWithData ? 'accounts.status.updating' : 'quota.querying')
       : quota.status === 'idle' ? t('accounts.status.idle') : '';
+  const retryAt = quota.status === 'error' && quota.errorKind === 'rate-limit' && quota.retryAfterMs && quota.retryAfterMs > now
+    ? t('accounts.status.rateLimitedRetry', { time: formatWhen(quota.retryAfterMs, { now }) })
+    : '';
+  const statusDetail = (stale || freePlan) && quota.error
+    ? [quota.error, retryAt].filter(Boolean).join(' ')
+    : '';
   const cellWarnings = new Map(warnings.map((warning) => [warning.row.label, warning.headline]));
   const grid = windowGridStyle(columns);
+  const statusClass = cn(
+    'min-w-0 truncate',
+    quota.status !== 'error' ? 'text-muted-foreground' : stale || freePlan ? 'text-warning-foreground' : 'text-error-foreground',
+  );
   const header = (
     <div className="flex min-h-6 items-center gap-2.5">
       {reordering ? <GripVertical className="-ms-1 size-4 shrink-0 text-muted-foreground" aria-hidden="true" /> : null}
@@ -938,9 +947,18 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
         {!reordering ? <ResetCreditsChip quota={quota} claude={claude} blocked={resetBlocked} onReset={onReset} /> : null}
         {!reordering && cap !== undefined ? <ReserveChip accountKey={account.key} name={name} provider={providerForFile(account.file)} /> : null}
         {!reordering && status ? (
-          <span className={cn('min-w-0 truncate', quota.status !== 'error' ? 'text-muted-foreground' : stale || freePlan ? 'text-warning-foreground' : 'text-error-foreground')} title={stale || freePlan ? quota.error : undefined}>
-            {status}
-          </span>
+          statusDetail ? (
+            <Tooltip>
+              <TooltipTrigger render={<span className={cn(statusClass, 'cursor-help underline decoration-dotted underline-offset-2')} title={statusDetail} />}>
+                {status}
+              </TooltipTrigger>
+              <TooltipPopup className="max-w-72">{statusDetail}</TooltipPopup>
+            </Tooltip>
+          ) : (
+            <span className={statusClass}>
+              {status}
+            </span>
+          )
         ) : null}
         {/* What the core says when it's anything but ready, or which models are resting. */}
         {!reordering && (availability.kind !== 'ready' || availability.models) ? (
@@ -1055,7 +1073,7 @@ function AccountRow({ account, columns, warnings, headline, flash = false, cap, 
         {quota.status === 'error' && !stale && !freePlan && quota.error ? (
           <p className="flex min-w-0 items-start gap-1.5 text-xs text-error-foreground">
             <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
-            <span className="min-w-0 break-words">{quota.error}</span>
+            <span className="min-w-0 break-words">{[quota.error, retryAt].filter(Boolean).join(' ')}</span>
           </p>
         ) : null}
         {quota.status === 'idle' ? (
@@ -1100,7 +1118,7 @@ function OffWindows({ quota, columns, cap, now, freePlan = false }: {
   const { t } = useI18n();
   const rows = displayRows(quota).filter((row) => columns.includes(row.label));
   if (quota.status === 'error' && !rows.length) {
-    return <span className="text-xs text-muted-foreground" title={quota.error}>{t(freePlan ? 'accounts.status.noPaidPlan' : 'accounts.status.error')}</span>;
+    return <span className="text-xs text-muted-foreground" title={quota.error}>{t(accountErrorStatusKey(quota, false, false, freePlan))}</span>;
   }
   if (!rows.length) return null;
   const grid = windowGridStyle(columns);

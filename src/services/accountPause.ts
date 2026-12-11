@@ -16,5 +16,5 @@ export async function pauseAccount(file: AuthFile) {
 export async function resumeAccount(key: string, file: AuthFile) {
   await resumePausedAccount(key, file);
   const next = await loadAccountFiles();
-  void refreshAccountQuotas(next.filter((item) => quotaKey(item) === key));
+  void refreshAccountQuotas(next.filter((item) => quotaKey(item) === key), { force: true });
 }

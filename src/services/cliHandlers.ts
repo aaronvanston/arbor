@@ -23,7 +23,8 @@ import {
 } from './extraModelHold';
 import { freshQuotas } from './accountLimits';
 import { fetchSetupInventory } from './setupInventory';
-import { fileName, providerForFile, quotaKey, type AuthFile } from './quotaService';
+import { fileName, providerForFile, quotaKey, type AuthFile, type QuotaProvider } from './quotaService';
+import { providerOrder } from './providerLimits';
 import { getQuotaCacheSnapshot } from './quotaCache';
 import { getRoutingAuto, setRoutingAuto } from './quotaRouting';
 import { getSetupRepo, scanned, storedSetupRepo, syncChanges, syncPlan } from './setupSync';
@@ -100,6 +101,8 @@ function describeAccount(account: Account) {
     limits: (quota?.rows ?? []).map((row) => ({ label: row.label, remainingPercent: row.remainingPercent, resetAtMs: row.resetAtMs ?? null })),
     checkedAtMs: quota?.fetchedAt ?? null,
     error: quota?.error ?? null,
+    errorKind: quota?.errorKind ?? null,
+    retryAfterMs: quota?.retryAfterMs ?? null,
   };
 }
 
@@ -153,12 +156,26 @@ export const cliHandlers: CliHandlers = {
   },
   'accounts.list': {
     access: 'read',
-    summary: 'Every signed-in account with its limits, cap and state: on, paused at its cap (back by itself at backAtMs) or shelved (turned off on purpose, with a reason when known, so not spare capacity). refresh=true reads the limits again first',
-    args: [arg('refresh', 'boolean', true)],
+    summary: 'Every signed-in account with its limits, cap and state: on, paused at its cap (back by itself at backAtMs) or shelved (turned off on purpose, with a reason when known, so not spare capacity). provider narrows to one provider; refresh=true reads the limits again first (respecting active 429 cooldowns unless force=true)',
+    args: [arg('refresh', 'boolean', true), arg('provider', 'string', true), arg('force', 'boolean', true)],
     run: async (args) => {
       const all = await accounts();
-      if (booleanArg(args, 'refresh', false)) await refreshAccountQuotas(all.filter((account) => account.on).map((account) => account.file));
-      return { accounts: all.map(describeAccount) };
+      let provider: QuotaProvider | null = null;
+      if (args.provider !== undefined && args.provider !== null) {
+        const wanted = textArg(args, 'provider').toLowerCase();
+        if (!providerOrder.includes(wanted as QuotaProvider)) {
+          throw new Error(`Unknown provider ${wanted}. Known providers: ${providerOrder.join(', ')}.`);
+        }
+        provider = wanted as QuotaProvider;
+      }
+      const listed = provider ? all.filter((account) => providerForFile(account.file) === provider) : all;
+      if (booleanArg(args, 'refresh', false)) {
+        await refreshAccountQuotas(
+          listed.filter((account) => account.on).map((account) => account.file),
+          { force: booleanArg(args, 'force', false) },
+        );
+      }
+      return { accounts: listed.map(describeAccount) };
     },
   },
   'accounts.codexProfile': {

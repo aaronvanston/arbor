@@ -33,7 +33,7 @@ any other machine, say so instead of trying.
 | Sessions | `arbor sessions` (recent), `arbor sessions --live` (running now, with cost per hour) |
 | Sessions that used a lot of tokens lately, as Arbor's heavy-session alert sees them | `arbor call get_heavy_sessions start=<ISO time> minTokens=<tokens>` |
 | Usage and cost | `arbor usage today`, `arbor usage 7d`, `arbor usage 30d` |
-| Accounts and limits | `arbor accounts`, or `arbor accounts refresh` to read the limits again |
+| Accounts and limits | `arbor accounts` (`--provider codex` for one provider), or `arbor accounts refresh [provider]` to read limits again (skips accounts in 429 cooldown unless `--force`) |
 | ChatGPT's own token counts for each Codex account, as its profile page shows them (lifetime tokens, busiest day, streaks, tokens a day), with a total that counts an account signed in twice once. It's every Codex use the account had, where Usage › All time only counts transcripts the archive keeps | `arbor call accounts.codexProfile --json` (`account=<id>` for one) |
 | An account limit's readings over the last four weeks, every account of one provider, as the forecast on Accounts › Limits reads them (the window is the label `arbor accounts` shows, such as `7-day Fable window` or `Weekly limit`). An account Arbor used a reset on also lists `resetsUsed`: when, and which reset | `arbor call get_limit_trend provider=claude window='7-day Fable window' sinceMs=0` |
 | Automatic account order | `arbor routing` |

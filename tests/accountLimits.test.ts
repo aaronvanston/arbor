@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import {
-  buildHeadline, capWarnings, defaultHeadlineWindow, displayRows, freshQuotas, freshRows, headlinePace, isStaleQuota, partialHeadline,
+  accountErrorStatusKey, buildHeadline, capWarnings, defaultHeadlineWindow, displayRows, freshQuotas, freshRows, headlinePace, isStaleQuota, partialHeadline,
   pooledPercent, rowWindowMs, staleLimits, staleNoteKey, usagePace, windowDurationMs, windowGrid, windowGridStyle, windowLabels, meteredWindowLabels,
 } from '../src/services/accountLimits';
 import { evenPace } from '../src/services/limitPace';
@@ -261,6 +261,18 @@ describe('stale limits', () => {
     expect(staleLimits(headline)).toBeNull();
     // Its row is still stale where it shows.
     expect(staleLimits(buildHeadline(accounts, 'Extra usage'))).toMatchObject({ accounts: 1, all: true });
+  });
+
+  test('picks specific status labels for rate limits, expired sign-ins and free plans', () => {
+    const rateLimited: QuotaState = { ...stale, errorKind: 'rate-limit' };
+    const expired: QuotaState = { ...stale, errorKind: 'auth' };
+    expect(accountErrorStatusKey(rateLimited, true, true, false)).toBe('accounts.status.rateLimitedStale');
+    expect(accountErrorStatusKey(rateLimited, false, false, false)).toBe('accounts.status.rateLimited');
+    expect(accountErrorStatusKey(expired, true, true, false)).toBe('accounts.status.authExpiredStale');
+    expect(accountErrorStatusKey(expired, false, false, false)).toBe('accounts.status.authExpired');
+    expect(accountErrorStatusKey(rateLimited, true, true, true)).toBe('accounts.status.noPaidPlan');
+    expect(accountErrorStatusKey(stale, true, true, false)).toBe('accounts.status.stale');
+    expect(accountErrorStatusKey(stale, false, false, false)).toBe('accounts.status.error');
   });
 });
 

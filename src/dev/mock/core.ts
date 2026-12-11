@@ -458,10 +458,21 @@ function apiCall(body: Json): Json {
     }
     return ok({ models: codexLiveModelsFor(authIndex) });
   }
-  if (quotaScenario === 'fail-after-first' && /\/wham\/usage$|\/api\/oauth\/usage$/.test(url)) {
+  if (quotaScenario === 'fail-after-first' && /\/wham\/usage$|\/api\/oauth\/usage(?:\?|$)/.test(url)) {
     const checked = `${authIndex} ${url}`;
     // What the core answers when it can't get to the provider at all (a stale DNS entry, a dropped network).
     if (quotaChecked.has(checked)) throw coreFailure(502, 'request failed');
+    quotaChecked.add(checked);
+  }
+  if (quotaScenario === 'rate-limited' && /\/api\/oauth\/usage(?:\?|$)/.test(url)) {
+    const checked = `${authIndex} ${url}`;
+    if (quotaChecked.has(checked)) {
+      return {
+        status_code: 429,
+        header: { 'retry-after': ['300'] },
+        body: JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: 'Rate limited. Please try again later.' } }),
+      };
+    }
     quotaChecked.add(checked);
   }
   if (quotaErrorScenario && ['claude-2', 'codex-3'].includes(authIndex) && /oauth\/usage|wham\/usage/.test(url)) {

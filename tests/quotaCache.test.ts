@@ -5,8 +5,10 @@ import {
   captureQuotaCacheGeneration,
   commitQuotaCacheIfCurrent,
   getQuotaCacheSnapshot,
+  isRateLimited,
   mergeQuotaResult,
   pruneQuotaCache,
+  RATE_LIMIT_BACKOFF_MS,
   renameQuotaCacheKeys,
   STALE_ROWS_MAX_AGE_MS,
   updateQuotaCache,
@@ -152,5 +154,54 @@ describe('limits kept after a failed check', () => {
     // Another credential (a different file or auth index) never inherits them.
     pruneQuotaCache(new Set(['codex-work.json::c2']));
     expect(getQuotaCacheSnapshot()).toEqual({});
+  });
+
+  it('backs off consecutive 429s and skips automatic refreshes until cooldown expires unless forced', async () => {
+    const rateLimited: QuotaState = { status: 'error', rows: [], error: 'Rate limited', errorKind: 'rate-limit' };
+    const first = mergeQuotaResult(good, rateLimited, 10_000);
+    expect(first).toMatchObject({
+      status: 'error',
+      rows,
+      errorKind: 'rate-limit',
+      rateLimitStreak: 1,
+      retryAfterMs: 10_000 + RATE_LIMIT_BACKOFF_MS[0],
+    });
+    expect(isRateLimited(first, 10_000 + 60_000)).toBe(true);
+    expect(isRateLimited(first, 10_000 + RATE_LIMIT_BACKOFF_MS[0])).toBe(false);
+
+    // Consecutive 429s step up the fallback backoff; a provider Retry-After overrides the fallback.
+    const second = mergeQuotaResult({ ...first, status: 'loading' }, rateLimited, 20_000);
+    expect(second).toMatchObject({ rateLimitStreak: 2, retryAfterMs: 20_000 + RATE_LIMIT_BACKOFF_MS[1] });
+    const withHeader = mergeQuotaResult({ ...second, status: 'loading' }, { ...rateLimited, retryAfterMs: 99_000 }, 30_000);
+    expect(withHeader).toMatchObject({ rateLimitStreak: 3, retryAfterMs: 99_000 });
+    // Even with no previous rows to keep, a 429 still records its cooldown.
+    expect(mergeQuotaResult(undefined, rateLimited, 5_000)).toMatchObject({
+      rateLimitStreak: 1,
+      retryAfterMs: 5_000 + RATE_LIMIT_BACKOFF_MS[0],
+    });
+
+    const file = { name: 'claude-429.json', provider: 'claude', auth_index: 'c429' };
+    const key = quotaKey(file);
+    const now = Date.now();
+    updateQuotaCache({ [key]: { ...first, retryAfterMs: now + 300_000 } });
+    const post = spyOn(managementApi, 'post').mockImplementation(async () => ({
+      status_code: 200,
+      body: { five_hour: { utilization: 10 } },
+    }) as never);
+    try {
+      await refreshAccountQuotas([file], { nowMs: now });
+      expect(post).not.toHaveBeenCalled();
+      // Manual force bypasses cooldown and clears rate-limit state on success.
+      await refreshAccountQuotas([file], { force: true, nowMs: now });
+      expect(post).toHaveBeenCalled();
+      const recovered = getQuotaCacheSnapshot()[key]!;
+      expect(recovered.status).toBe('success');
+      expect(recovered.errorKind).toBeUndefined();
+      expect(recovered.retryAfterMs).toBeUndefined();
+      expect(recovered.rateLimitStreak).toBeUndefined();
+    } finally {
+      post.mockRestore();
+      pruneQuotaCache(new Set());
+    }
   });
 });

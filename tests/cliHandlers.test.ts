@@ -3,6 +3,7 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { coreReply, mockCommands } from '../src/dev/mock/answers';
 import { getAccountReserves, setAccountReserve } from '../src/services/accountReserves';
 import { resetAccountsStore } from '../src/services/accountsStore';
+import { pruneQuotaCache, updateQuotaCache } from '../src/services/quotaCache';
 import { answerCliRequest } from '../src/services/cliBridge';
 import { accountId, cliHandlers } from '../src/services/cliHandlers';
 import { DEFAULT_RESERVE, emptyAccessState, getReservePolicies, setModelAccess, setReservePolicy } from '../src/services/extraModelAccess';
@@ -32,6 +33,7 @@ beforeEach(() => {
 afterEach(() => {
   if (claude) setAccountReserve(quotaKey(claude), null);
   resetAccountsStore();
+  pruneQuotaCache(new Set());
   clearMocks();
   if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
   else Reflect.deleteProperty(globalThis, 'window');
@@ -75,6 +77,56 @@ describe('the window’s account and routing actions for arbor', () => {
     const { error } = await ask('routing.auto', { provider: 'nope', on: true });
     expect(error?.message).toContain('claude, codex');
     expect(getRoutingAuto()).not.toHaveProperty('nope');
+  });
+
+  it('narrows accounts.list and its refresh to one provider and respects active 429 cooldowns unless forced', async () => {
+    const calledUrls: string[] = [];
+    mockCommands({
+      management_request: ({ request }) => {
+        if (request.path === '/auth-files') return coreReply({ files: listing });
+        if (request.path === '/api-call') {
+          const body = request.body as { url: string };
+          calledUrls.push(body.url);
+          if (body.url.includes('chatgpt.com')) {
+            return coreReply({
+              status_code: 200,
+              body: JSON.stringify({ rate_limit: { primary_window: { used_percent: 20, limit_window_seconds: 18_000 } } }),
+            });
+          }
+          return coreReply({ status_code: 200, body: JSON.stringify({ five_hour: { utilization: 10 } }) });
+        }
+        throw 'offline';
+      },
+    });
+    const { result, error } = await ask('accounts.list', { provider: 'codex', refresh: true });
+    expect(error).toBeNull();
+    const listed = (result as { accounts: Array<Record<string, unknown>> }).accounts;
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.provider).toBe('codex');
+    // Claude was never queried when refreshing only Codex.
+    expect(calledUrls.some((url) => url.includes('anthropic.com'))).toBe(false);
+    expect(calledUrls.some((url) => url.includes('chatgpt.com'))).toBe(true);
+
+    // An unknown provider is refused cleanly.
+    const bad = await ask('accounts.list', { provider: 'nope' });
+    expect(bad.error?.message).toContain('Unknown provider nope');
+
+    // Rate-limited accounts are skipped on refresh=true until cooldown ends, unless force=true.
+    calledUrls.length = 0;
+    const claudeKey = quotaKey(claude!);
+    updateQuotaCache({
+      [claudeKey]: {
+        status: 'error',
+        rows: [],
+        error: 'Rate limited',
+        errorKind: 'rate-limit',
+        retryAfterMs: Date.now() + 300_000,
+      },
+    });
+    await ask('accounts.list', { provider: 'claude', refresh: true });
+    expect(calledUrls).toHaveLength(0);
+    await ask('accounts.list', { provider: 'claude', refresh: true, force: true });
+    expect(calledUrls.some((url) => url.includes('anthropic.com'))).toBe(true);
   });
 });
 

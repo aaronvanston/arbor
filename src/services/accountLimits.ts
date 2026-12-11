@@ -61,6 +61,21 @@ export function toggleHiddenWindow(provider: string, label: string) {
 export const isStaleQuota = (quota: QuotaState): boolean => quota.staleSinceMs !== undefined && quota.rows.length > 0;
 
 /**
+ * The inline status message key for an account whose last limit read failed: distinguishes rate limits and expired
+ * sign-ins from generic failures so someone doesn't re-sign in when the provider simply asked Arbor to slow down.
+ */
+export function accountErrorStatusKey(quota: QuotaState, stale: boolean, hasTime: boolean, freePlan: boolean) {
+  if (freePlan) return 'accounts.status.noPaidPlan' as const;
+  if (quota.errorKind === 'rate-limit') {
+    return stale && hasTime ? 'accounts.status.rateLimitedStale' as const : 'accounts.status.rateLimited' as const;
+  }
+  if (quota.errorKind === 'auth') {
+    return stale && hasTime ? 'accounts.status.authExpiredStale' as const : 'accounts.status.authExpired' as const;
+  }
+  return stale && hasTime ? 'accounts.status.stale' as const : 'accounts.status.error' as const;
+}
+
+/**
  * Rows that can be shown: fresh results, the retained previous results while a refresh is in flight, or the last
  * good results after a failed check, which the page marks as stale.
  */

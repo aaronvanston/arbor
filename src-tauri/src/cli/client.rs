@@ -200,7 +200,9 @@ Usage: arbor [command] [flags]
   pools recent [pool]          Sessions started on pools, and how each went
   sessions [--live]            Recent sessions, or the ones running now
   usage [today|7d|30d]         Requests, tokens and cost
-  accounts [refresh]           Signed-in accounts and their limits (refresh reads them again)
+  accounts [--provider <p>]    Signed-in accounts and their limits
+  accounts refresh [provider] [--force]
+                               Read limits again (all providers or one; --force skips 429 cooldown)
   accounts pause|resume <account>
   accounts cap <account> <percent|off>
   routing [<provider> on|off]  Automatic account order per provider
@@ -494,14 +496,16 @@ fn run_command(options: &args::Options) -> Result<(), Failure> {
         ["sessions", rest @ ..] => sessions(options, rest.contains(&"--live")),
         ["usage"] => usage(options, "today"),
         ["usage", range] => usage(options, range),
-        ["accounts"] => window_action(options, "accounts.list", json!({}), render::accounts),
-        ["accounts", "refresh"] => window_action(options, "accounts.list", json!({ "refresh": true }), render::accounts),
         ["accounts", action @ ("pause" | "resume"), account] => {
             window_action(options, &format!("accounts.{action}"), json!({ "account": account }), |_| format!("Done: {account} is {action}d."))
         }
         ["accounts", "cap", account, percent] => {
             let percent = if *percent == "off" { Value::Null } else { serde_json::from_str(percent).map_err(|_| usage_error("The cap is a percent from 1 to 99, or off"))? };
             window_action(options, "accounts.cap", json!({ "account": account, "percent": percent }), |_| if percent.is_null() { format!("Cleared {account}'s cap.") } else { format!("Capped {account} at {percent}%.") })
+        }
+        ["accounts", rest @ ..] => {
+            let args = accounts_list_args(rest)?;
+            window_action(options, "accounts.list", args, render::accounts)
         }
         ["routing"] => window_action(options, "routing.auto", json!({}), pretty),
         ["routing", provider, state @ ("on" | "off")] => {
@@ -888,6 +892,50 @@ fn doctor(options: &args::Options) -> Result<(), Failure> {
     }
 }
 
+/// Builds the `accounts.list` arguments for `arbor accounts [--provider <p>]` and
+/// `arbor accounts refresh [provider] [--provider <p>] [--force]`.
+fn accounts_list_args(words: &[&str]) -> Result<Value, Failure> {
+    let mut refresh = false;
+    let mut force = false;
+    let mut provider: Option<String> = None;
+    let mut rest = words.iter().copied();
+    while let Some(word) = rest.next() {
+        match word {
+            "refresh" if !refresh && provider.is_none() => refresh = true,
+            "--force" => force = true,
+            "--provider" => {
+                let value = rest.next().ok_or_else(|| usage_error("--provider needs a provider name, like claude or codex"))?;
+                if provider.is_some() {
+                    return Err(usage_error("Give only one provider to arbor accounts."));
+                }
+                provider = Some(value.to_string());
+            }
+            other if !other.starts_with('-') && refresh && provider.is_none() => {
+                provider = Some(other.to_string());
+            }
+            other => {
+                return Err(usage_error(format!(
+                    "arbor accounts doesn't take {other}. Run arbor help accounts to see what it does."
+                )));
+            }
+        }
+    }
+    if force && !refresh {
+        return Err(usage_error("--force only applies to arbor accounts refresh."));
+    }
+    let mut args = serde_json::Map::new();
+    if refresh {
+        args.insert("refresh".into(), Value::Bool(true));
+    }
+    if let Some(provider) = provider {
+        args.insert("provider".into(), Value::String(provider));
+    }
+    if force {
+        args.insert("force".into(), Value::Bool(true));
+    }
+    Ok(Value::Object(args))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -944,5 +992,20 @@ mod tests {
     fn an_unknown_command_is_a_usage_error() {
         let options = args::parse(&["frobnicate".into()]).unwrap();
         assert_eq!(run_command(&options).unwrap_err().code, exit::USAGE);
+    }
+
+    #[test]
+    fn accounts_list_args_parses_provider_and_force_flags() {
+        assert_eq!(accounts_list_args(&[]).unwrap(), json!({}));
+        assert_eq!(accounts_list_args(&["--provider", "codex"]).unwrap(), json!({ "provider": "codex" }));
+        assert_eq!(accounts_list_args(&["refresh"]).unwrap(), json!({ "refresh": true }));
+        assert_eq!(accounts_list_args(&["refresh", "codex"]).unwrap(), json!({ "refresh": true, "provider": "codex" }));
+        assert_eq!(
+            accounts_list_args(&["refresh", "--provider", "claude", "--force"]).unwrap(),
+            json!({ "refresh": true, "provider": "claude", "force": true })
+        );
+        assert_eq!(accounts_list_args(&["--force"]).unwrap_err().code, exit::USAGE);
+        assert_eq!(accounts_list_args(&["refresh", "codex", "--provider", "claude"]).unwrap_err().code, exit::USAGE);
+        assert_eq!(accounts_list_args(&["bogus"]).unwrap_err().code, exit::USAGE);
     }
 }

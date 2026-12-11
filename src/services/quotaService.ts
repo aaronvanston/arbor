@@ -30,6 +30,8 @@ const quotaText = (
 export type AuthFile = Record<string, unknown>;
 export type QuotaProvider = 'claude' | 'codex' | 'kimi' | 'xai' | 'antigravity';
 export type QuotaStatus = 'idle' | 'loading' | 'success' | 'error';
+/** Machine-readable reason a limit check failed, so UI and backoff never branch on error prose. */
+export type QuotaErrorKind = 'rate-limit' | 'auth' | 'unreachable' | 'server' | 'other';
 export type QuotaRow = {
   label: string;
   remainingPercent: number | null;
@@ -84,6 +86,11 @@ export type QuotaState = {
   status: QuotaStatus;
   rows: QuotaRow[];
   error?: string;
+  errorKind?: QuotaErrorKind;
+  /** Earliest instant (ms) an automatic refresh should try this account again after a 429. */
+  retryAfterMs?: number;
+  /** Consecutive 429 answers on this account, stepping fallback backoff when the provider sends no Retry-After. */
+  rateLimitStreak?: number;
   plan?: string;
   resetCredits?: number;
   resetCreditsApplicable?: number;
@@ -994,13 +1001,59 @@ const coreGotNoAnswer = (reason: unknown) => {
   return failure.kind === 'core' && failure.status === 502 && failure.reason === 'request failed';
 };
 
+const MIN_RATE_LIMIT_COOLDOWN_MS = 30_000;
+const MAX_RATE_LIMIT_COOLDOWN_MS = 30 * 60_000;
+
+/** Reads an HTTP Retry-After header (seconds or HTTP-date) as a clamped delay in milliseconds. */
+export function parseRetryAfterMs(header: unknown, nowMs = Date.now()): number | undefined {
+  if (!isRecord(header)) return undefined;
+  const raw = Object.entries(header).find(([key]) => key.toLowerCase() === 'retry-after')?.[1];
+  const value = (Array.isArray(raw) ? raw[0] : raw);
+  if (typeof value !== 'string' && typeof value !== 'number') return undefined;
+  const text = String(value).trim();
+  if (!text) return undefined;
+  let delayMs: number;
+  if (/^\d+(?:\.\d+)?$/.test(text)) {
+    delayMs = Number(text) * 1000;
+  } else {
+    const atMs = Date.parse(text);
+    if (!Number.isFinite(atMs)) return undefined;
+    delayMs = atMs - nowMs;
+  }
+  if (!Number.isFinite(delayMs) || delayMs <= 0) return undefined;
+  return Math.round(Math.max(MIN_RATE_LIMIT_COOLDOWN_MS, Math.min(MAX_RATE_LIMIT_COOLDOWN_MS, delayMs)));
+}
+
+/** The core's read request got no answer from the provider host. */
+class QuotaUnreachableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'QuotaUnreachableError';
+  }
+}
+
 /** A provider answered a limits read with an error status. Its message stays the provider's words. */
 class ProviderAnswered extends Error {
-  constructor(readonly status: number, readonly words: string, message: string) {
+  constructor(
+    readonly status: number,
+    readonly words: string,
+    message: string,
+    readonly retryAfterDelayMs?: number,
+  ) {
     super(message);
     this.name = 'ProviderAnswered';
   }
 }
+
+const quotaErrorKindFor = (error: unknown): QuotaErrorKind => {
+  if (error instanceof QuotaUnreachableError) return 'unreachable';
+  if (error instanceof ProviderAnswered) {
+    if (error.status === 429) return 'rate-limit';
+    if (error.status === 401 || error.status === 403) return 'auth';
+    if (error.status >= 500 && error.status <= 599) return 'server';
+  }
+  return 'other';
+};
 
 /**
  * Why a limits read failed, said plainly: what the provider's status means and what to do, with its own words kept
@@ -1034,13 +1087,18 @@ export const requestQuotaPayload = async (
   } catch (error) {
     // A read that got no answer at all says where it couldn't get to. A POST may have landed anyway.
     if (method === 'GET' && coreGotNoAnswer(error)) {
-      throw new Error(quotaText('quota.service.error.unreachable', { host: new URL(url).host }));
+      throw new QuotaUnreachableError(quotaText('quota.service.error.unreachable', { host: new URL(url).host }));
     }
     throw error;
   }
   const status = Number(response.status_code ?? response.statusCode ?? 0);
   if (status < 200 || status >= 300) {
-    throw new ProviderAnswered(status, apiCallWords(response), apiCallErrorMessage(response));
+    throw new ProviderAnswered(
+      status,
+      apiCallWords(response),
+      apiCallErrorMessage(response),
+      status === 429 ? parseRetryAfterMs(response.header) : undefined,
+    );
   }
   if (responseClock) {
     const header = isRecord(response.header) ? response.header : {};
@@ -1135,6 +1193,40 @@ const resolveClaudePlan = (payload: unknown): string | undefined => {
  */
 export const onFreePlan = (provider: QuotaProvider | null | undefined, plan: string | undefined): boolean =>
   (provider === 'claude' || provider === 'codex') && plan?.trim().toLowerCase() === 'free';
+
+/**
+ * How long a paid Claude account's plan and prepaid credits stay cached between routine limit checks:
+ * plans rarely change, and skipping /profile + /prepaid/credits keeps routine refreshes to one Anthropic call.
+ */
+export const CLAUDE_ACCOUNT_CACHE_MS = 60 * 60_000;
+type CachedClaudeAccount = { plan?: string; usageCredits?: UsageCredits; fetchedAtMs: number };
+const claudeAccountCache = new Map<string, CachedClaudeAccount>();
+
+const freshClaudeAccount = (key: string, nowMs = Date.now()): CachedClaudeAccount | undefined => {
+  const cached = claudeAccountCache.get(key);
+  if (!cached || nowMs - cached.fetchedAtMs >= CLAUDE_ACCOUNT_CACHE_MS) return undefined;
+  return cached;
+};
+
+/** Drops cached Claude profile/credits for credentials no longer in the core's listing. */
+export function pruneClaudeAccountCache(validKeys: Set<string>) {
+  for (const key of claudeAccountCache.keys()) {
+    if (!validKeys.has(key)) claudeAccountCache.delete(key);
+  }
+}
+
+/** Moves cached Claude profile/credits when a credential file is renamed. */
+export function renameClaudeAccountCacheKeys(renames: { from: string; to: string }[]) {
+  for (const { from, to } of renames) {
+    const moved = claudeAccountCache.get(from);
+    if (from === to || !moved) continue;
+    claudeAccountCache.delete(from);
+    if (!claudeAccountCache.has(to)) claudeAccountCache.set(to, moved);
+  }
+}
+
+/** Clears cached Claude account profiles, for tests. */
+export const clearClaudeAccountCache = () => { claudeAccountCache.clear(); };
 
 const loadClaudeAccount = async (file: AuthFile): Promise<{ plan?: string; usageCredits?: UsageCredits }> => {
   const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex);
@@ -1277,30 +1369,68 @@ const callClaudeBankedReset = async (file: AuthFile): Promise<ReturnType<typeof 
 };
 
 /**
+ * Reads Claude's usage windows and banked resets in one request (the way Claude Code does), rather than hitting
+ * `/api/oauth/usage` twice in parallel and burning through Anthropic's tight per-account rate limit. Falls back to the
+ * bare usage URL only when the banked-reset query params are rejected (400/404) or return unrecognized data — never on
+ * 429, auth, 5xx or network failures.
+ */
+async function callClaudeUsage(file: AuthFile): Promise<{
+  payload: unknown;
+  bankedReset: ReturnType<typeof claudeBankedResetFor> | null;
+  bankedResetError?: string;
+}> {
+  const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex);
+  if (!authIndex) throw new Error(quotaText('quota.service.error.missingAuthIndex'));
+  let bankedResetError: string | undefined;
+  try {
+    const payload = await requestQuotaPayload(authIndex, CLAUDE_BANKED_RESETS_URL, claudeCodeHeaders);
+    if (isRecord(payload) && quotaRowsFor('claude', payload).length > 0) {
+      return { payload, bankedReset: claudeBankedResetFor(payload) };
+    }
+    bankedResetError = quotaText('quota.service.error.bankedResetsInvalid');
+  } catch (error) {
+    if (!(error instanceof ProviderAnswered && (error.status === 400 || error.status === 404))) {
+      throw error;
+    }
+    bankedResetError = error.message;
+  }
+  const fallback = await requestQuotaPayload(authIndex, endpointByProvider.claude, headersByProvider.claude);
+  return { payload: fallback, bankedReset: null, bankedResetError };
+}
+
+/**
  * Claude accounts offered banked resets since launch. Most accounts never are,
  * so a failed check is only worth reporting on these.
  */
 const claudeBankedResetAccounts = new Set<string>();
 
-async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
+async function loadQuotaSnapshot(file: AuthFile, options: { force?: boolean } = {}): Promise<QuotaState> {
   const provider = providerForFile(file);
   if (!provider) {
     return {
       status: 'error',
       rows: [],
       error: quotaText('quota.service.error.unsupportedProvider'),
+      errorKind: 'other',
     };
   }
-  // Read beside the limits, and kept when they fail: an account whose plan lapsed still answers for its profile.
-  const claudeAccountPromise = provider === 'claude' ? loadClaudeAccount(file).catch(() => null) : Promise.resolve(null);
+  const key = quotaKey(file);
+  const cachedClaudeAccount = provider === 'claude' && !options.force ? freshClaudeAccount(key) : undefined;
+  // Read beside the limits when uncached, and kept when they fail: an account whose plan lapsed still answers for its profile.
+  const claudeAccountPromise = provider === 'claude'
+    ? (cachedClaudeAccount ? Promise.resolve(cachedClaudeAccount) : loadClaudeAccount(file).catch(() => null))
+    : Promise.resolve(null);
   try {
     // A turned-off account is read too: the core keeps its sign-in fresh, and Accounts shows its limits grayed out.
     const codexMetadata = provider === 'codex' ? codexMetadataFor(file) : undefined;
     const codexAccountId = codexMetadata?.accountId || '';
     const responseClock: { serverTimeOffsetMs?: number } = {};
-    const payloadPromise = provider === 'xai'
-      ? callXaiQuota(file)
-      : callUpstreamQuota(file, provider, codexAccountId, responseClock);
+    const claudePromise = provider === 'claude' ? callClaudeUsage(file) : Promise.resolve(null);
+    const payloadPromise = provider === 'claude'
+      ? claudePromise.then((reply) => reply?.payload)
+      : provider === 'xai'
+        ? callXaiQuota(file)
+        : callUpstreamQuota(file, provider, codexAccountId, responseClock);
     const planPromise = provider === 'antigravity' ? loadAntigravityPlan(file) : Promise.resolve(undefined);
     let resetCreditsError: string | undefined;
     const resetCreditsPromise = provider === 'codex'
@@ -1309,20 +1439,15 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
         return null;
       })
       : Promise.resolve(null);
-    let bankedResetError: string | undefined;
-    const bankedResetPromise = provider === 'claude'
-      ? callClaudeBankedReset(file).catch((error) => {
-        bankedResetError = error instanceof Error ? error.message : String(error);
-        return null;
-      })
-      : Promise.resolve(null);
-    const [payload, antigravityPlan, claudeAccount, resetCreditDetails, bankedReset] = await Promise.all([
+    const [payload, claudeReply, antigravityPlan, claudeAccount, resetCreditDetails] = await Promise.all([
       payloadPromise,
+      claudePromise,
       planPromise,
       claudeAccountPromise,
       resetCreditsPromise,
-      bankedResetPromise,
     ]);
+    const bankedReset = claudeReply?.bankedReset ?? null;
+    const bankedResetError = claudeReply?.bankedResetError;
     const detectedPlan = claudeAccount?.plan ?? antigravityPlan;
     const rows = quotaRowsFor(provider, payload);
     if (rows.length === 0) {
@@ -1330,11 +1455,23 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
         status: 'error',
         rows: [],
         error: quotaText('quota.service.error.unrecognized'),
+        errorKind: 'other',
         plan: detectedPlan,
       };
     }
+    const fetchedAt = Date.now();
     if (provider === 'claude') {
-      const key = quotaKey(file);
+      if (!cachedClaudeAccount) {
+        if (claudeAccount?.plan && !onFreePlan('claude', claudeAccount.plan)) {
+          claudeAccountCache.set(key, {
+            plan: claudeAccount.plan,
+            usageCredits: claudeAccount.usageCredits,
+            fetchedAtMs: fetchedAt,
+          });
+        } else if (claudeAccount?.plan) {
+          claudeAccountCache.delete(key);
+        }
+      }
       if (bankedReset?.resetCredits !== undefined) claudeBankedResetAccounts.add(key);
       else if (bankedReset && !bankedReset.error) claudeBankedResetAccounts.delete(key);
       const failure = bankedResetError ?? bankedReset?.error;
@@ -1361,14 +1498,24 @@ async function loadQuotaSnapshot(file: AuthFile): Promise<QuotaState> {
       bankedReset: bankedReset?.bankedReset,
       usageCredits: provider === 'codex' ? codexUsageCreditsFor(parseBody(payload)) : claudeAccount?.usageCredits,
       serverTimeOffsetMs: responseClock.serverTimeOffsetMs,
-      fetchedAt: Date.now(),
+      fetchedAt,
     };
   } catch (error) {
+    const errorKind = quotaErrorKindFor(error);
+    const plan = (await claudeAccountPromise)?.plan;
+    if (provider === 'claude' && (errorKind === 'auth' || onFreePlan('claude', plan))) {
+      claudeAccountCache.delete(key);
+    }
+    const retryAfterMs = error instanceof ProviderAnswered && error.retryAfterDelayMs !== undefined
+      ? Date.now() + error.retryAfterDelayMs
+      : undefined;
     return {
       status: 'error',
       rows: [],
       error: quotaFailure(error),
-      plan: (await claudeAccountPromise)?.plan,
+      errorKind,
+      ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+      plan,
     };
   }
 }
@@ -1507,7 +1654,7 @@ async function claimClaudeBankedResetSnapshot(
     message: string,
     refresh = true,
   ): Promise<QuotaState> => ({
-    ...(refresh ? await loadQuotaSnapshot(file) : { status: 'error' as const, rows: [] }),
+    ...(refresh ? await loadQuotaSnapshot(file, { force: true }) : { status: 'error' as const, rows: [] }),
     actionResult: { action: 'reset', status, message },
   });
   // A reset that went through refills limits the core is still resting the account for.
@@ -1606,15 +1753,15 @@ async function claimClaudeBankedResetSnapshot(
 const quotaRequests = new Map<string, Promise<QuotaState>>();
 const quotaMutationRequests = new Map<string, Promise<QuotaState>>();
 
-export function loadQuota(file: AuthFile): Promise<QuotaState> {
+export function loadQuota(file: AuthFile, options: { force?: boolean } = {}): Promise<QuotaState> {
   const key = quotaKey(file);
   const reset = quotaMutationRequests.get(key);
   if (reset) return reset.catch((error): QuotaState => ({
-    status: 'error', rows: [], error: error instanceof Error ? error.message : String(error),
+    status: 'error', rows: [], error: error instanceof Error ? error.message : String(error), errorKind: 'other',
   }));
   const existing = quotaRequests.get(key);
   if (existing) return existing;
-  const request = loadQuotaSnapshot(file).finally(() => {
+  const request = loadQuotaSnapshot(file, options).finally(() => {
     if (quotaRequests.get(key) === request) quotaRequests.delete(key);
   });
   quotaRequests.set(key, request);

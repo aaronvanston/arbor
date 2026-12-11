@@ -3,7 +3,7 @@ import { clearMocks } from '@tauri-apps/api/mocks';
 import { mockCommands } from '../src/dev/mock/answers';
 import { CommandFailure } from '../src/services/commandError';
 import { managementApi } from '../src/services/managementApi';
-import { consumeCodexResetCredit, loadQuota, onFreePlan } from '../src/services/quotaService';
+import { clearClaudeAccountCache, consumeCodexResetCredit, loadQuota, onFreePlan, parseRetryAfterMs } from '../src/services/quotaService';
 import { itemAt } from './support/items';
 
 const success = (body: unknown) => ({ status_code: 200, body });
@@ -33,6 +33,7 @@ beforeEach(() => {
   get = spyOn(managementApi, 'get').mockImplementation(async () => { throw new Error('Unexpected download'); });
 });
 afterEach(() => {
+  clearClaudeAccountCache();
   post.mockRestore();
   get.mockRestore();
 });
@@ -345,6 +346,34 @@ describe('quota request synchronization', () => {
       .toContain('The core couldn’t finish the request.');
     // Other failures are left as the core put them.
     handler = () => { throw coreFailure(502, 'failed to read response'); };
-    expect(await loadQuota(codexFile)).toMatchObject({ status: 'error', error: 'Management API error (502): failed to read response' });
+    expect(await loadQuota(codexFile)).toMatchObject({ status: 'error', error: 'Management API error (502): failed to read response', errorKind: 'other' });
+  });
+
+  it('classifies HTTP 429, 401/403, 5xx and unreachable errors and parses Retry-After headers', async () => {
+    const now = Date.UTC(2030, 0, 1, 0, 0, 0);
+    expect(parseRetryAfterMs({ 'Retry-After': ['120'] }, now)).toBe(120_000);
+    expect(parseRetryAfterMs({ 'retry-after': '5' }, now)).toBe(30_000);
+    expect(parseRetryAfterMs({ 'Retry-After': '99999' }, now)).toBe(30 * 60_000);
+    expect(parseRetryAfterMs({ 'Retry-After': [new Date(now + 180_000).toUTCString()] }, now)).toBe(180_000);
+    expect(parseRetryAfterMs({ 'Retry-After': ['invalid'] }, now)).toBeUndefined();
+
+    handler = () => ({
+      status_code: 429,
+      header: { 'Retry-After': ['240'] },
+      body: JSON.stringify({ error: { message: 'Rate limited. Please try again later.' } }),
+    });
+    const before = Date.now();
+    const limited = await loadQuota({ name: 'claude-429.json', provider: 'claude', auth_index: 'c429' });
+    expect(limited).toMatchObject({ status: 'error', errorKind: 'rate-limit' });
+    expect(limited.retryAfterMs).toBeGreaterThanOrEqual(before + 239_000);
+    expect(limited.retryAfterMs).toBeLessThanOrEqual(Date.now() + 241_000);
+    // Only one /api/oauth/usage attempt on 429, never a fallback double-hit.
+    expect(calls.filter((request) => request.url.includes('/api/oauth/usage'))).toHaveLength(1);
+
+    handler = () => ({ status_code: 401, body: JSON.stringify({ error: { message: 'token expired' } }) });
+    expect(await loadQuota({ name: 'claude-401.json', provider: 'claude', auth_index: 'c401' })).toMatchObject({ status: 'error', errorKind: 'auth' });
+
+    handler = () => { throw coreFailure(502, 'request failed'); };
+    expect(await loadQuota(codexFile)).toMatchObject({ status: 'error', errorKind: 'unreachable' });
   });
 });
