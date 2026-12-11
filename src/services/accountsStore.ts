@@ -10,6 +10,7 @@ import {
   commitQuotaCacheIfCurrent,
   getQuotaCacheSnapshot,
   isRateLimited,
+  mergePassiveClaudeQuota,
   pruneQuotaCache,
   storeQuotaResult,
   updateQuotaCache,
@@ -123,11 +124,20 @@ export async function loadAccountFiles({ quiet = false }: { quiet?: boolean } = 
     pruneClaudeAccountCache(validKeys);
     updateQuotaCache((current) => {
       const next = { ...current };
+      let changed = false;
       files.forEach((file) => {
         const key = quotaKey(file);
-        if (!next[key]) next[key] = idleQuota();
+        if (!next[key]) {
+          next[key] = idleQuota();
+          changed = true;
+        }
+        const merged = mergePassiveClaudeQuota(next[key], file);
+        if (merged && merged !== next[key]) {
+          next[key] = merged;
+          changed = true;
+        }
       });
-      return next;
+      return changed ? next : current;
     });
     const lingering = allFiles.some(isAuthFileGoneFromDisk);
     emit({
@@ -234,7 +244,7 @@ const runRefreshBatches = async (
     const batch = files.slice(index, index + concurrency);
     await Promise.all(batch.map(async (file) => {
       const result = await loadQuota(file, { force });
-      commitQuotaCacheIfCurrent(cacheGeneration, () => storeQuotaResult(quotaKey(file), result));
+      commitQuotaCacheIfCurrent(cacheGeneration, () => storeQuotaResult(quotaKey(file), result, file));
     }));
   }
 };
@@ -242,6 +252,21 @@ const runRefreshBatches = async (
 export async function refreshAccountQuotas(targets: AuthFile[], options: RefreshQuotaOptions = {}): Promise<void> {
   const force = options.force === true;
   const nowMs = options.nowMs ?? Date.now();
+  if (!force) {
+    // Fold any newer passive Claude inference headers into the cache before deciding who needs an upstream call.
+    updateQuotaCache((current) => {
+      let next: typeof current | null = null;
+      for (const file of targets) {
+        const key = quotaKey(file);
+        const merged = mergePassiveClaudeQuota(current[key], file, nowMs);
+        if (merged && merged !== current[key]) {
+          next ??= { ...current };
+          next[key] = merged;
+        }
+      }
+      return next ?? current;
+    });
+  }
   const snapshot = getQuotaCacheSnapshot();
   const pending = targets.filter((file) => {
     const cached = snapshot[quotaKey(file)];

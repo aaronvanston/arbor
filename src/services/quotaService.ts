@@ -738,6 +738,109 @@ const withClaudeNewCaps = (value: Record<string, unknown>, known: Record<string,
   return rows;
 };
 
+const PASSIVE_CLAUDE_UTIL = /^anthropic-ratelimit-unified-(5h|7d(?:_[a-z0-9_]+)?)-utilization$/;
+const PASSIVE_CLAUDE_STATUS = /^anthropic-ratelimit-unified-(5h|7d(?:_[a-z0-9_]+)?)-status$/;
+const PASSIVE_CLAUDE_RESET = /^anthropic-ratelimit-unified-(5h|7d(?:_[a-z0-9_]+)?)-reset$/;
+
+const passiveClaudeLabel = (windowKey: string): string | null => {
+  if (windowKey === '5h') return quotaText('quota.service.window.fiveHour');
+  if (windowKey === '7d') return quotaText('quota.service.window.sevenDay');
+  if (windowKey === '7d_oi') return quotaText('quota.service.window.sevenDayFable');
+  if (windowKey.startsWith('7d_')) return claudeWindowLabel(`seven_day_${windowKey.slice(3)}`);
+  return null;
+};
+
+const passiveClaudeWindowMs = (windowKey: string): number =>
+  windowKey === '5h' ? FIVE_HOUR_SECONDS * 1000 : WEEK_SECONDS * 1000;
+
+/**
+ * Reads passive Claude rate-limit headers the core captured from normal inference responses
+ * (`file.quota` and `file.model_quotas` on `/v0/management/auth-files`). Lets Arbor keep active
+ * accounts' 5-hour and 7-day bars live without polling `/api/oauth/usage`.
+ */
+export function passiveClaudeQuota(file: AuthFile): { observedAtMs: number; rows: QuotaRow[] } | null {
+  if (providerForFile(file) !== 'claude') return null;
+  const buckets: Array<{ observedAtMs: number; signals: Record<string, string> }> = [];
+  const collect = (raw: unknown) => {
+    if (!isRecord(raw)) return;
+    const observedAtMs = quotaResetInstant(raw.observed_at ?? raw.observedAt);
+    if (observedAtMs === undefined || !isRecord(raw.signals)) return;
+    const signals: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw.signals)) {
+      if (typeof v === 'string' && v.trim()) signals[k.toLowerCase()] = v.trim();
+    }
+    if (Object.keys(signals).length > 0) buckets.push({ observedAtMs, signals });
+  };
+  collect(file.quota);
+  if (isRecord(file.model_quotas)) {
+    Object.values(file.model_quotas).forEach(collect);
+  }
+  if (!buckets.length) return null;
+  // Oldest first so newer observations overwrite older signals for the same window.
+  buckets.sort((a, b) => a.observedAtMs - b.observedAtMs);
+  const windows = new Map<string, { utilization?: number; status?: string; resetAtMs?: number; observedAtMs: number }>();
+  for (const bucket of buckets) {
+    for (const [key, value] of Object.entries(bucket.signals)) {
+      const utilMatch = PASSIVE_CLAUDE_UTIL.exec(key);
+      if (utilMatch) {
+        const win = utilMatch[1]!;
+        const parsed = numberValue(value);
+        if (parsed !== null && parsed >= 0) {
+          const entry = windows.get(win) ?? { observedAtMs: bucket.observedAtMs };
+          // Anthropic unified utilization headers are 0.0–1.0 fractions (e.g. "0.53").
+          entry.utilization = parsed <= 1 ? Math.round(parsed * 10_000) / 100 : parsed;
+          entry.observedAtMs = Math.max(entry.observedAtMs, bucket.observedAtMs);
+          windows.set(win, entry);
+        }
+        continue;
+      }
+      const statusMatch = PASSIVE_CLAUDE_STATUS.exec(key);
+      if (statusMatch) {
+        const win = statusMatch[1]!;
+        const entry = windows.get(win) ?? { observedAtMs: bucket.observedAtMs };
+        entry.status = value.toLowerCase();
+        entry.observedAtMs = Math.max(entry.observedAtMs, bucket.observedAtMs);
+        windows.set(win, entry);
+        continue;
+      }
+      const resetMatch = PASSIVE_CLAUDE_RESET.exec(key);
+      if (resetMatch) {
+        const win = resetMatch[1]!;
+        const resetAtMs = quotaResetInstant(value);
+        if (resetAtMs !== undefined) {
+          const entry = windows.get(win) ?? { observedAtMs: bucket.observedAtMs };
+          entry.resetAtMs = resetAtMs;
+          entry.observedAtMs = Math.max(entry.observedAtMs, bucket.observedAtMs);
+          windows.set(win, entry);
+        }
+      }
+    }
+  }
+  const order = (win: string) => (win === '5h' ? 0 : win === '7d' ? 1 : 2);
+  const rows: QuotaRow[] = [];
+  let observedAtMs = 0;
+  for (const [win, data] of [...windows.entries()].sort(([a], [b]) => order(a) - order(b) || a.localeCompare(b))) {
+    const label = passiveClaudeLabel(win);
+    if (!label) continue;
+    const remainingPercent = data.utilization !== undefined
+      ? remainingFromUsedPercent(data.utilization)
+      : data.status === 'rejected'
+        ? 0
+        : null;
+    if (remainingPercent === null) continue;
+    if (data.observedAtMs > observedAtMs) observedAtMs = data.observedAtMs;
+    rows.push({
+      label,
+      remainingPercent,
+      reset: data.resetAtMs !== undefined ? formatDateTime(data.resetAtMs) : undefined,
+      resetAtMs: data.resetAtMs,
+      windowMs: passiveClaudeWindowMs(win),
+    });
+  }
+  if (!rows.length || observedAtMs <= 0) return null;
+  return { observedAtMs, rows };
+}
+
 export const quotaRowsFor = (provider: QuotaProvider, payload: unknown): QuotaRow[] => {
   const value = parseBody(payload);
   if (!isRecord(value)) return [];
@@ -1374,16 +1477,17 @@ const callClaudeBankedReset = async (file: AuthFile): Promise<ReturnType<typeof 
  * bare usage URL only when the banked-reset query params are rejected (400/404) or return unrecognized data — never on
  * 429, auth, 5xx or network failures.
  */
-async function callClaudeUsage(file: AuthFile): Promise<{
+async function callClaudeUsage(file: AuthFile, force = false): Promise<{
   payload: unknown;
   bankedReset: ReturnType<typeof claudeBankedResetFor> | null;
   bankedResetError?: string;
 }> {
   const authIndex = normalizeAuthIndex(file.auth_index ?? file.authIndex);
   if (!authIndex) throw new Error(quotaText('quota.service.error.missingAuthIndex'));
+  const bypass: Record<string, string> = force ? { 'Cache-Control': 'no-cache' } : {};
   let bankedResetError: string | undefined;
   try {
-    const payload = await requestQuotaPayload(authIndex, CLAUDE_BANKED_RESETS_URL, claudeCodeHeaders);
+    const payload = await requestQuotaPayload(authIndex, CLAUDE_BANKED_RESETS_URL, { ...claudeCodeHeaders, ...bypass });
     if (isRecord(payload) && quotaRowsFor('claude', payload).length > 0) {
       return { payload, bankedReset: claudeBankedResetFor(payload) };
     }
@@ -1394,7 +1498,7 @@ async function callClaudeUsage(file: AuthFile): Promise<{
     }
     bankedResetError = error.message;
   }
-  const fallback = await requestQuotaPayload(authIndex, endpointByProvider.claude, headersByProvider.claude);
+  const fallback = await requestQuotaPayload(authIndex, endpointByProvider.claude, { ...headersByProvider.claude, ...bypass });
   return { payload: fallback, bankedReset: null, bankedResetError };
 }
 
@@ -1425,7 +1529,7 @@ async function loadQuotaSnapshot(file: AuthFile, options: { force?: boolean } = 
     const codexMetadata = provider === 'codex' ? codexMetadataFor(file) : undefined;
     const codexAccountId = codexMetadata?.accountId || '';
     const responseClock: { serverTimeOffsetMs?: number } = {};
-    const claudePromise = provider === 'claude' ? callClaudeUsage(file) : Promise.resolve(null);
+    const claudePromise = provider === 'claude' ? callClaudeUsage(file, options.force === true) : Promise.resolve(null);
     const payloadPromise = provider === 'claude'
       ? claudePromise.then((reply) => reply?.payload)
       : provider === 'xai'

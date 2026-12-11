@@ -6,12 +6,14 @@ import {
   commitQuotaCacheIfCurrent,
   getQuotaCacheSnapshot,
   isRateLimited,
+  mergePassiveClaudeQuota,
   mergeQuotaResult,
   pruneQuotaCache,
   RATE_LIMIT_BACKOFF_MS,
   renameQuotaCacheKeys,
   STALE_ROWS_MAX_AGE_MS,
   updateQuotaCache,
+  withPassiveClaudeFallback,
 } from '../src/services/quotaCache';
 import { quotaKey, type QuotaState } from '../src/services/quotaService';
 
@@ -236,6 +238,85 @@ describe('limits kept after a failed check', () => {
       updateQuotaCache({ [quotaKey(claude)]: { ...good, fetchedAt: now - CLAUDE_MIN_AUTO_REFRESH_MS } });
       await refreshAccountQuotas([claude], { nowMs: now });
       expect(post.mock.calls.some(([, b]) => String((b as { url?: string })?.url).includes('anthropic.com'))).toBe(true);
+    } finally {
+      post.mockRestore();
+      pruneQuotaCache(new Set());
+    }
+  });
+
+  it('merges newer passive Claude headers, heals transient 429s, skips upstream calls while fresh, and seeds cold-start failures', async () => {
+    const now = Date.parse('2026-12-11T05:00:00Z');
+    const observedAt = '2026-12-11T04:59:00Z';
+    const observedAtMs = Date.parse(observedAt);
+    const futureReset = String(Math.floor((now + 3 * 86_400_000) / 1000));
+    const claude = {
+      name: 'claude-passive.json',
+      provider: 'claude',
+      auth_index: 'cp1',
+      quota: {
+        observed_at: observedAt,
+        signals: {
+          'Anthropic-Ratelimit-Unified-5h-Utilization': '0.25',
+          'Anthropic-Ratelimit-Unified-5h-Reset': futureReset,
+          'Anthropic-Ratelimit-Unified-7d-Utilization': '0.40',
+          'Anthropic-Ratelimit-Unified-7d-Reset': futureReset,
+        },
+      },
+    };
+    // Leaves idle entries alone so cold launch still runs its initial full check for plan/banked resets.
+    const idle: QuotaState = { status: 'idle', rows: [] };
+    expect(mergePassiveClaudeQuota(idle, claude, now)).toBe(idle);
+
+    // Merges newer 5h/7d readings while preserving Fable, plan and banked resets, and healing a 429.
+    const stale429: QuotaState = {
+      status: 'error',
+      error: 'Rate limited',
+      errorKind: 'rate-limit',
+      retryAfterMs: now + 300_000,
+      plan: 'Max 20x',
+      fetchedAt: now - 600_000,
+      staleSinceMs: now - 120_000,
+      rows: [
+        { label: '5-hour window', remainingPercent: 90, resetAtMs: now + 3_600_000 },
+        { label: '7-day window', remainingPercent: 70, resetAtMs: now + 3 * 86_400_000 },
+        { label: '7-day Fable window', remainingPercent: 85, resetAtMs: now + 3 * 86_400_000 },
+      ],
+    };
+    const healed = mergePassiveClaudeQuota(stale429, claude, now)!;
+    expect(healed.status).toBe('success');
+    expect(healed.plan).toBe('Max 20x');
+    expect(healed.fetchedAt).toBe(observedAtMs);
+    expect(healed.rows.map((row) => [row.label, row.remainingPercent])).toEqual([
+      ['5-hour window', 75],
+      ['7-day window', 60],
+      ['7-day Fable window', 85],
+    ]);
+
+    // Cold-start 429 error with no prior rows is seeded from passive rows so UI isn't blank.
+    const seeded = withPassiveClaudeFallback({ status: 'error', rows: [], error: 'Rate limited', errorKind: 'rate-limit' }, claude, now);
+    expect(seeded.status).toBe('error');
+    expect(seeded.rows.map((row) => [row.label, row.remainingPercent])).toEqual([
+      ['5-hour window', 75],
+      ['7-day window', 60],
+    ]);
+
+    // Refreshing with fresh passive headers skips /api/oauth/usage unless forced (and forced sends Cache-Control: no-cache).
+    const key = quotaKey(claude);
+    updateQuotaCache({ [key]: stale429 });
+    const post = spyOn(managementApi, 'post').mockImplementation(async () => ({
+      status_code: 200,
+      body: { five_hour: { utilization: 10 }, seven_day: { utilization: 20 } },
+    }) as never);
+    try {
+      await refreshAccountQuotas([claude], { nowMs: now });
+      expect(post).not.toHaveBeenCalled();
+      expect(getQuotaCacheSnapshot()[key]?.status).toBe('success');
+      expect(getQuotaCacheSnapshot()[key]?.rows[0]?.remainingPercent).toBe(75);
+
+      await refreshAccountQuotas([claude], { force: true, nowMs: now });
+      expect(post).toHaveBeenCalled();
+      const usageCall = post.mock.calls.find(([, b]) => String((b as { url?: string })?.url).includes('/api/oauth/usage'));
+      expect((usageCall?.[1] as { header?: Record<string, string> })?.header?.['Cache-Control']).toBe('no-cache');
     } finally {
       post.mockRestore();
       pruneQuotaCache(new Set());

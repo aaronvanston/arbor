@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import type { QuotaRow, QuotaState } from './quotaService';
+import { passiveClaudeQuota, type AuthFile, type QuotaRow, type QuotaState } from './quotaService';
 
 type QuotaCache = Record<string, QuotaState>;
 type QuotaCacheUpdater = QuotaCache | ((current: QuotaCache) => QuotaCache);
@@ -91,9 +91,85 @@ export const mergeQuotaResult = (previous: QuotaState | undefined, result: Quota
   };
 };
 
+/**
+ * Merges passive Claude rate-limit headers from the core's `/auth-files` listing into an existing
+ * cached entry when the core observed newer live inference traffic than our last check. Updates
+ * matching window rows (5h, 7d, 7d_oi, ...) while preserving plan, banked resets, credits, and
+ * non-expired windows that weren't in the passive headers. Also heals a transient error/429 once
+ * newer live traffic arrives. Leaves `idle` entries alone so cold launch still runs its initial
+ * full `/api/oauth/usage` read for plan and banked resets.
+ */
+export const mergePassiveClaudeQuota = (
+  previous: QuotaState | undefined,
+  file: AuthFile,
+  nowMs = Date.now(),
+): QuotaState | undefined => {
+  if (!previous || previous.status === 'idle' || previous.status === 'loading') return previous;
+  const passive = passiveClaudeQuota(file);
+  if (!passive) return previous;
+  if (nowMs - passive.observedAtMs >= STALE_ROWS_MAX_AGE_MS) return previous;
+  const lastAt = Math.max(previous.fetchedAt ?? 0, previous.staleSinceMs ?? 0);
+  if (passive.observedAtMs <= lastAt) return previous;
+
+  const passiveByLabel = new Map(passive.rows.map((row) => [row.label.toLowerCase(), row]));
+  const mergedRows: QuotaRow[] = [];
+  const seen = new Set<string>();
+  for (const row of previous.rows) {
+    const key = row.label.toLowerCase();
+    const updated = passiveByLabel.get(key);
+    if (updated) {
+      mergedRows.push(updated);
+      seen.add(key);
+    } else if (row.resetAtMs === undefined || row.resetAtMs > passive.observedAtMs) {
+      mergedRows.push(row);
+      seen.add(key);
+    }
+  }
+  for (const row of passive.rows) {
+    const key = row.label.toLowerCase();
+    if (!seen.has(key)) mergedRows.push(row);
+  }
+  if (!mergedRows.length) return previous;
+
+  return {
+    status: 'success',
+    rows: mergedRows,
+    plan: previous.plan,
+    subscriptionActiveUntil: previous.subscriptionActiveUntil,
+    resetCredits: previous.resetCredits,
+    resetCreditsApplicable: previous.resetCreditsApplicable,
+    resetCreditsEarliestExpiry: previous.resetCreditsEarliestExpiry,
+    bankedReset: previous.bankedReset,
+    usageCredits: previous.usageCredits,
+    serverTimeOffsetMs: previous.serverTimeOffsetMs,
+    fetchedAt: passive.observedAtMs,
+  };
+};
+
+/**
+ * Seeds a cold-start failed Claude check (with no previous rows to keep) from fresh passive headers
+ * on the auth file, so Accounts › Limits still shows live bars during an initial 429.
+ */
+export const withPassiveClaudeFallback = (result: QuotaState, file: AuthFile, nowMs = Date.now()): QuotaState => {
+  if (result.status !== 'error' || result.rows.length > 0) return result;
+  const passive = passiveClaudeQuota(file);
+  if (!passive || nowMs - passive.observedAtMs >= STALE_ROWS_MAX_AGE_MS) return result;
+  const rows = passive.rows.filter((row) => row.resetAtMs === undefined || row.resetAtMs > nowMs);
+  if (!rows.length) return result;
+  return {
+    ...result,
+    rows,
+    fetchedAt: passive.observedAtMs,
+    staleSinceMs: result.staleSinceMs ?? nowMs,
+  };
+};
+
 /** Stores a finished limit check. Every refresh goes through here. */
-export const storeQuotaResult = (key: string, result: QuotaState) =>
-  updateQuotaCache((current) => ({ ...current, [key]: mergeQuotaResult(current[key], result) }));
+export const storeQuotaResult = (key: string, result: QuotaState, file?: AuthFile) =>
+  updateQuotaCache((current) => {
+    const merged = mergeQuotaResult(current[key], result);
+    return { ...current, [key]: file ? withPassiveClaudeFallback(merged, file) : merged };
+  });
 
 export const pruneQuotaCache = (validKeys: Set<string>) => {
   updateQuotaCache((current) => {

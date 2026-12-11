@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   codexResetCreditDetailsFor,
   codexResetCreditsFor,
+  passiveClaudeQuota,
   quotaRowsFor,
 } from '../src/services/quotaService';
 import { itemAt, lastItem } from './support/items';
@@ -406,5 +407,52 @@ describe('quotaRowsFor', () => {
     expect(rows).toHaveLength(1);
     expect(rows[0]?.remainingPercent).toBe(100);
     expect(itemAt(rows, 0).resetAtMs).toBeUndefined();
+  });
+});
+
+describe('passiveClaudeQuota', () => {
+  it('parses Anthropic unified rate-limit headers from auth-file quota and model_quotas observations', () => {
+    const observedAt = '2026-12-11T04:53:00Z';
+    const newerAt = '2026-12-11T04:54:00Z';
+    const result = passiveClaudeQuota({
+      name: 'claude-work.json',
+      provider: 'claude',
+      auth_index: 'c1',
+      quota: {
+        observed_at: observedAt,
+        signals: {
+          'Anthropic-Ratelimit-Unified-5h-Status': 'allowed',
+          'Anthropic-Ratelimit-Unified-5h-Utilization': '0.12',
+          'Anthropic-Ratelimit-Unified-5h-Reset': '1796972400',
+          'Anthropic-Ratelimit-Unified-7d-Status': 'allowed',
+          'Anthropic-Ratelimit-Unified-7d-Utilization': '0.53',
+          'Anthropic-Ratelimit-Unified-7d-Reset': '1797370800',
+        },
+      },
+      model_quotas: {
+        'claude-fable-5-2': {
+          observed_at: newerAt,
+          signals: {
+            'Anthropic-Ratelimit-Unified-7d_oi-Status': 'rejected',
+            'Anthropic-Ratelimit-Unified-7d_oi-Reset': '1797370800',
+            'Anthropic-Ratelimit-Unified-5h-Utilization': '0.20',
+          },
+        },
+      },
+    });
+    expect(result).not.toBeNull();
+    expect(result?.observedAtMs).toBe(Date.parse(newerAt));
+    expect(result?.rows.map((row) => [row.label, row.remainingPercent])).toEqual([
+      ['5-hour window', 80],
+      ['7-day window', 47],
+      ['7-day Fable window', 0],
+    ]);
+    expect(result?.rows[0]?.resetAtMs).toBe(1796972400 * 1000);
+    expect(result?.rows[1]?.windowMs).toBe(7 * 86_400_000);
+  });
+
+  it('ignores non-Claude files and files without valid passive observations', () => {
+    expect(passiveClaudeQuota({ name: 'codex.json', provider: 'codex', quota: { observed_at: '2026-12-11T04:53:00Z', signals: { 'Anthropic-Ratelimit-Unified-5h-Utilization': '0.1' } } })).toBeNull();
+    expect(passiveClaudeQuota({ name: 'claude.json', provider: 'claude', quota: { signals: {} } })).toBeNull();
   });
 });
