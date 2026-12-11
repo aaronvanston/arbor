@@ -14,7 +14,7 @@ any other machine, say so instead of trying.
 - `arbor doctor` checks that Arbor is reachable. Exit 69 means Arbor isn't running or isn't answering.
 - `arbor status` gives the proxy, machines, live sessions, unread alerts and accounts paused at their cap, shelved or
   nearly out. A paused account is back by itself at its reset. A shelved one was turned off on purpose (`arbor accounts`
-  gives the reason when Arbor knows it, like a free plan), so its limits aren't spare capacity: don't suggest turning it
+  gives the reason when Arbor knows it, like a free plan or an account on hold), so its limits aren't spare capacity: don't suggest turning it
   back on to get more room unless the person asks.
 - `arbor help` lists every command; `arbor help <command>` explains one with examples.
 - `arbor query` answers questions about what agents did in past sessions, in SQL: see "Asking about past sessions".

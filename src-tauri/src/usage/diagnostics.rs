@@ -390,7 +390,10 @@ pub(crate) fn core_operation(method: &str, path: &str) -> String {
     };
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let path = path.trim_start_matches('/');
-    let path = path.strip_prefix("v0/management").unwrap_or(path);
+    let path = path
+        .strip_prefix("v0/management")
+        .or_else(|| path.strip_prefix("v8/management"))
+        .unwrap_or(path);
     let segments: Vec<&str> = path
         .split('/')
         .filter(|segment| !segment.is_empty())
@@ -952,6 +955,7 @@ mod tests {
         assert_eq!(core_call("GET", "/", Duration::ZERO, CoreReply::Unreachable).outcome, Outcome::Failed);
 
         assert_eq!(core_operation("GET", "/v0/management/model-definitions/codex"), "GET /model-definitions/codex");
+        assert_eq!(core_operation("GET", "/v8/management/credentials"), "GET /credentials");
         assert_eq!(core_operation("DELETE", "auth-files?name=cam@example.com.json"), "DELETE /auth-files");
         assert_eq!(core_operation("PATCH", "/v0/management/auth-files/cam%40example.com.json/fields"), "PATCH /auth-files/*/fields");
         assert_eq!(core_operation("GET", "/v0/management/api-keys/12345"), "GET /api-keys/*");

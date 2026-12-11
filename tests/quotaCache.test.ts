@@ -292,9 +292,11 @@ describe('limits kept after a failed check', () => {
       ['7-day Fable window', 85],
     ]);
 
-    // Cold-start 429 error with no prior rows is seeded from passive rows so UI isn't blank.
-    const seeded = withPassiveClaudeFallback({ status: 'error', rows: [], error: 'Rate limited', errorKind: 'rate-limit' }, claude, now);
+    // Cold-start 429 error with no prior rows is seeded from passive rows and v8 plan metadata so UI isn't blank.
+    const claudeWithMeta = { ...claude, organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' };
+    const seeded = withPassiveClaudeFallback({ status: 'error', rows: [], error: 'Rate limited', errorKind: 'rate-limit' }, claudeWithMeta, now);
     expect(seeded.status).toBe('error');
+    expect(seeded.plan).toBe('Max 20x');
     expect(seeded.rows.map((row) => [row.label, row.remainingPercent])).toEqual([
       ['5-hour window', 75],
       ['7-day window', 60],
@@ -317,6 +319,21 @@ describe('limits kept after a failed check', () => {
       expect(post).toHaveBeenCalled();
       const usageCall = post.mock.calls.find(([, b]) => String((b as { url?: string })?.url).includes('/api/oauth/usage'));
       expect((usageCall?.[1] as { header?: Record<string, string> })?.header?.['Cache-Control']).toBe('no-cache');
+
+      // Accounts on hold skip automatic refreshes so Arbor doesn't hammer a locked account, while manual force still works.
+      const onHold = {
+        name: 'claude-hold.json',
+        provider: 'claude',
+        auth_index: 'ch1',
+        disabled: true,
+        status_message: 'account_on_hold',
+        refresh_error: { code: 'account_on_hold', http_status: 400 },
+      };
+      post.mockClear();
+      await refreshAccountQuotas([onHold], { nowMs: now });
+      expect(post).not.toHaveBeenCalled();
+      await refreshAccountQuotas([onHold], { force: true, nowMs: now });
+      expect(post).toHaveBeenCalled();
     } finally {
       post.mockRestore();
       pruneQuotaCache(new Set());

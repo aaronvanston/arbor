@@ -37,8 +37,10 @@ describe('the shelf', () => {
     expect(parseShelf(null)).toEqual(empty);
   });
 
-  it('says why when the provider has the account on its free plan', () => {
+  it('says why when the provider has the account on its free plan or on hold', () => {
     expect(shelfReason('claude', 'Free')).toBe('freePlan');
     expect(shelfReason('claude', 'Max 20x')).toBeNull();
+    expect(shelfReason('claude', 'Max 20x', { disabled: true, status_message: 'account_on_hold' })).toBe('accountOnHold');
+    expect(shelfReason('claude', 'Free', { disabled: true, refresh_error: { code: 'account_on_hold' } })).toBe('accountOnHold');
   });
 });

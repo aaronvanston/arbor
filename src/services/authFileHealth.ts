@@ -34,6 +34,7 @@ const reasonKeys: Record<string, MessageKey> = {
   invalid_grant: 'authFiles.health.reason.invalidGrant',
   unauthorized: 'authFiles.health.reason.unauthorized',
   payment_required: 'authFiles.health.reason.accessDenied',
+  account_on_hold: 'authFiles.health.reason.accountOnHold',
   not_found: 'authFiles.health.reason.notFound',
   model_not_supported: 'authFiles.health.reason.modelUnsupported',
   transient_error: 'authFiles.health.reason.upstream',
@@ -130,12 +131,29 @@ const messageReasons: Record<string, string> = {
   'cloudflare challenge': 'cloudflare_challenge',
   'token expired': 'token_expired',
   'transient upstream error': 'transient_error',
+  'account on hold': 'account_on_hold',
 };
 
 /** The core's status message for a listing entry, minus placeholder text that only means "fine". */
 export const authFileStatusMessage = (file: Record<string, unknown>) => {
   const message = readString(file, 'status_message', 'statusMessage');
   return healthyMessages.has(message.toLowerCase()) ? '' : message;
+};
+
+/** Structured refresh error code from `/v8/management/credentials` (`refresh_error.code`, core 8.1+). */
+const authFileRefreshErrorCode = (file: Record<string, unknown>) => {
+  const error = file.refresh_error ?? file.refreshError;
+  return isRecord(error) ? readString(error, 'code').toLowerCase() : '';
+};
+
+/**
+ * Whether the core auto-disabled this credential because the provider placed the account on hold
+ * (Claude `account_on_hold`, core 8.1+). Distinct from an account turned off by hand.
+ */
+export const isAccountOnHold = (file: Record<string, unknown> | null | undefined): boolean => {
+  if (!isRecord(file)) return false;
+  if (authFileRefreshErrorCode(file) === 'account_on_hold') return true;
+  return statusMessageReason(authFileStatusMessage(file)) === 'account_on_hold';
 };
 
 /**

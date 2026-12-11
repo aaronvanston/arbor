@@ -230,6 +230,15 @@ describe('authFileAvailability', () => {
     }, listedAt)).toEqual({ kind: 'disabled' });
   });
 
+  it('surfaces core auto-disabled account_on_hold as an access issue instead of a manual disable', () => {
+    expect(authFileAvailability({
+      disabled: true, status: 'disabled', status_message: 'account_on_hold', unavailable: false, cooldowns: [],
+    }, listedAt)).toEqual({ kind: 'access', message: 'account_on_hold', reason: 'account_on_hold' });
+    expect(authFileAvailability({
+      disabled: true, status: 'disabled', refresh_error: { code: 'account_on_hold', message: 'account_on_hold', http_status: 400 },
+    }, listedAt)).toEqual({ kind: 'access', message: 'account_on_hold', reason: 'account_on_hold' });
+  });
+
   describe('usage limits', () => {
     it('reads an account-wide limit from the credential-scope cooldown', () => {
       // The core always sends `remaining_seconds` on a model row, and a row

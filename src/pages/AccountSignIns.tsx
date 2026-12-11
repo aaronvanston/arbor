@@ -398,7 +398,7 @@ function SignInRow({ signIn, profile, email, cap, hidden, commands, onEdit, onOp
               <StatusPill tone="warning">{t('signIns.paused')}</StatusPill>
               <span className="text-xs text-muted-foreground">{back ? t('reserves.paused.back', { time: back }) : t('reserves.paused.backSoon')}</span>
             </>
-          ) : off ? (
+          ) : off && availability.kind === 'disabled' ? (
             <StatusPill tone="muted">{t('accounts.shelved.pill')}</StatusPill>
           ) : availability.kind !== 'ready' || availability.models ? (
             <AuthFileStatus availability={availability} now={now} readyPill={false} />

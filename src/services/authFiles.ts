@@ -1,7 +1,8 @@
-import { managementApi, readBoolean, readString } from './managementApi';
+import { isRecord, managementApi, readBoolean, readString } from './managementApi';
 import {
   authFileStatusMessage,
   cooldownTimestamp,
+  isAccountOnHold,
   isKnownCooldownReason,
   normalizeAuthFileCooldowns,
   statusMessageReason,
@@ -202,6 +203,7 @@ const REASON_TROUBLE: Record<string, Trouble> = {
   unauthorized: 'signin',
   invalid_grant: 'signin',
   payment_required: 'access',
+  account_on_hold: 'access',
   not_found: 'access',
   transient_error: 'retrying',
   // Core 8.0.45+: a short capacity limit (Codex's turn_rate_limit_exceeded), not the account's usage limit, though it
@@ -307,9 +309,16 @@ export const authFileAvailability = (
   listedAtMs = Date.now(),
   observedAt?: string,
 ): AuthFileAvailability => {
-  if (readBoolean(file, 'disabled')) return { kind: 'disabled' };
   const message = authFileStatusMessage(file);
   const marker = statusMessageReason(message);
+  // Core 8.1+ auto-disables Claude credentials on Anthropic `account_on_hold` refresh errors; keep that
+  // restriction visible instead of showing the account as turned off by hand.
+  if (isAccountOnHold(file)) {
+    const refreshError = file.refresh_error ?? file.refreshError;
+    const detail = message || (isRecord(refreshError) ? readString(refreshError, 'message', 'code') : '');
+    return { kind: 'access', message: detail, reason: 'account_on_hold' };
+  }
+  if (readBoolean(file, 'disabled')) return { kind: 'disabled' };
   const markerTrouble = troubleFor(marker);
   const { rows, known } = activeCooldowns(file, listedAtMs, observedAt);
   const credentialRows = rows.filter((row) => row.scope === 'credential');

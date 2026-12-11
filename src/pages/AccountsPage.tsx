@@ -674,13 +674,15 @@ function OffBlock({ items, columns, availabilityOf, commands, flash, onEdit }: {
 }) {
   const { t } = useI18n();
   const now = useQuotaClock();
-  const free = items.filter((item) => shelfReason(providerForFile(item.file), item.quota.plan) === 'freePlan').length;
+  const onHold = items.filter((item) => shelfReason(providerForFile(item.file), item.quota.plan, item.file) === 'accountOnHold').length;
+  const free = items.filter((item) => shelfReason(providerForFile(item.file), item.quota.plan, item.file) === 'freePlan').length;
   return (
     <SettingsBlock className="flex flex-col gap-3 py-3">
       <div className="flex min-w-0 flex-col gap-0.5">
         <span className="inline-flex flex-wrap items-center gap-x-2 text-sm font-medium text-foreground">
           <PowerOff className="size-3.5 text-muted-foreground" aria-hidden="true" />
           {t(items.length === 1 ? 'accounts.shelved.title.one' : 'accounts.shelved.title.other', { count: items.length })}
+          {onHold ? <span className="text-xs font-normal text-error-foreground">{t('accounts.shelved.accountOnHold', { count: onHold })}</span> : null}
           {free ? <span className="text-xs font-normal text-muted-foreground">{t('accounts.shelved.freePlan', { count: free })}</span> : null}
         </span>
         <span className="text-xs text-muted-foreground">{t('accounts.shelved.description')}</span>
@@ -694,6 +696,7 @@ function OffBlock({ items, columns, availabilityOf, commands, flash, onEdit }: {
                 <AccountAvatar profile={item.profile} size="sm" />
                 <span className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                   <strong className={cn('min-w-0 max-w-full truncate text-sm font-medium text-foreground', !item.profile.custom && 'font-mono')} title={fileName(item.file)}>{item.name}</strong>
+                  {availability.kind !== 'disabled' ? <AuthFileStatus availability={availability} now={now} /> : null}
                   <OffDetails file={item.file} quota={item.quota} now={now} />
                 </span>
                 <AuthFileFix file={item.file} availability={availability} commands={commands} />

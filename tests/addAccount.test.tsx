@@ -17,7 +17,7 @@ beforeEach(() => {
   listing = [];
   mockCommands({
     management_request: ({ request }) => {
-      if (request.path !== '/auth-files') throw 'offline';
+      if (request.path !== '/v8/management/credentials' && request.path !== '/auth-files') throw 'offline';
       if (listing === 'offline') throw 'The core didn’t answer';
       return coreReply({ files: listing });
     },

@@ -1,6 +1,6 @@
 import type { MessageKey } from '../i18n/resources';
 import { authFileAvailability } from './authFiles';
-import { authFileStatusMessage } from './authFileHealth';
+import { authFileStatusMessage, isAccountOnHold } from './authFileHealth';
 import type { HealthStatus } from '../native/types';
 import { quotaKey, type AuthFile } from './quotaService';
 import type { SetupCheck } from './setupChecks';
@@ -25,7 +25,7 @@ export function accountsBadge(
   nowMs: number,
 ): PageBadge | null {
   if (files.some((file) => authFileAvailability(file, nowMs).kind === 'signin')) return { tone: 'warning', label: 'sidebar.badge.accounts.signIn' };
-  const off = disabled.some((file) => quotaKey(file) in paused || authFileStatusMessage(file) !== '');
+  const off = disabled.some((file) => quotaKey(file) in paused || authFileStatusMessage(file) !== '' || isAccountOnHold(file));
   return off ? { tone: 'warning', label: 'sidebar.badge.accounts.off' } : null;
 }
 

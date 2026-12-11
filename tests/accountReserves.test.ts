@@ -290,6 +290,9 @@ describe('keeping accounts under their cap', () => {
     // Mid-rename, or deleted: kept until its reset so the new file can still be turned back on.
     expect(reservePlan(input({ state }))).toEqual([]);
     expect(summary(reservePlan(input({ state, nowMs: now + DAY })))).toEqual(['forget work.json::work']);
+    // If the core placed a paused account on hold, forget the pause instead of auto-resuming it at reset.
+    const onHold = file('work', { disabled: true, status: 'disabled', refresh_error: { code: 'account_on_hold' } });
+    expect(summary(reservePlan(input({ disabled: [onHold], state, nowMs: now + DAY })))).toEqual(['forget work.json::work']);
   });
 });
 

@@ -184,9 +184,11 @@ export function AuthFileStatus({ availability, now, removed = false, paused, rea
     case 'signin':
       details = [reasonLabel(availability.reason), statusDetail(availability.message), t('authFiles.status.signInHint')];
       break;
-    case 'access':
-      details = [reasonLabel(availability.reason), statusDetail(availability.message), t('authFiles.status.accessHint')];
+    case 'access': {
+      const hint = availability.reason === 'account_on_hold' ? 'authFiles.status.accountOnHoldHint' : 'authFiles.status.accessHint';
+      details = [reasonLabel(availability.reason), statusDetail(availability.message), t(hint)];
       break;
+    }
     case 'unavailable': {
       details = [availability.message];
       const time = upcoming(availability.retryAtMs);

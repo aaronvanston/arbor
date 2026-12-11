@@ -88,6 +88,7 @@ function describeAccount(account: Account) {
   // Off by hand is shelved: on purpose, so not spare capacity. Paused at its cap, it's back by itself at `backAtMs`.
   const state = account.on ? 'on' : paused ? 'paused' : 'shelved';
   const since = getShelf().since[account.key];
+  const shelvedReason = state === 'shelved' ? shelfReason(provider, quota?.plan, account.file) : null;
   return {
     id: accountId(account.key),
     name: accountName(account),
@@ -95,7 +96,7 @@ function describeAccount(account: Account) {
     state,
     backAtMs: paused?.resumeAtMs ?? null,
     shelvedSinceMs: state === 'shelved' && since ? since : null,
-    reason: state === 'shelved' && shelfReason(provider, quota?.plan) === 'freePlan' ? 'free plan' : null,
+    reason: shelvedReason === 'accountOnHold' ? 'account on hold' : shelvedReason === 'freePlan' ? 'free plan' : null,
     cap: reserves.caps[account.key] ?? null,
     easing: reserves.easing[account.key] ?? false,
     limits: (quota?.rows ?? []).map((row) => ({ label: row.label, remainingPercent: row.remainingPercent, resetAtMs: row.resetAtMs ?? null })),

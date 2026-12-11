@@ -23,7 +23,7 @@ beforeEach(() => {
   Object.defineProperty(globalThis, 'window', { value: {}, writable: true, configurable: true });
   mockCommands({
     management_request: ({ request }) => {
-      if (request.path === '/auth-files') return coreReply({ files: listing });
+      if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: listing });
       // Limit checks get nowhere here; the accounts themselves are what count.
       throw 'offline';
     },
@@ -58,19 +58,26 @@ describe('the window’s account and routing actions for arbor', () => {
     expect(getAccountReserves().caps[quotaKey(claude)]).toBe(40);
   });
 
-  it('say an account turned off by hand is shelved, apart from those paused at their cap', async () => {
+  it('say an account turned off by hand is shelved, apart from those paused at their cap, and names accounts on hold', async () => {
     const shelvedFile = { ...account('cam-free@example.com', 'claude'), disabled: true } as AuthFile;
+    const heldFile = {
+      ...account('cam-held@example.com', 'claude'),
+      disabled: true,
+      status_message: 'account_on_hold',
+      refresh_error: { code: 'account_on_hold', message: 'account_on_hold', http_status: 400 },
+    } as AuthFile;
     mockCommands({
       management_request: ({ request }) => {
-        if (request.path === '/auth-files') return coreReply({ files: [...listing, shelvedFile] });
+        if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: [...listing, shelvedFile, heldFile] });
         throw 'offline';
       },
     });
     const { result } = await ask('accounts.list');
     const listed = (result as { accounts: Array<Record<string, unknown>> }).accounts;
-    expect(listed.find((row) => row.id === accountId(quotaKey(shelvedFile)))).toMatchObject({ state: 'shelved', backAtMs: null });
+    expect(listed.find((row) => row.id === accountId(quotaKey(shelvedFile)))).toMatchObject({ state: 'shelved', backAtMs: null, reason: null });
+    expect(listed.find((row) => row.id === accountId(quotaKey(heldFile)))).toMatchObject({ state: 'shelved', backAtMs: null, reason: 'account on hold' });
     const summary = (await ask('status.summary')).result as Record<string, unknown>;
-    expect(summary).toMatchObject({ accountsPaused: [], accountsShelved: ['cam-free@example.com'] });
+    expect(summary).toMatchObject({ accountsPaused: [], accountsShelved: ['cam-free@example.com', 'cam-held@example.com (account on hold)'] });
   });
 
   it('keep routing to providers someone has signed in to', async () => {
@@ -83,7 +90,7 @@ describe('the window’s account and routing actions for arbor', () => {
     const calledUrls: string[] = [];
     mockCommands({
       management_request: ({ request }) => {
-        if (request.path === '/auth-files') return coreReply({ files: listing });
+        if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: listing });
         if (request.path === '/api-call') {
           const body = request.body as { url: string };
           calledUrls.push(body.url);
@@ -138,7 +145,7 @@ describe('ChatGPT’s counts for Codex accounts, for arbor', () => {
   beforeEach(() => {
     mockCommands({
       management_request: ({ request }) => {
-        if (request.path === '/auth-files') return coreReply({ files: [listing[0], work, again, other] });
+        if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: [listing[0], work, again, other] });
         if (request.path === '/api-call') {
           const body = request.body as { authIndex: string; url: string; header: Record<string, string> };
           if (!body.url.endsWith('/wham/profiles/me')) throw 'offline';
@@ -171,7 +178,7 @@ describe('extra models on only some accounts, for arbor', () => {
   beforeEach(() => {
     mockCommands({
       management_request: ({ request }) => {
-        if (request.path === '/auth-files') return coreReply({ files: [...listing, side] });
+        if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: [...listing, side] });
         throw 'offline';
       },
     });

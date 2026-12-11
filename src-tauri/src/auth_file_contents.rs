@@ -19,12 +19,20 @@ type Credential = Map<String, Value>;
 
 /// The core's path that answers with a whole credential file, tokens included.
 const DOWNLOAD_PATH: &str = "auth-files/download";
+const BLOCKED_DOWNLOAD_PATHS: [&str; 3] = [
+    DOWNLOAD_PATH,
+    "v8/management/credentials/download",
+    "credentials/download",
+];
 
 /// Whether a management path asks the core for a credential file's contents.
 pub(crate) fn reads_credential_contents(path: &str) -> bool {
     let path = path.split(['?', '#']).next().unwrap_or_default();
     let segments: Vec<&str> = path.split('/').filter(|segment| !segment.is_empty() && *segment != ".").collect();
-    segments.join("/").eq_ignore_ascii_case(DOWNLOAD_PATH)
+    let normalized = segments.join("/");
+    BLOCKED_DOWNLOAD_PATHS
+        .iter()
+        .any(|blocked| normalized.eq_ignore_ascii_case(blocked))
 }
 
 /// What folding a fresh login into an account's file did. Only names cross to the webview, never the file.
@@ -272,10 +280,27 @@ mod tests {
 
     #[test]
     fn only_the_download_path_is_refused() {
-        for path in ["/auth-files/download", "auth-files/download", "//auth-files//download/", "/Auth-Files/Download?name=x", "./auth-files/download"] {
+        for path in [
+            "/auth-files/download",
+            "auth-files/download",
+            "//auth-files//download/",
+            "/Auth-Files/Download?name=x",
+            "./auth-files/download",
+            "/v8/management/credentials/download",
+            "//v8//management/credentials/download?name=x",
+            "/V8/Management/Credentials/Download",
+            "/credentials/download",
+        ] {
             assert!(reads_credential_contents(path), "{path}");
         }
-        for path in ["/auth-files", "/auth-files/models", "/auth-files/fields", "/auth-files/download-log"] {
+        for path in [
+            "/auth-files",
+            "/auth-files/models",
+            "/auth-files/fields",
+            "/auth-files/download-log",
+            "/v8/management/credentials",
+            "/v8/management/credentials/models",
+        ] {
             assert!(!reads_credential_contents(path), "{path}");
         }
     }

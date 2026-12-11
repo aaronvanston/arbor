@@ -1,5 +1,6 @@
 import type { MessageKey } from '../i18n/resources';
 import { rowWindowMs } from './accountLimits';
+import { isAccountOnHold } from './authFileHealth';
 import { authFileAvailability, isOAuthCredentialFile, setOAuthCredentialFileDisabled } from './authFiles';
 import { managementApi } from './managementApi';
 import type { SystemNotification } from './notify';
@@ -220,6 +221,10 @@ export function reservePlan({ state, enabled, disabled, quotas, hidden, nameFor,
     if (!file) {
       if (enabledKeys.has(key)) steps.push({ kind: 'forget', key, skipUntilMs: resetOf(paused) });
       else if (nowMs >= resetOf(paused)) steps.push({ kind: 'forget', key, skipUntilMs: null });
+      return;
+    }
+    if (isAccountOnHold(file)) {
+      steps.push({ kind: 'forget', key, skipUntilMs: null });
       return;
     }
     const cap = capOf(state, key);

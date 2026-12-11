@@ -1,7 +1,9 @@
 import { useEffect, useSyncExternalStore } from 'react';
 import { translate } from '../i18n';
+import { readCommandError } from './commandError';
 import { managementApi, readBoolean, readString, responseList } from './managementApi';
 import { plainError } from './plainError';
+import { isAccountOnHold } from './authFileHealth';
 import { authFileAvailabilityChangesAt, dedupeAuthFiles, isAuthFileGoneFromDisk } from './authFiles';
 import { rememberCredentialEmails } from './emailPrivacy';
 import { idleQuota, loadQuota, providerForFile, pruneClaudeAccountCache, quotaKey, type AuthFile } from './quotaService';
@@ -104,6 +106,19 @@ export const disabledAccountFilesFromListing = (files: AuthFile[]) =>
 let listingRequest = 0;
 let appliedListing = 0;
 
+async function fetchCredentialsListing() {
+  try {
+    return await managementApi.get('/v8/management/credentials');
+  } catch (error) {
+    // Pre-v8 cores only expose the frozen v0 listing at /auth-files.
+    const { status } = readCommandError(error);
+    if (status === 404 || status === 405 || status === 501) {
+      return managementApi.get('/auth-files');
+    }
+    throw error;
+  }
+}
+
 /**
  * Reads the core's listing again. A quiet reload, which the page makes by itself when a credential's state is due to
  * change, keeps the last listing without an alarm when it fails, and waits longer before the next.
@@ -112,7 +127,7 @@ export async function loadAccountFiles({ quiet = false }: { quiet?: boolean } = 
   const request = ++listingRequest;
   if (!quiet) emit({ loading: true, error: '' });
   try {
-    const payload = await managementApi.get('/auth-files');
+    const payload = await fetchCredentialsListing();
     // A slower, older request doesn't replace a newer listing; a newer one that failed doesn't stop an older one.
     if (request < appliedListing) return state.files;
     appliedListing = request;
@@ -271,6 +286,7 @@ export async function refreshAccountQuotas(targets: AuthFile[], options: Refresh
   const pending = targets.filter((file) => {
     const cached = snapshot[quotaKey(file)];
     if (cached?.status === 'loading') return false;
+    if (!force && isAccountOnHold(file)) return false;
     if (!force && isRateLimited(cached, nowMs)) return false;
     if (
       !force

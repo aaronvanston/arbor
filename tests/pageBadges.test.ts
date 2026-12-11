@@ -22,6 +22,8 @@ describe('the Accounts link’s dot', () => {
   it('turns amber for an account the core turned off with an error, or one Arbor paused at its cap', () => {
     const failed = account('b.json', { disabled: true, status_message: 'token expired' });
     expect(accountsBadge([account('a.json')], [failed], {}, now)).toEqual({ tone: 'warning', label: 'sidebar.badge.accounts.off' });
+    const onHold = account('d.json', { disabled: true, refresh_error: { code: 'account_on_hold' } });
+    expect(accountsBadge([account('a.json')], [onHold], {}, now)).toEqual({ tone: 'warning', label: 'sidebar.badge.accounts.off' });
     const capped = account('c.json', { disabled: true });
     expect(accountsBadge([account('a.json')], [capped], { 'c.json::0': { pausedAtMs: now } }, now)).toEqual({ tone: 'warning', label: 'sidebar.badge.accounts.off' });
   });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'bun:test';
 import {
   codexResetCreditDetailsFor,
   codexResetCreditsFor,
+  passiveClaudePlan,
   passiveClaudeQuota,
   quotaRowsFor,
 } from '../src/services/quotaService';
@@ -454,5 +455,17 @@ describe('passiveClaudeQuota', () => {
   it('ignores non-Claude files and files without valid passive observations', () => {
     expect(passiveClaudeQuota({ name: 'codex.json', provider: 'codex', quota: { observed_at: '2026-12-11T04:53:00Z', signals: { 'Anthropic-Ratelimit-Unified-5h-Utilization': '0.1' } } })).toBeNull();
     expect(passiveClaudeQuota({ name: 'claude.json', provider: 'claude', quota: { signals: {} } })).toBeNull();
+  });
+
+  it('derives Claude plan labels from v8 credential metadata without hitting upstream', () => {
+    expect(passiveClaudePlan({ name: 'c1.json', provider: 'claude', organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x' })).toBe('Max 20x');
+    expect(passiveClaudePlan({ name: 'c2.json', provider: 'claude', organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_5x' })).toBe('Max 5x');
+    expect(passiveClaudePlan({ name: 'c3.json', provider: 'claude', organization_type: 'claude_max' })).toBe('Max');
+    expect(passiveClaudePlan({ name: 'c4.json', provider: 'claude', organization_type: 'claude_pro' })).toBe('Pro');
+    expect(passiveClaudePlan({ name: 'c5.json', provider: 'claude', organization_type: 'claude_team' })).toBe('Team');
+    expect(passiveClaudePlan({ name: 'c6.json', provider: 'claude', organization_type: 'claude_enterprise' })).toBe('Enterprise');
+    expect(passiveClaudePlan({ name: 'c7.json', provider: 'claude', organization_type: 'claude_free' })).toBe('Free');
+    expect(passiveClaudePlan({ name: 'x1.json', provider: 'codex', organization_type: 'claude_max' })).toBeUndefined();
+    expect(passiveClaudePlan({ name: 'c8.json', provider: 'claude' })).toBeUndefined();
   });
 });

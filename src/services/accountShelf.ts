@@ -9,6 +9,7 @@
  * and count as shelved for all of their history.
  */
 import { savedStore, storedRecord } from './savedStore';
+import { isAccountOnHold } from './authFileHealth';
 import { onFreePlan, type QuotaProvider } from './quotaService';
 
 /** A stretch an account spent shelved: from when, and to when, or null while it still is. */
@@ -87,8 +88,14 @@ export function outOfPool(current: Shelf, shelved: readonly string[]): OutOfPool
   return out;
 }
 
-/** Why an account is shelved, when Arbor can tell: the provider has it on its free plan. */
-export type ShelfReason = 'freePlan';
+/** Why an account is out of the pool, when Arbor can tell: provider hold or free plan. */
+export type ShelfReason = 'freePlan' | 'accountOnHold';
 
-export const shelfReason = (provider: QuotaProvider | null | undefined, plan: string | undefined): ShelfReason | null =>
-  (onFreePlan(provider, plan) ? 'freePlan' : null);
+export const shelfReason = (
+  provider: QuotaProvider | null | undefined,
+  plan: string | undefined,
+  file?: Record<string, unknown> | null,
+): ShelfReason | null => {
+  if (isAccountOnHold(file)) return 'accountOnHold';
+  return onFreePlan(provider, plan) ? 'freePlan' : null;
+};

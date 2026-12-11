@@ -452,7 +452,11 @@ fn management_endpoint_for(process_state: &CoreProcessState, config: &GuiConfigF
         config.port,
         current_core_tls_settings()?.enabled,
     );
-    Ok(format!("{origin}/v0/management/{path}"))
+    if let Some(v8_path) = path.strip_prefix("v8/management/") {
+        Ok(format!("{origin}/v8/management/{v8_path}"))
+    } else {
+        Ok(format!("{origin}/v0/management/{path}"))
+    }
 }
 
 fn normalize_management_oauth_provider(provider: &str) -> Result<String, String> {
@@ -593,9 +597,11 @@ mod tests {
         state.adopt_process_ids(&std::env::current_exe().unwrap(), vec![std::process::id()]).unwrap();
 
         let endpoint = management_endpoint_for(&state, &config_for(8317), "/auth-files");
+        let v8_endpoint = management_endpoint_for(&state, &config_for(8317), "/v8/management/credentials");
         state.clear_adopted_processes().unwrap();
 
         assert_eq!(endpoint.unwrap(), "http://127.0.0.1:8317/v0/management/auth-files");
+        assert_eq!(v8_endpoint.unwrap(), "http://127.0.0.1:8317/v8/management/credentials");
     }
 
     #[test]

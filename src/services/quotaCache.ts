@@ -1,5 +1,5 @@
 import { useSyncExternalStore } from 'react';
-import { passiveClaudeQuota, type AuthFile, type QuotaRow, type QuotaState } from './quotaService';
+import { passiveClaudePlan, passiveClaudeQuota, type AuthFile, type QuotaRow, type QuotaState } from './quotaService';
 
 type QuotaCache = Record<string, QuotaState>;
 type QuotaCacheUpdater = QuotaCache | ((current: QuotaCache) => QuotaCache);
@@ -134,7 +134,7 @@ export const mergePassiveClaudeQuota = (
   return {
     status: 'success',
     rows: mergedRows,
-    plan: previous.plan,
+    plan: previous.plan ?? passiveClaudePlan(file),
     subscriptionActiveUntil: previous.subscriptionActiveUntil,
     resetCredits: previous.resetCredits,
     resetCreditsApplicable: previous.resetCreditsApplicable,
@@ -159,6 +159,7 @@ export const withPassiveClaudeFallback = (result: QuotaState, file: AuthFile, no
   return {
     ...result,
     rows,
+    plan: result.plan ?? passiveClaudePlan(file),
     fetchedAt: passive.observedAtMs,
     staleSinceMs: result.staleSinceMs ?? nowMs,
   };

@@ -241,7 +241,7 @@ const authFiles: Json[] = [
     ? [fileEntry('codex-team.json', { provider: 'codex', email: 'team@example.com', status: 'active', auth_index: 'codex-2', priority: 0, size: 2190, modtime: iso(-86_400_000) })]
     : [fileEntry('codex-team.json', { provider: 'codex', email: 'team@example.com', status: 'error', status_message: 'quota exhausted', unavailable: true, next_retry_after: iso(3 * 86_400_000), cooldowns: [{ scope: 'credential', reason: 'credential_quota', retry_at: iso(3 * 86_400_000) }, { scope: 'model', model_key: 'gpt-6-astra', reason: 'quota', retry_at: iso(3 * 86_400_000), backoff_level: 1, http_status: 429 }], auth_index: 'codex-2', priority: unusedAccount ? 3 : 0, size: 2190, modtime: iso(-86_400_000) })]),
   // Still routed, with two models resting; the short rest ends while the page is open.
-  fileEntry('claude-max.json', { provider: 'claude', email: 'cam@example.com', account_uuid: 'uuid-cam', status: 'error', status_message: 'quota exhausted', unavailable: false, cooldowns: [{ scope: 'model', model_key: 'claude-opus-5-5', reason: 'quota', retry_at: iso(3 * 3_600_000), backoff_level: 0, http_status: 429 }, { scope: 'model', model_key: 'claude-fable-5-1', reason: 'transient_error', retry_at: iso(5 * 60_000), http_status: 503 }], auth_index: 'claude-1', priority: 5, size: 1672, modtime: iso(-7_200_000) }),
+  fileEntry('claude-max.json', { provider: 'claude', email: 'cam@example.com', account_uuid: 'uuid-cam', organization_type: 'claude_max', rate_limit_tier: 'default_claude_max_20x', status: 'error', status_message: 'quota exhausted', unavailable: false, cooldowns: [{ scope: 'model', model_key: 'claude-opus-5-5', reason: 'quota', retry_at: iso(3 * 3_600_000), backoff_level: 0, http_status: 429 }, { scope: 'model', model_key: 'claude-fable-5-1', reason: 'transient_error', retry_at: iso(5 * 60_000), http_status: 503 }], auth_index: 'claude-1', priority: 5, size: 1672, modtime: iso(-7_200_000) }),
   // Every model resting after upstream errors: Retrying, with Refresh Now.
   fileEntry('codex-backup.json', { provider: 'codex', email: 'backup@example.com', account_id: 'acct-backup', status: 'error', status_message: 'transient upstream error', unavailable: true, next_retry_after: iso(4 * 60_000), cooldowns: [{ scope: 'model', model_key: 'gpt-6-sol', reason: 'transient_error', retry_at: iso(4 * 60_000), http_status: 502 }, { scope: 'model', model_key: 'gpt-6-luna', reason: 'transient_error', retry_at: iso(6 * 60_000), http_status: 502 }], auth_index: 'codex-3', priority: 0, size: 2204, modtime: iso(-10_800_000) }),
   // Plan or account refused.
@@ -299,6 +299,21 @@ if (params.get('accounts') === 'off') authFiles.forEach((file) => Object.assign(
 if (params.get('plan') === 'shelved') {
   authFiles.forEach((file) => { if (freePlanAccounts.has(String(file.auth_index))) Object.assign(file, { disabled: true, status: 'disabled' }); });
 }
+// With `?plan=on-hold`, claude-2 was auto-disabled by the core on Anthropic account_on_hold (core 8.1+).
+if (params.get('plan') === 'on-hold') {
+  authFiles.forEach((file) => {
+    if (file.auth_index === 'claude-2') {
+      Object.assign(file, {
+        disabled: true,
+        status: 'disabled',
+        status_message: 'account_on_hold',
+        unavailable: false,
+        cooldowns: [],
+        refresh_error: { code: 'account_on_hold', message: 'account_on_hold', http_status: 400 },
+      });
+    }
+  });
+}
 
 /** One listing entry the way the core reports it at `nowMs`. */
 const listingEntry = (file: Json, nowMs: number): Json => {
@@ -316,7 +331,7 @@ const listingEntry = (file: Json, nowMs: number): Json => {
 };
 
 /** Fields that live in the listing, not in the credential file itself. */
-const listingOnlyFields = ['status', 'status_message', 'unavailable', 'size', 'cooldowns', 'quota', 'source', 'path', 'next_retry_after', 'auth_index', 'runtime_only', 'lingering', 'updated_at', 'modtime', 'last_refresh'];
+const listingOnlyFields = ['status', 'status_message', 'unavailable', 'size', 'cooldowns', 'quota', 'source', 'path', 'next_retry_after', 'auth_index', 'runtime_only', 'lingering', 'updated_at', 'modtime', 'last_refresh', 'refresh_error'];
 
 /** A credential file as the core holds it. Only the mock's own commands read it, as only Rust does in the app. */
 const credentialContent = (name: string): Json => {
@@ -685,7 +700,7 @@ function managementRequest(request: ManagementRequest): unknown {
   const path = String(request.path ?? '');
   const query = (request.query ?? {}) as Record<string, string>;
   const body = (request.body ?? {}) as Json;
-  if (path === '/auth-files' && method === 'GET') {
+  if ((path === '/v8/management/credentials' || path === '/auth-files') && method === 'GET') {
     // With `?accounts=fail`, listing the credentials fails every time.
     if (params.get('accounts') === 'fail') throw coreFailure(500, 'couldn’t read the auth directory');
     // The real core re-observes quota and cooldowns constantly, so every listing
@@ -697,7 +712,16 @@ function managementRequest(request: ManagementRequest): unknown {
       // The core stamps `updated_at` after every request a credential serves.
       if (!file.disabled) file.updated_at = new Date(observedAt - Math.floor(Math.random() * 60_000)).toISOString();
     });
-    const files = authFiles.map((file) => listingEntry(file, observedAt));
+    const isV8 = path === '/v8/management/credentials';
+    const files = authFiles.map((file) => {
+      const entry = listingEntry(file, observedAt);
+      if (!isV8) {
+        delete entry.organization_type;
+        delete entry.rate_limit_tier;
+        delete entry.refresh_error;
+      }
+      return entry;
+    });
     // A file the core deleted is listed from memory once more, until its watcher catches up.
     for (let index = authFiles.length - 1; index >= 0; index -= 1) {
       if (authFiles[index]?.lingering) authFiles.splice(index, 1);
@@ -744,7 +768,12 @@ function managementRequest(request: ManagementRequest): unknown {
     return { 'oauth-excluded-models': { ...providerExclusions } };
   }
   // As in Rust: a credential file holds the account's tokens, so the window can't fetch one.
-  if (path.replace(/\/+/g, '/').replace(/^\/|\/$/g, '').toLowerCase() === 'auth-files/download') {
+  const normalizedPath = path.replace(/\/+/g, '/').replace(/^\/|\/$/g, '').toLowerCase();
+  if (
+    normalizedPath === 'auth-files/download'
+    || normalizedPath === 'v8/management/credentials/download'
+    || normalizedPath === 'credentials/download'
+  ) {
     throw { kind: 'failed', message: 'Credential files stay in Arbor and can’t be read from the window' };
   }
   if (path === '/api-call') return apiCall(body);

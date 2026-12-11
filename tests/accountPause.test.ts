@@ -27,7 +27,7 @@ beforeEach(() => {
         listing = listing.map((file) => (file.name === name ? { ...file, disabled } : file));
         return { ok: true };
       }
-      if (request.path === '/auth-files') return coreReply({ files: listing });
+      if (request.path === '/v8/management/credentials' || request.path === '/auth-files') return coreReply({ files: listing });
       // Limit checks get nowhere here; which accounts they were for is what counts.
       throw 'offline';
     },
@@ -57,7 +57,7 @@ describe('pausing and resuming an account', () => {
     await pauseAccount(work);
     expect(requests).toEqual([
       { method: 'PATCH', path: '/auth-files/status', body: { name: 'work.json', disabled: true } },
-      { method: 'GET', path: '/auth-files', body: undefined },
+      { method: 'GET', path: '/v8/management/credentials', body: undefined },
     ]);
     expect(getAccountsSnapshot().files.map((file) => file.name)).toEqual(['home.json']);
     expect(getAccountsSnapshot().disabled.map((file) => file.name)).toEqual(['work.json']);
@@ -71,7 +71,7 @@ describe('pausing and resuming an account', () => {
     await resumeAccount(quotaKey(work), work);
     expect(requests.slice(0, 2)).toEqual([
       { method: 'PATCH', path: '/auth-files/status', body: { name: 'work.json', disabled: false } },
-      { method: 'GET', path: '/auth-files', body: undefined },
+      { method: 'GET', path: '/v8/management/credentials', body: undefined },
     ]);
     expect(getAccountsSnapshot().files.map((file) => file.name).sort()).toEqual(['home.json', 'work.json']);
     expect(getAccountsSnapshot().disabled).toEqual([]);

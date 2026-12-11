@@ -754,9 +754,28 @@ const passiveClaudeWindowMs = (windowKey: string): number =>
   windowKey === '5h' ? FIVE_HOUR_SECONDS * 1000 : WEEK_SECONDS * 1000;
 
 /**
+ * Reads Claude plan metadata the core captured from Anthropic's OAuth token/profile responses
+ * (`organization_type` and `rate_limit_tier` on `/v8/management/credentials`, core 8.1+).
+ */
+export function passiveClaudePlan(file: AuthFile): string | undefined {
+  if (providerForFile(file) !== 'claude') return undefined;
+  const orgType = readString(file, 'organization_type', 'organizationType').toLowerCase();
+  const tier = readString(file, 'rate_limit_tier', 'rateLimitTier').toLowerCase();
+  if (orgType === 'claude_max' || tier.includes('claude_max')) {
+    const multiplier = /(\d+)\s*x\b/i.exec(tier);
+    return multiplier ? `Max ${multiplier[1]}x` : 'Max';
+  }
+  if (orgType === 'claude_pro' || tier.includes('claude_pro')) return 'Pro';
+  if (orgType === 'claude_team') return 'Team';
+  if (orgType === 'claude_enterprise') return 'Enterprise';
+  if (orgType === 'claude_free') return 'Free';
+  return undefined;
+}
+
+/**
  * Reads passive Claude rate-limit headers the core captured from normal inference responses
- * (`file.quota` and `file.model_quotas` on `/v0/management/auth-files`). Lets Arbor keep active
- * accounts' 5-hour and 7-day bars live without polling `/api/oauth/usage`.
+ * (`file.quota` and `file.model_quotas` on `/v8/management/credentials` or `/v0/management/auth-files`).
+ * Lets Arbor keep active accounts' 5-hour and 7-day bars live without polling `/api/oauth/usage`.
  */
 export function passiveClaudeQuota(file: AuthFile): { observedAtMs: number; rows: QuotaRow[] } | null {
   if (providerForFile(file) !== 'claude') return null;
@@ -1552,7 +1571,7 @@ async function loadQuotaSnapshot(file: AuthFile, options: { force?: boolean } = 
     ]);
     const bankedReset = claudeReply?.bankedReset ?? null;
     const bankedResetError = claudeReply?.bankedResetError;
-    const detectedPlan = claudeAccount?.plan ?? antigravityPlan;
+    const detectedPlan = claudeAccount?.plan ?? passiveClaudePlan(file) ?? antigravityPlan;
     const rows = quotaRowsFor(provider, payload);
     if (rows.length === 0) {
       return {
@@ -1606,7 +1625,7 @@ async function loadQuotaSnapshot(file: AuthFile, options: { force?: boolean } = 
     };
   } catch (error) {
     const errorKind = quotaErrorKindFor(error);
-    const plan = (await claudeAccountPromise)?.plan;
+    const plan = (await claudeAccountPromise)?.plan ?? passiveClaudePlan(file);
     if (provider === 'claude' && (errorKind === 'auth' || onFreePlan('claude', plan))) {
       claudeAccountCache.delete(key);
     }
