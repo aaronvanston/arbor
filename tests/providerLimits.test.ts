@@ -146,14 +146,21 @@ describe('limit notifications', () => {
     expect(notificationKind('success', 'muted')).toBeNull();
   });
 
-  test('keeps the pace from easing while held-over limits hold, but not from rising', () => {
-    // Leaving the stale account out would read as back on track: the held-over limits still show it critical.
+  test('keeps the pace bounded by held-over limits while they hold, in both directions', () => {
+    // Leaving a depleted stale account out would read as back on track: the held-over limits still show it critical.
     expect(paceStep('error', 'error', 'success', 'error')).toEqual({ saved: 'error', kind: null });
     expect(paceStep('warning', 'warning', 'success', 'warning')).toEqual({ saved: 'warning', kind: null });
     expect(paceStep('error', 'error', 'warning', 'error')).toEqual({ saved: 'error', kind: null });
-    // The accounts still read can make it worse, and without held-over limits it moves freely.
-    expect(paceStep('success', 'success', 'error', 'success')).toEqual({ saved: 'error', kind: 'error' });
-    expect(paceStep('warning', 'warning', 'error', 'warning')).toEqual({ saved: 'error', kind: 'error' });
+    // Leaving a healthy stale account out (e.g. transient 429) would make depleted siblings read as critical:
+    // the held-over limits keep it from false-alarming until the hold expires or the held pool itself worsens.
+    expect(paceStep('success', 'success', 'error', 'success')).toEqual({ saved: 'success', kind: null });
+    expect(paceStep('warning', 'warning', 'error', 'warning')).toEqual({ saved: 'warning', kind: null });
+    // When fresh accounts burn down enough to move the held pool itself, notify at the held severity.
+    expect(paceStep('success', 'success', 'error', 'warning')).toEqual({ saved: 'warning', kind: 'warning' });
+    expect(paceStep('warning', 'warning', 'error', 'error')).toEqual({ saved: 'error', kind: 'error' });
+    // Without held-over limits (or with an uninformative muted hold), fresh limits decide freely.
+    expect(paceStep('success', 'success', 'error', null)).toEqual({ saved: 'error', kind: 'error' });
+    expect(paceStep('success', 'success', 'error', 'muted')).toEqual({ saved: 'error', kind: 'error' });
     expect(paceStep(undefined, undefined, 'success', 'error')).toEqual({ saved: 'success', kind: null });
     expect(paceStep('error', 'error', 'success', null)).toEqual({ saved: 'success', kind: 'recovered' });
     expect(paceStep('error', 'error', 'error', null)).toEqual({ saved: 'error', kind: null });

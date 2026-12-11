@@ -1,5 +1,5 @@
 import { describe, expect, it, spyOn } from 'bun:test';
-import { refreshAccountQuotas } from '../src/services/accountsStore';
+import { CLAUDE_MIN_AUTO_REFRESH_MS, refreshAccountQuotas } from '../src/services/accountsStore';
 import { managementApi } from '../src/services/managementApi';
 import {
   captureQuotaCacheGeneration,
@@ -199,6 +199,43 @@ describe('limits kept after a failed check', () => {
       expect(recovered.errorKind).toBeUndefined();
       expect(recovered.retryAfterMs).toBeUndefined();
       expect(recovered.rateLimitStreak).toBeUndefined();
+    } finally {
+      post.mockRestore();
+      pruneQuotaCache(new Set());
+    }
+  });
+
+  it('skips fresh Claude accounts on non-forced refreshes within the minimum window while still refreshing Codex and forced calls', async () => {
+    const claude = { name: 'claude-fresh.json', provider: 'claude', auth_index: 'cf1' };
+    const codex = { name: 'codex-fresh.json', provider: 'codex', auth_index: 'cx1' };
+    const now = 1_000_000;
+    updateQuotaCache({
+      [quotaKey(claude)]: { ...good, fetchedAt: now - 180_000 },
+      [quotaKey(codex)]: { ...good, fetchedAt: now - 180_000 },
+    });
+    const post = spyOn(managementApi, 'post').mockImplementation(async (_path, body) => {
+      const url = (body as { url?: string })?.url ?? '';
+      if (url.includes('chatgpt.com')) {
+        return { status_code: 200, body: { rate_limit: { primary_window: { used_percent: 10, limit_window_seconds: 18_000 } } } } as never;
+      }
+      return { status_code: 200, body: { five_hour: { utilization: 10 } } } as never;
+    });
+    try {
+      // At 3m old (< 4.5m), non-forced refresh queries Codex but skips fresh Claude.
+      await refreshAccountQuotas([claude, codex], { nowMs: now });
+      expect(post.mock.calls.some(([, b]) => String((b as { url?: string })?.url).includes('chatgpt.com'))).toBe(true);
+      expect(post.mock.calls.some(([, b]) => String((b as { url?: string })?.url).includes('anthropic.com'))).toBe(false);
+
+      // Forced refresh bypasses the Claude freshness window.
+      post.mockClear();
+      await refreshAccountQuotas([claude], { force: true, nowMs: now });
+      expect(post.mock.calls.some(([, b]) => String((b as { url?: string })?.url).includes('anthropic.com'))).toBe(true);
+
+      // Once older than CLAUDE_MIN_AUTO_REFRESH_MS, non-forced refresh queries Claude again.
+      post.mockClear();
+      updateQuotaCache({ [quotaKey(claude)]: { ...good, fetchedAt: now - CLAUDE_MIN_AUTO_REFRESH_MS } });
+      await refreshAccountQuotas([claude], { nowMs: now });
+      expect(post.mock.calls.some(([, b]) => String((b as { url?: string })?.url).includes('anthropic.com'))).toBe(true);
     } finally {
       post.mockRestore();
       pruneQuotaCache(new Set());

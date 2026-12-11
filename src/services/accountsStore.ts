@@ -45,6 +45,12 @@ const listeners = new Set<() => void>();
 const REFRESH_CONCURRENCY = 4;
 /** Claude's /api/oauth/usage rate-limits tight bursts from one IP, so keep fewer Claude accounts in flight at once. */
 const CLAUDE_REFRESH_CONCURRENCY = 2;
+/**
+ * Minimum age before a non-forced refresh re-queries a Claude account with a fresh reading.
+ * Keeps rapid external CLI loops from re-hitting Anthropic every couple of minutes while still
+ * honoring Arbor's shortest 5-minute scheduled refresh interval and explicit manual/`--force` refreshes.
+ */
+export const CLAUDE_MIN_AUTO_REFRESH_MS = 4 * 60_000 + 30_000;
 
 const emit = (next: Partial<AccountsState>) => {
   state = { ...state, ...next };
@@ -241,6 +247,15 @@ export async function refreshAccountQuotas(targets: AuthFile[], options: Refresh
     const cached = snapshot[quotaKey(file)];
     if (cached?.status === 'loading') return false;
     if (!force && isRateLimited(cached, nowMs)) return false;
+    if (
+      !force
+      && providerForFile(file) === 'claude'
+      && cached?.status === 'success'
+      && cached.fetchedAt !== undefined
+      && nowMs - cached.fetchedAt < CLAUDE_MIN_AUTO_REFRESH_MS
+    ) {
+      return false;
+    }
     return true;
   });
   if (!pending.length) return;

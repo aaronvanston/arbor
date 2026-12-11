@@ -99,10 +99,12 @@ type PaceNotice = ReturnType<typeof notificationKind>;
  * still read at the previous look and `next` their pace now. `held` is the pace with the limits held over from
  * before a failed check, while those still hold (see `staleHoldMs`), else null.
  *
- * Leaving out a held-over account can only make the pace look better, so while one holds the pace doesn't come
- * down past what the held-over limits show: no "back on track" from a failed check. A rise among the accounts
- * still read is measured from their own last pace rather than the held level, so a new run on another account
- * still notifies.
+ * Leaving out a held-over account can skew the remaining pool either way: dropping a depleted account makes the rest
+ * look healthier ("back on track" from a failed check), while dropping a healthy account makes the rest look critical
+ * ("0% left · 1 of 5 reporting" from a transient 429). While held-over limits hold, the pool's pace stays bounded by
+ * `held`: it neither eases below `held` nor escalates above it, though a genuine rise in `held` itself still notifies.
+ * A rise among the accounts still read below or at `held` is measured from their own last pace, so a new run on
+ * another account still notifies.
  *
  * `regrouped` is set when the accounts counted changed since the last look: one turned off or on, by hand or at a cap,
  * signed in or removed. The pooled pace then moves because of who's counted, not how fast limits run down, so it
@@ -117,10 +119,17 @@ export function paceStep(
 ): { saved: PaceTone | undefined; kind: PaceNotice } {
   if (next === 'muted') return { saved, kind: null };
   if (saved === undefined || regrouped) return { saved: next, kind: null };
-  const rose = held !== null && lastFresh !== undefined && severity[next] > severity[lastFresh] ? notificationKind(lastFresh, next) : null;
-  if (severity[next] > severity[saved]) return { saved: next, kind: notificationKind(saved, next) };
-  if (next === saved || (held !== null && severity[next] < severity[held])) return { saved, kind: rose };
-  return { saved: next, kind: notificationKind(saved, next) };
+  const hold = held && held !== 'muted' ? held : null;
+  const effective = hold !== null && severity[next] > severity[hold] ? hold : next;
+  const rose = hold !== null
+    && severity[next] <= severity[hold]
+    && lastFresh !== undefined
+    && severity[next] > severity[lastFresh]
+    ? notificationKind(lastFresh, next)
+    : null;
+  if (severity[effective] > severity[saved]) return { saved: effective, kind: notificationKind(saved, effective) };
+  if (effective === saved || (hold !== null && severity[effective] < severity[hold])) return { saved, kind: rose };
+  return { saved: effective, kind: notificationKind(saved, effective) };
 }
 
 /**
