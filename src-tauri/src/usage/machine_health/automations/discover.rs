@@ -115,7 +115,7 @@ pub(super) async fn scan_machine(app: &tauri::AppHandle, machine: Machine) {
         entry.scanning = true;
     }
     runner::emit(app);
-    let off = run_usage_task(|| store::apps_off(&open_usage_database()?)).await.unwrap_or_default();
+    let off = run_usage_task(|| store::apps_off(&*open_usage_database()?)).await.unwrap_or_default();
     let result = scan(&machine, &off).await;
     if let Ok(mut found) = FOUND.lock() {
         found.insert(name, result);

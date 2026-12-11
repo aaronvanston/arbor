@@ -441,7 +441,7 @@ fn write_files(pools_saved: &[MachinePool], resolved: &BTreeMap<String, MemberSs
 
 /// Reads the pools and their members' SSH, and brings Arbor's files up to date.
 async fn current(app: &tauri::AppHandle) -> Result<(Vec<MachinePool>, BTreeMap<String, MemberSsh>), String> {
-    let pools_saved = run_usage_task(|| pools::read_pools(&open_usage_database()?)).await?;
+    let pools_saved = run_usage_task(|| pools::read_pools(&*open_usage_database()?)).await?;
     let hosts = member_hosts(&app.state::<MachineHealthState>().lock(), &pools_saved);
     let resolved = resolve_members(hosts).await;
     write_files(&pools_saved, &resolved)?;
@@ -530,7 +530,7 @@ async fn load_pins() -> Result<(), String> {
     if lock_pins().loaded {
         return Ok(());
     }
-    let saved = run_usage_task(|| read_pins(&open_usage_database()?)).await?;
+    let saved = run_usage_task(|| read_pins(&*open_usage_database()?)).await?;
     let mut pins = lock_pins();
     if !pins.loaded {
         for (key, pin) in saved {
@@ -651,7 +651,7 @@ pub(crate) async fn open_connection(app: &tauri::AppHandle, pool: &str, name: &s
     let hold = PinHold { key: key.clone(), app: app.clone() };
     if let Some(pin) = picked {
         // The connection goes ahead either way; only the pin would be forgotten when Arbor restarts.
-        if let Err(error) = run_usage_task(move || save_pin(&open_usage_database()?, &key, &pin)).await {
+        if let Err(error) = run_usage_task(move || save_pin(&*open_usage_database()?, &key, &pin)).await {
             eprintln!("Arbor couldn't save which machine a pool's SSH host name is pinned to: {error}");
         }
     }

@@ -254,7 +254,7 @@ pub(crate) async fn rename_limit_history_accounts(renames: Vec<LimitAccountRenam
     }
     run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        rename_accounts(&mut open_usage_database()?, &renames)
+        rename_accounts(&mut *open_usage_database()?, &renames)
     })
     .await
 }

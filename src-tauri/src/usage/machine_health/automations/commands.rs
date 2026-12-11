@@ -211,7 +211,7 @@ async fn current_list(app: &tauri::AppHandle) -> Result<AutomationList, String> 
 
 async fn arbor_record(id: &str) -> Result<Record, String> {
     let id = id.to_string();
-    run_usage_task(move || store::record(&open_usage_database()?, &id)).await?.ok_or_else(|| "Arbor has no automation with that id".to_string())
+    run_usage_task(move || store::record(&*open_usage_database()?, &id)).await?.ok_or_else(|| "Arbor has no automation with that id".to_string())
 }
 
 fn found_or_error(id: &str) -> Result<Found, String> {
@@ -348,7 +348,7 @@ pub(crate) async fn get_automation(id: String) -> Result<Automation, String> {
         return Ok(Automation { summary, ..arbor_automation(&record, None) });
     }
     let found = found_or_error(&id)?;
-    run_usage_task(move || Ok(with_project(&open_usage_database()?, found)?.automation)).await
+    run_usage_task(move || Ok(with_project(&*open_usage_database()?, found)?.automation)).await
 }
 
 /// An automation's runs, or every automation's, newest first: Arbor's own, and the recent runs of a schedule someone
@@ -359,7 +359,7 @@ pub(crate) async fn list_automation_runs(app: tauri::AppHandle, id: Option<Strin
     if let Some(item) = id.as_deref().and_then(discover::find).filter(|item| item.automation.summary.source == AutomationSource::Ultradian) {
         return udian::own_runs(&app, &item, limit).await;
     }
-    run_usage_task(move || Ok(store::runs(&open_usage_database()?, id.as_deref(), limit)?.into_iter().map(|stored| stored.run).collect())).await
+    run_usage_task(move || Ok(store::runs(&*open_usage_database()?, id.as_deref(), limit)?.into_iter().map(|stored| stored.run).collect())).await
 }
 
 #[tauri::command]
@@ -497,7 +497,7 @@ pub(crate) async fn cancel_automation_run(app: tauri::AppHandle, run_id: String)
         runner::cancel(&app, &run_id).await?;
     }
     let id = run_id.clone();
-    run_usage_task(move || store::run(&open_usage_database()?, &id)).await?.map(|stored| stored.run).ok_or_else(|| "Arbor has no run with that id".to_string())
+    run_usage_task(move || store::run(&*open_usage_database()?, &id)).await?.map(|stored| stored.run).ok_or_else(|| "Arbor has no run with that id".to_string())
 }
 
 // ── Opening a run in Terminal ────────────────────────────────────────────────────────────────────────────────────
@@ -557,7 +557,7 @@ pub(crate) async fn open_automation_run_in_terminal(app: tauri::AppHandle, autom
         let record = arbor_record(&automation_id).await?;
         let stored = run_usage_task({
             let run_id = run_id.clone();
-            move || store::run(&open_usage_database()?, &run_id)
+            move || store::run(&*open_usage_database()?, &run_id)
         })
         .await?
         .filter(|stored| stored.run.automation_id == automation_id)
@@ -672,7 +672,7 @@ pub(crate) async fn copy_automation_into_arbor(app: tauri::AppHandle, id: String
     }
     // A copy works where the original did, so the project Arbor can tell comes along.
     let lookup = item.clone();
-    let record = run_usage_task(move || save_record(copied_input(&with_project(&open_usage_database()?, lookup)?.automation)?)).await?;
+    let record = run_usage_task(move || save_record(copied_input(&with_project(&*open_usage_database()?, lookup)?.automation)?)).await?;
     if pause_original && item.automation.summary.enabled && item.automation.summary.abilities.pause {
         discover::set_enabled(&app, &item, false).await?;
     }
@@ -772,7 +772,7 @@ pub(crate) async fn set_automation_draft_model(app: tauri::AppHandle, model: Str
 /// delete it. A key already there is kept.
 #[tauri::command]
 pub(crate) async fn add_automations_key(app: tauri::AppHandle) -> Result<AutomationList, String> {
-    let fingerprint = run_usage_task(|| store::setting(&open_usage_database()?, proxy::KEY_SETTING)).await?;
+    let fingerprint = run_usage_task(|| store::setting(&*open_usage_database()?, proxy::KEY_SETTING)).await?;
     if !proxy::has_key(&app, fingerprint.as_deref()) {
         let key = proxy::new_key()?;
         crate::core_config::add_core_api_key(app.state::<crate::GuiConfigState>(), key.clone(), proxy::KEY_NAME.into())?;

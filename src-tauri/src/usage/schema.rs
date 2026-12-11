@@ -45,6 +45,7 @@ const STEPS: &[Step] = &[
     Step { version: 22, name: "run repos", apply: run_repos },
     Step { version: 23, name: "session titles", apply: session_titles_cleared },
     Step { version: 24, name: "limit history resets", apply: limit_history_resets },
+    Step { version: 25, name: "session activity", apply: session_activity },
 ];
 
 /// The version of a database that has had every step.
@@ -1293,6 +1294,83 @@ fn limit_history_resets(connection: &mut Connection, _: &Path) -> Result<(), Str
     add_missing_columns(connection, "usage_limit_samples", &[("reset_used", "TEXT")])
 }
 
+/// Each session's latest event timestamp, and latest root-thread event timestamp, kept in sync
+/// as events arrive so periodic scans (transcripts, skills, MCP, compaction learning) only look at
+/// recently active sessions instead of scanning the entire usage history.
+fn session_activity(connection: &mut Connection, _: &Path) -> Result<(), String> {
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("Failed to start session activity migration: {error}"))?;
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS usage_session_activity (
+                session_id TEXT PRIMARY KEY NOT NULL,
+                last_ms INTEGER NOT NULL,
+                root_last_ms INTEGER
+            ) WITHOUT ROWID;
+            CREATE INDEX IF NOT EXISTS idx_usage_session_activity_last_ms
+                ON usage_session_activity(last_ms DESC);
+            CREATE INDEX IF NOT EXISTS idx_usage_session_activity_root_last_ms
+                ON usage_session_activity(root_last_ms DESC)
+                WHERE root_last_ms IS NOT NULL;
+            CREATE TRIGGER IF NOT EXISTS trg_usage_events_session_activity
+            AFTER INSERT ON usage_events
+            WHEN NEW.session_id IS NOT NULL AND NEW.session_id <> ''
+            BEGIN
+                INSERT INTO usage_session_activity (session_id, last_ms, root_last_ms)
+                VALUES (
+                    NEW.session_id,
+                    NEW.timestamp_ms,
+                    CASE WHEN NEW.parent_session_id IS NULL OR NEW.parent_session_id = '' THEN NEW.timestamp_ms END
+                )
+                ON CONFLICT(session_id) DO UPDATE SET
+                    last_ms = MAX(usage_session_activity.last_ms, excluded.last_ms),
+                    root_last_ms = CASE
+                        WHEN usage_session_activity.root_last_ms IS NULL THEN excluded.root_last_ms
+                        WHEN excluded.root_last_ms IS NULL THEN usage_session_activity.root_last_ms
+                        ELSE MAX(usage_session_activity.root_last_ms, excluded.root_last_ms)
+                    END;
+            END;",
+        )
+        .map_err(|error| format!("Failed to prepare session activity table: {error}"))?;
+    backfill_session_activity(&transaction)?;
+    transaction
+        .commit()
+        .map_err(|error| format!("Failed to commit session activity migration: {error}"))
+}
+
+/// Rebuilds `usage_session_activity` from `usage_events`, for paths that delete events in bulk.
+pub(super) fn rebuild_session_activity(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute("DELETE FROM usage_session_activity", [])
+        .map_err(|error| format!("Failed to clear session activity table: {error}"))?;
+    backfill_session_activity(connection)
+}
+
+fn backfill_session_activity(connection: &Connection) -> Result<(), String> {
+    connection
+        .execute(
+            "INSERT INTO usage_session_activity (session_id, last_ms, root_last_ms)
+             SELECT
+                 session_id,
+                 MAX(timestamp_ms),
+                 MAX(CASE WHEN parent_session_id IS NULL OR parent_session_id = '' THEN timestamp_ms END)
+             FROM usage_events
+             WHERE session_id IS NOT NULL AND session_id <> ''
+             GROUP BY session_id
+             ON CONFLICT(session_id) DO UPDATE SET
+                 last_ms = MAX(usage_session_activity.last_ms, excluded.last_ms),
+                 root_last_ms = CASE
+                     WHEN usage_session_activity.root_last_ms IS NULL THEN excluded.root_last_ms
+                     WHEN excluded.root_last_ms IS NULL THEN usage_session_activity.root_last_ms
+                     ELSE MAX(usage_session_activity.root_last_ms, excluded.root_last_ms)
+                 END",
+            [],
+        )
+        .map(|_| ())
+        .map_err(|error| format!("Failed to backfill session activity table: {error}"))
+}
+
 // ---------------------------------------------------------------------------
 // For tests
 // ---------------------------------------------------------------------------
@@ -1566,5 +1644,35 @@ mod tests {
         let error = migrate(&mut connection, Path::new("")).unwrap_err();
         assert!(error.contains("usage records") && error.contains("Unrecognized"), "{error}");
         assert_eq!(version(&connection), 0);
+    }
+
+    #[test]
+    fn session_activity_tracks_root_and_subagent_events_and_backfills_idempotently() {
+        let mut connection = test_database();
+        insert_request(&connection, "timestamp_ms, session_id", params![100_i64, "root-1"]);
+        insert_request(&connection, "timestamp_ms, session_id, parent_session_id", params![200_i64, "root-1", "p-1"]);
+        insert_request(&connection, "timestamp_ms, session_id, parent_session_id", params![300_i64, "sub-only", "root-1"]);
+        insert_request(&connection, "timestamp_ms, session_id", params![400_i64, ""]);
+
+        let read_all = |connection: &Connection| {
+            connection
+                .prepare("SELECT session_id, last_ms, root_last_ms FROM usage_session_activity ORDER BY session_id")
+                .unwrap()
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<i64>>(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let expected = vec![
+            ("root-1".to_string(), 200, Some(100)),
+            ("sub-only".to_string(), 300, None),
+        ];
+        assert_eq!(read_all(&connection), expected);
+
+        // Re-running step 25 produces the exact same activity rows.
+        let step = STEPS.iter().find(|step| step.name == "session activity").unwrap();
+        connection.pragma_update(None, "user_version", step.version - 1).unwrap();
+        migrate(&mut connection, Path::new("")).unwrap();
+        assert_eq!(read_all(&connection), expected);
     }
 }

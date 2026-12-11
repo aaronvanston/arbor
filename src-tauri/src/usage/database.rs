@@ -2,6 +2,7 @@
 //! import of the old JSON files, repairing cached records, and each connection's settings.
 
 use super::*;
+use std::ops::{Deref, DerefMut};
 
 pub(super) const USAGE_DIR_NAME: &str = "usage-records";
 pub(super) const USAGE_DATABASE_FILE: &str = "usage.db";
@@ -11,8 +12,16 @@ pub(super) const LEGACY_USAGE_INBOX_DIR: &str = "inbox";
 pub(super) const LEGACY_JSON_MIGRATION_KEY: &str = "legacy_json_v1";
 pub(super) const USAGE_SCHEMA_VERSION: u8 = 1;
 pub(super) const SQLITE_BUSY_TIMEOUT_SECONDS: u64 = 5;
-/// SQLite's own ceiling for a mapping; the part of a bigger file past it is read as usual.
-pub(super) const USAGE_DATABASE_MMAP_BYTES: i64 = 0x7fff_0000;
+/// Keep usage.db unmapped so large scans never fault hundreds of megabytes of file-backed pages
+/// into process RSS; pooled connections keep SQLite's bounded page cache warm across queries.
+pub(super) const USAGE_DATABASE_MMAP_BYTES: i64 = 0;
+/// Per-connection SQLite page cache ceiling (32 MiB, allocated lazily as pages are read).
+const USAGE_DATABASE_CACHE_KIB: i64 = -32_768;
+/// Idle pooled connections kept warm per database root: enough for steady concurrent reads plus
+/// the collector while capping total page-cache memory at ~16 MiB.
+const USAGE_POOL_MAX_IDLE: usize = 2;
+/// Maximum distinct roots retained in the pool (production only ever uses one; tests use temp dirs).
+const USAGE_POOL_MAX_ROOTS: usize = 4;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct LegacyUsageHourFile {
@@ -190,6 +199,9 @@ pub(super) fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairRe
             [],
         )
         .map_err(|error| format!("Failed to delete historical unknown records: {error}"))?;
+    if deleted > 0 {
+        schema::rebuild_session_activity(&transaction)?;
+    }
     transaction
         .commit()
         .map_err(|error| format!("Failed to commit Claude usage history migration: {error}"))?;
@@ -201,8 +213,103 @@ pub(super) fn repair_usage_cache_records_at(root: &Path) -> Result<UsageRepairRe
     })
 }
 
-pub(super) fn open_usage_database() -> Result<Connection, String> {
-    open_usage_database_at(&usage_root_dir()?)
+/// A pooled handle to usage.db that returns its SQLite connection on drop so reads and collector
+/// writes reuse warm page caches without reopening, re-applying PRAGMAs, or remapping the file.
+pub(super) struct UsageConnection {
+    root: PathBuf,
+    connection: Option<Connection>,
+}
+
+impl Deref for UsageConnection {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.connection.as_ref().expect("usage connection already dropped")
+    }
+}
+
+impl DerefMut for UsageConnection {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.connection.as_mut().expect("usage connection already dropped")
+    }
+}
+
+impl std::borrow::Borrow<Connection> for UsageConnection {
+    fn borrow(&self) -> &Connection {
+        self
+    }
+}
+
+impl std::borrow::BorrowMut<Connection> for UsageConnection {
+    fn borrow_mut(&mut self) -> &mut Connection {
+        self
+    }
+}
+
+impl Drop for UsageConnection {
+    fn drop(&mut self) {
+        let Some(connection) = self.connection.take() else {
+            return;
+        };
+        if !connection.is_autocommit() || !self.root.join(USAGE_DATABASE_FILE).exists() {
+            return;
+        }
+        let mut pool = USAGE_CONNECTION_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if pool.len() >= USAGE_POOL_MAX_ROOTS && !pool.contains_key(&self.root) {
+            pool.retain(|path, _| path.join(USAGE_DATABASE_FILE).exists());
+            if pool.len() >= USAGE_POOL_MAX_ROOTS {
+                if let Some(evict) = pool.keys().next().cloned() {
+                    pool.remove(&evict);
+                }
+            }
+        }
+        let entry = pool.entry(self.root.clone()).or_default();
+        if entry.len() < USAGE_POOL_MAX_IDLE {
+            entry.push(connection);
+        }
+    }
+}
+
+static USAGE_CONNECTION_POOL: LazyLock<Mutex<HashMap<PathBuf, Vec<Connection>>>> =
+    LazyLock::new(Default::default);
+
+/// Closes idle pooled connections for `root` (or every root when `None`) before exclusive
+/// operations such as VACUUM and WAL truncation.
+pub(super) fn drain_usage_pool(root: Option<&Path>) {
+    let dropped: Vec<Connection> = {
+        let mut pool = USAGE_CONNECTION_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        match root {
+            Some(root) => pool.remove(root).unwrap_or_default(),
+            None => pool.drain().flat_map(|(_, connections)| connections).collect(),
+        }
+    };
+    drop(dropped);
+}
+
+pub(super) fn open_usage_database() -> Result<UsageConnection, String> {
+    open_pooled_usage_database_at(&usage_root_dir()?)
+}
+
+pub(super) fn open_pooled_usage_database_at(root: &Path) -> Result<UsageConnection, String> {
+    prepare_usage_storage(root)?;
+    let cached = {
+        let mut pool = USAGE_CONNECTION_POOL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        pool.get_mut(root).and_then(Vec::pop)
+    };
+    let connection = match cached {
+        Some(connection) => connection,
+        None => connect_usage_database(root)?,
+    };
+    Ok(UsageConnection {
+        root: root.to_path_buf(),
+        connection: Some(connection),
+    })
 }
 
 /// The usage.db folders set up this launch.
@@ -242,9 +349,11 @@ pub(super) fn connect_usage_database(root: &Path) -> Result<Connection, String> 
     connection
         .pragma_update(None, "synchronous", "NORMAL")
         .map_err(|error| format!("Failed to set SQLite synchronous mode: {error}"))?;
-    // Each read opens its own connection, so SQLite's page cache starts empty
-    // every time. Mapped, the file is read straight from the system's cache,
-    // which stays warm between reads. Sorting and grouping stay in memory too.
+    // Bound both mmap and per-connection page cache so pooled connections stay warm without
+    // mapping gigabytes into process RSS during large scans.
+    connection
+        .pragma_update(None, "cache_size", USAGE_DATABASE_CACHE_KIB)
+        .map_err(|error| format!("Failed to set SQLite page cache size: {error}"))?;
     connection
         .pragma_update(None, "mmap_size", USAGE_DATABASE_MMAP_BYTES)
         .map_err(|error| format!("Failed to map the SQLite usage history database: {error}"))?;

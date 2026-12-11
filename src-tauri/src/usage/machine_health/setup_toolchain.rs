@@ -1075,7 +1075,7 @@ pub(crate) async fn scan_toolchain(
     let _ = app.emit(SETUP_TOOLCHAIN_UPDATED_EVENT, Local::now().timestamp_millis());
     let result = async {
         let name = machine.clone();
-        let checkouts = run_usage_task(move || load_checkouts(&open_usage_database()?, &name)).await?;
+        let checkouts = run_usage_task(move || load_checkouts(&*open_usage_database()?, &name)).await?;
         let paths = format!("{AGENT_ENV}{SYSTEM_PATHS}");
         let stdout = run_checked(&target, MachineOp::ToolchainScan, &scan_script(&paths, &checkouts.repos), SCAN_TIMEOUT).await?;
         let mut scanned = parse_scan(&stdout, &checkouts.used);

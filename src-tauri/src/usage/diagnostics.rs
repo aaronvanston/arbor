@@ -35,7 +35,7 @@ const PROBLEMS_PER_OPERATION: usize = 100;
 /// Calls waiting to be saved. Past this the oldest are dropped, so memory stays flat while
 /// usage.db can't be written.
 const MAX_PENDING: usize = 1_000;
-const FLUSH_DELAY: Duration = Duration::from_secs(2);
+const FLUSH_DELAY: Duration = Duration::from_secs(15);
 /// A script on a machine is slow past this.
 const MACHINE_SLOW_MS: u64 = 10_000;
 /// Scans that walk a machine's disks or ask its tools, and changes that write several files.
@@ -447,13 +447,18 @@ impl Queue {
     }
 
     /// Saves the calls waiting. usage.db is opened only when there are some.
-    fn save(&self, open: impl FnOnce() -> Result<Connection, String>, now_ms: i64) -> Result<(), String> {
+    fn save<C: std::borrow::BorrowMut<Connection>>(
+        &self,
+        open: impl FnOnce() -> Result<C, String>,
+        now_ms: i64,
+    ) -> Result<(), String> {
         let _saving = self.lock_saving();
         let calls = self.take();
         if calls.is_empty() {
             return Ok(());
         }
-        write_calls(&mut open()?, &calls, now_ms)
+        let mut connection = open()?;
+        write_calls(connection.borrow_mut(), &calls, now_ms)
     }
 
     /// The calls shown, newest first, those still waiting included, and when they were last cleared.
@@ -519,7 +524,7 @@ fn schedule_flush() {
         }
         let saved = run_usage_task(move || {
             let _write_guard = lock_usage_writes();
-            QUEUE.save(|| open_usage_database_at(&root), now_ms())
+            QUEUE.save(|| open_pooled_usage_database_at(&root), now_ms())
         })
         .await;
         if let Err(error) = saved {
@@ -851,7 +856,7 @@ pub(crate) async fn get_call_diagnostics() -> Result<CallDiagnostics, String> {
 pub(crate) async fn clear_call_diagnostics(machine: Option<String>) -> Result<ClearedCalls, String> {
     run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        QUEUE.clear(&mut open_usage_database()?, now_ms(), machine.as_deref())
+        QUEUE.clear(&mut *open_usage_database()?, now_ms(), machine.as_deref())
     })
     .await
 }
@@ -864,7 +869,7 @@ pub(crate) async fn undo_clear_call_diagnostics(
 ) -> Result<(), String> {
     run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        undo_clear(&mut open_usage_database()?, cleared_at_ms, previous_cleared_at_ms, machine.as_deref())
+        undo_clear(&mut *open_usage_database()?, cleared_at_ms, previous_cleared_at_ms, machine.as_deref())
     })
     .await
 }

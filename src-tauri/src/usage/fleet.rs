@@ -54,7 +54,7 @@ pub(crate) async fn get_fleet_sources(
     let waits = attention::pending_waits(&state);
     let t3 = t3_threads::snapshot(&state);
     let now_ms = Local::now().timestamp_millis();
-    run_usage_task(move || fleet_sources(&open_usage_database()?, &config, waits, t3, now_ms)).await
+    run_usage_task(move || fleet_sources(&*open_usage_database()?, &config, waits, t3, now_ms)).await
 }
 
 pub(super) fn fleet_sources(
@@ -115,7 +115,7 @@ pub(crate) async fn get_fleet_tray_counts(
     let pending = attention::pending_waits(&state);
     let counts = run_usage_task(move || {
         let mut waiting = t3;
-        waiting.extend(attention::pending_waiting_ids(&open_usage_database()?, pending, now_ms)?);
+        waiting.extend(attention::pending_waiting_ids(&*open_usage_database()?, pending, now_ms)?);
         Ok(FleetTrayCounts { waiting: waiting.len().min(u32::MAX as usize) as u32 })
     })
     .await?;

@@ -47,7 +47,7 @@ pub(crate) struct LimitTrendAccount {
 pub(crate) async fn get_limit_trend(provider: String, window: String, since_ms: i64) -> Result<Vec<LimitTrendAccount>, String> {
     run_usage_task(move || {
         let now_ms = Local::now().timestamp_millis();
-        load_limit_trend(&open_usage_database()?, &provider, &window, since_ms, now_ms)
+        load_limit_trend(&*open_usage_database()?, &provider, &window, since_ms, now_ms)
     })
     .await
 }

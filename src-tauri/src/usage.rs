@@ -103,7 +103,11 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    run_usage_task_with_slots(USAGE_QUERY_SLOT_COUNT, task).await
+    run_usage_task_with_slots(USAGE_QUERY_SLOT_COUNT, move || {
+        drain_usage_pool(None);
+        task()
+    })
+    .await
 }
 
 async fn run_usage_task_with_slots<T, F>(slots: u32, task: F) -> Result<T, String>
@@ -774,6 +778,9 @@ fn publish_record_changes(app: &tauri::AppHandle, changes: RecordChanges) {
     if changes.added == 0 && changes.removed == 0 && changes.rewritten == 0 {
         return;
     }
+    if changes.removed > 0 || changes.rewritten > 0 {
+        live::invalidate_learned_points();
+    }
     app.state::<UsageCollectorState>().adjust_total_records(changes);
     notify_usage_updated(app);
 }
@@ -954,7 +961,7 @@ pub(crate) async fn get_usage_overview(
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<UsageOverview, String> {
     let config = gui_config_state.snapshot()?;
-    run_usage_task(move || load_usage_overview_with_config(&open_usage_database()?, &query, &config)).await
+    run_usage_task(move || load_usage_overview_with_config(&*open_usage_database()?, &query, &config)).await
 }
 
 fn load_usage_overview(
@@ -1155,7 +1162,7 @@ pub(crate) async fn get_usage_analysis(
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<UsageAnalysis, String> {
     let config = gui_config_state.snapshot()?;
-    run_usage_task(move || load_usage_analysis(&open_usage_database()?, &query, &config)).await
+    run_usage_task(move || load_usage_analysis(&*open_usage_database()?, &query, &config)).await
 }
 
 fn load_usage_analysis(
@@ -1406,7 +1413,7 @@ pub(crate) async fn get_usage_events(
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<UsageEventPage, String> {
     let config = gui_config_state.snapshot()?;
-    run_usage_task(move || load_usage_events(&open_usage_database()?, &query, &config)).await
+    run_usage_task(move || load_usage_events(&*open_usage_database()?, &query, &config)).await
 }
 
 fn load_usage_events(
@@ -1575,7 +1582,7 @@ pub(crate) async fn get_heavy_sessions(
     let config = gui_config_state.snapshot()?;
     run_usage_task(move || {
         load_heavy_sessions(
-            &open_usage_database()?,
+            &*open_usage_database()?,
             start,
             min_tokens,
             &config,
@@ -1746,7 +1753,7 @@ pub(crate) async fn get_usage_session_timeline(
     let config = gui_config_state.snapshot()?;
     run_usage_task(move || {
         load_usage_session_timeline(
-            &open_usage_database()?,
+            &*open_usage_database()?,
             &session,
             &config,
             Local::now().timestamp_millis(),
@@ -4712,10 +4719,12 @@ mod tests {
             )
             .unwrap();
         // Recreate a database from before the migration. SQLite refuses to drop
-        // an indexed column, and those databases had no session indexes either.
+        // a column referenced by an index or trigger, and those databases had neither.
         connection
             .execute_batch(
-                "DROP INDEX idx_usage_events_session; DROP INDEX idx_usage_events_parent_session;",
+                "DROP TRIGGER IF EXISTS trg_usage_events_session_activity;
+                 DROP INDEX idx_usage_events_session;
+                 DROP INDEX idx_usage_events_parent_session;",
             )
             .unwrap();
         for (column, _) in USAGE_SESSION_COLUMNS {

@@ -916,12 +916,9 @@ pub(in crate::usage) fn load_skill_usage(connection: &Connection, since_ms: i64)
     let mut statement = connection
         .prepare(
             "SELECT transcript.machine, transcript.tool_usage, recent.last_ms
-             FROM (
-                 SELECT session_id, MAX(timestamp_ms) AS last_ms FROM usage_events
-                 WHERE timestamp_ms >= ?1 AND session_id <> ''
-                 GROUP BY session_id
-             ) recent
-             JOIN usage_session_transcripts transcript ON transcript.session_id = recent.session_id",
+             FROM usage_session_activity recent
+             JOIN usage_session_transcripts transcript ON transcript.session_id = recent.session_id
+             WHERE recent.last_ms >= ?1",
         )
         .map_err(|error| format!("Failed to prepare the skills query: {error}"))?;
     let rows = statement
@@ -955,7 +952,7 @@ pub(in crate::usage) fn load_skill_usage(connection: &Connection, since_ms: i64)
 #[tauri::command]
 pub(crate) async fn get_skill_usage(days: u32) -> Result<SkillUsageReport, String> {
     let since_ms = Local::now().timestamp_millis() - i64::from(days.clamp(1, 90)) * 86_400_000;
-    run_usage_task(move || load_skill_usage(&open_usage_database()?, since_ms)).await
+    run_usage_task(move || load_skill_usage(&*open_usage_database()?, since_ms)).await
 }
 
 /// The MCP server a tool is from, as the tool's name gives it: `mcp__github__create_issue` is
@@ -1022,12 +1019,9 @@ pub(in crate::usage) fn load_mcp_usage(connection: &Connection, since_ms: i64, p
     let mut statement = connection
         .prepare(
             "SELECT transcript.machine, transcript.tool_usage, recent.last_ms
-             FROM (
-                 SELECT session_id, MAX(timestamp_ms) AS last_ms FROM usage_events
-                 WHERE timestamp_ms >= ?1 AND session_id <> ''
-                 GROUP BY session_id
-             ) recent
-             JOIN usage_session_transcripts transcript ON transcript.session_id = recent.session_id",
+             FROM usage_session_activity recent
+             JOIN usage_session_transcripts transcript ON transcript.session_id = recent.session_id
+             WHERE recent.last_ms >= ?1",
         )
         .map_err(|error| format!("Failed to prepare the MCP servers query: {error}"))?;
     let rows = statement
@@ -1079,7 +1073,7 @@ pub(in crate::usage) fn load_mcp_usage(connection: &Connection, since_ms: i64, p
 #[tauri::command]
 pub(crate) async fn get_mcp_usage(days: u32, plugins: Vec<String>) -> Result<McpUsageReport, String> {
     let since_ms = Local::now().timestamp_millis() - i64::from(days.clamp(1, 90)) * 86_400_000;
-    run_usage_task(move || load_mcp_usage(&open_usage_database()?, since_ms, &plugins)).await
+    run_usage_task(move || load_mcp_usage(&*open_usage_database()?, since_ms, &plugins)).await
 }
 
 /// Where a session ran and what it was called, as the Sessions page shows it.
@@ -1328,21 +1322,18 @@ pub(in crate::usage) fn load_linked_transcripts(
 /// because it was renamed or removed, are looked for again. So are some whose
 /// tool calls, or the skills they used, haven't been counted, as if they'd never
 /// been read.
-fn wanted_sessions(connection: &Connection, machine: &str, scanned: &[String], now_ms: i64) -> Result<Vec<(String, u64)>, String> {
+pub(in crate::usage) fn wanted_sessions(connection: &Connection, machine: &str, scanned: &[String], now_ms: i64) -> Result<Vec<(String, u64)>, String> {
     let scanned_list = (0..scanned.len()).map(|index| format!("?{}", index + 4)).collect::<Vec<_>>().join(", ");
     let mut statement = connection
         .prepare(&format!(
             "SELECT recent.session_id, CASE WHEN transcript.machine = ?2 THEN transcript.file_size ELSE 0 END,
                  COALESCE(transcript.machine = ?2
                      AND (transcript.tool_usage IS NULL OR instr(transcript.tool_usage, '\"usedSkills\":') = 0), 0)
-             FROM (
-                 SELECT session_id, MAX(timestamp_ms) AS last_ms FROM usage_events
-                 WHERE timestamp_ms >= ?1 AND session_id <> '' AND (parent_session_id IS NULL OR parent_session_id = '')
-                 GROUP BY session_id
-             ) recent
+             FROM usage_session_activity recent
              LEFT JOIN usage_session_transcripts transcript ON transcript.session_id = recent.session_id
-             WHERE transcript.session_id IS NULL OR transcript.machine = ?2 OR transcript.machine NOT IN ({scanned_list})
-             ORDER BY recent.last_ms DESC
+             WHERE recent.root_last_ms IS NOT NULL AND recent.root_last_ms >= ?1
+               AND (transcript.session_id IS NULL OR transcript.machine = ?2 OR transcript.machine NOT IN ({scanned_list}))
+             ORDER BY recent.root_last_ms DESC
              LIMIT ?3"
         ))
         .map_err(|error| format!("Failed to prepare the sessions to look up: {error}"))?;
@@ -1644,7 +1635,7 @@ async fn scan_machine(target: &Machine, scanned: Vec<String>, now_ms: i64) -> Re
     let machine = target.name();
     let wanted = {
         let machine = machine.to_string();
-        run_usage_task(move || wanted_sessions(&open_usage_database()?, &machine, &scanned, now_ms)).await?
+        run_usage_task(move || wanted_sessions(&*open_usage_database()?, &machine, &scanned, now_ms)).await?
     };
     if wanted.is_empty() {
         return Ok(0);
@@ -1660,7 +1651,7 @@ async fn scan_machine(target: &Machine, scanned: Vec<String>, now_ms: i64) -> Re
     let machine = machine.to_string();
     let stored = run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        store_scan(&mut open_usage_database()?, &machine, &scan, now_ms)
+        store_scan(&mut *open_usage_database()?, &machine, &scan, now_ms)
     })
     .await?;
     Ok(stored + retitled)

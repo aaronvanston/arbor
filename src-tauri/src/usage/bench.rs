@@ -253,7 +253,7 @@ fn live_board_at_volume() {
     let database = bench_database();
     let connection = &database.connection;
     let now_ms: i64 = connection.query_row("SELECT MAX(timestamp_ms) FROM usage_events", [], |row| row.get(0)).unwrap();
-    let open = || open_usage_database_at(&database.root);
+    let open = || open_pooled_usage_database_at(&database.root);
     let config = GuiConfigFile::default();
     let agent_ids = connection
         .prepare("SELECT DISTINCT session_id FROM usage_events WHERE timestamp_ms >= ?1 AND session_id IS NOT NULL LIMIT 500")
@@ -266,7 +266,7 @@ fn live_board_at_volume() {
     println!("live board: {sessions} sessions in 6 hours, {} T3 Code threads", agent_ids.len());
     for _ in 0..3 {
         time_bytes("live board: fleet sources", || {
-            fleet::fleet_sources(&open()?, &config, Default::default(), fleet::bench_channels(&agent_ids), now_ms)
+            fleet::fleet_sources(&*open()?, &config, Default::default(), fleet::bench_channels(&agent_ids), now_ms)
         });
     }
 }
@@ -372,8 +372,8 @@ fn bench_database() -> BenchDatabase {
 }
 
 fn page_reads(root: &Path, connection: &Connection, now_ms: i64) {
-    // Each read opens usage.db as a command does, so the cost of opening counts.
-    let open = || open_usage_database_at(root);
+    // Each read borrows from the pool as a command does, so pool reuse and page cache count.
+    let open = || open_pooled_usage_database_at(root);
     let config = GuiConfigFile::default();
     let all = UsageQuery::default();
     let week = UsageQuery { start: since(now_ms, 7 * DAY), ..UsageQuery::default() };
@@ -391,72 +391,293 @@ fn page_reads(root: &Path, connection: &Connection, now_ms: i64) {
     let mapped: i64 = connection.pragma_query_value(None, "mmap_size", |row| row.get(0)).unwrap();
     println!("usage.db: {} (mapped up to {} MB)", root.join(USAGE_DATABASE_FILE).display(), mapped >> 20);
     time("open usage.db", || open().map(|_| ()));
-    time("overview, all time", || load_usage_overview(&open()?, &all));
-    time("overview + breakdown, all time", || load_usage_overview(&open()?, &UsageQuery { include_analysis: Some(true), ..all.clone() }));
-    time_count("cost groups, all time", || load_usage_cost_groups(&open()?, &build_usage_filter(&all)));
-    time("overview, 7 days", || load_usage_overview(&open()?, &week));
-    time("overview, 24 hours", || load_usage_overview(&open()?, &day));
-    time("overview, 7 days, one model", || load_usage_overview(&open()?, &opus_week));
-    time("overview, 7 days, one machine", || load_usage_overview(&open()?, &studio_week));
-    time("analysis, all time", || load_usage_analysis(&open()?, &all, &config));
-    time("analysis, 7 days", || load_usage_analysis(&open()?, &week, &config));
-    time("requests page, all time", || load_usage_events(&open()?, &all, &config));
-    time("requests page, 7 days", || load_usage_events(&open()?, &week, &config));
-    time("requests page, 7 days, one model", || load_usage_events(&open()?, &opus_week, &config));
+    time("overview, all time", || load_usage_overview(&*open()?, &all));
+    time("overview + breakdown, all time", || load_usage_overview(&*open()?, &UsageQuery { include_analysis: Some(true), ..all.clone() }));
+    time_count("cost groups, all time", || load_usage_cost_groups(&*open()?, &build_usage_filter(&all)));
+    time("overview, 7 days", || load_usage_overview(&*open()?, &week));
+    time("overview, 24 hours", || load_usage_overview(&*open()?, &day));
+    time("overview, 7 days, one model", || load_usage_overview(&*open()?, &opus_week));
+    time("overview, 7 days, one machine", || load_usage_overview(&*open()?, &studio_week));
+    time("analysis, all time", || load_usage_analysis(&*open()?, &all, &config));
+    time("analysis, 7 days", || load_usage_analysis(&*open()?, &week, &config));
+    time("requests page, all time", || load_usage_events(&*open()?, &all, &config));
+    time("requests page, 7 days", || load_usage_events(&*open()?, &week, &config));
+    time("requests page, 7 days, one model", || load_usage_events(&*open()?, &opus_week, &config));
     let by_total = Some(UsageRequestOrder { by: UsageRequestSortKey::Total, descending: true });
     time("requests page, all time, biggest first", || {
-        load_usage_events(&open()?, &UsageQuery { request_order: by_total, ..all.clone() }, &config)
+        load_usage_events(&*open()?, &UsageQuery { request_order: by_total, ..all.clone() }, &config)
     });
     time("requests page, all time, biggest first, page 50", || {
-        load_usage_events(&open()?, &UsageQuery { request_order: by_total, page: Some(50), ..all.clone() }, &config)
+        load_usage_events(&*open()?, &UsageQuery { request_order: by_total, page: Some(50), ..all.clone() }, &config)
     });
     time("requests page, 7 days, oldest first", || {
         let order = Some(UsageRequestOrder { by: UsageRequestSortKey::Time, descending: false });
-        load_usage_events(&open()?, &UsageQuery { request_order: order, ..week.clone() }, &config)
+        load_usage_events(&*open()?, &UsageQuery { request_order: order, ..week.clone() }, &config)
     });
     time("requests page, failures", || {
-        load_usage_events(&open()?, &UsageQuery { failed: Some(true), ..all.clone() }, &config)
+        load_usage_events(&*open()?, &UsageQuery { failed: Some(true), ..all.clone() }, &config)
     });
-    time("pricing, 7 days", || load_usage_pricing(&open()?, &week));
-    time("sessions, all time", || load_usage_sessions(&open()?, &all, &config, now_ms));
+    time("pricing, 7 days", || load_usage_pricing(&*open()?, &week));
+    time("sessions, all time", || load_usage_sessions(&*open()?, &all, &config, now_ms));
     for page in [1, 50] {
         let query = UsageQuery { page: Some(page), page_size: Some(20), ..all.clone() };
-        time_bytes(&format!("sessions page {page}, all time"), || load_usage_sessions(&open()?, &query, &config, now_ms));
+        time_bytes(&format!("sessions page {page}, all time"), || load_usage_sessions(&*open()?, &query, &config, now_ms));
     }
-    time("sessions, 7 days", || load_usage_sessions(&open()?, &week, &config, now_ms));
-    time("sessions, 7 days, one machine", || load_usage_sessions(&open()?, &studio_week, &config, now_ms));
+    time("sessions, 7 days", || load_usage_sessions(&*open()?, &week, &config, now_ms));
+    time("sessions, 7 days, one machine", || load_usage_sessions(&*open()?, &studio_week, &config, now_ms));
     time("sessions, 7 days, with facets", || {
-        load_usage_sessions(&open()?, &UsageQuery { facets: Some(true), ..week.clone() }, &config, now_ms)
+        load_usage_sessions(&*open()?, &UsageQuery { facets: Some(true), ..week.clone() }, &config, now_ms)
     });
-    time("session timeline, 20,000 requests", || load_usage_session_timeline(&open()?, &busiest, &config, now_ms));
+    time("session timeline, 20,000 requests", || load_usage_session_timeline(&*open()?, &busiest, &config, now_ms));
     time("session requests, 20,000 requests", || {
-        load_usage_events(&open()?, &UsageQuery { session: Some(busiest.clone()), ..all.clone() }, &config)
+        load_usage_events(&*open()?, &UsageQuery { session: Some(busiest.clone()), ..all.clone() }, &config)
     });
-    time("machine sessions, 7 days", || machine_sessions::load_machine_sessions(&open()?, &week, &config, now_ms));
-    time("projects, 7 days", || projects::load_session_projects(&open()?, &week, &config, now_ms));
-    time("projects, all time", || projects::load_session_projects(&open()?, &all, &config, now_ms));
+    time("machine sessions, 7 days", || machine_sessions::load_machine_sessions(&*open()?, &week, &config, now_ms));
+    time("projects, 7 days", || projects::load_session_projects(&*open()?, &week, &config, now_ms));
+    time("projects, all time", || projects::load_session_projects(&*open()?, &all, &config, now_ms));
     time("merged pull requests, 7 days", || {
-        projects::load_merged_pull_requests(&open()?, &config, now_ms - 7 * DAY, now_ms, None, now_ms)
+        projects::load_merged_pull_requests(&*open()?, &config, now_ms - 7 * DAY, now_ms, None, now_ms)
     });
     time("sessions, all time, with facets", || {
-        load_usage_sessions(&open()?, &UsageQuery { facets: Some(true), ..all.clone() }, &config, now_ms)
+        load_usage_sessions(&*open()?, &UsageQuery { facets: Some(true), ..all.clone() }, &config, now_ms)
     });
     time("starting context, 28 days", || {
-        machine_health::starting_context::starting_context(&open()?, now_ms - 28 * DAY, now_ms)
+        machine_health::starting_context::starting_context(&*open()?, now_ms - 28 * DAY, now_ms)
     });
     // Live learns where compactions happen at most every few minutes; the list itself reloads far more often.
-    time("live: learn compaction points, 30 days", || live::learn_compaction_points(&open()?, now_ms - 30 * DAY));
+    time("live: learn compaction points, 30 days", || live::learn_compaction_points(&*open()?, now_ms - 30 * DAY));
     let points = live::learn_compaction_points(&connection, now_ms - 30 * DAY).unwrap();
-    time("live sessions", || live::load_live_sessions(&open()?, &config, now_ms, &points));
+    time("live sessions", || live::load_live_sessions(&*open()?, &config, now_ms, &points));
     // The live board reads these every 15 seconds, and every 5 while requests arrive, window shown or not.
-    time("live board: recent sessions, 6 hours", || fleet::recent_sessions(&open()?, &config, now_ms).map(|sessions| sessions.len()));
-    time("cache misses, 7 days", || digest::load_cache_misses(&open()?, &week));
+    time("live board: recent sessions, 6 hours", || fleet::recent_sessions(&*open()?, &config, now_ms).map(|sessions| sessions.len()));
+    let scanned = MACHINES.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+    time("transcripts: wanted sessions, 30 days", || {
+        machine_health::transcripts::wanted_sessions(&*open()?, MACHINES[0], &scanned, now_ms)
+    });
+    time("transcripts: skill usage, 30 days", || {
+        machine_health::transcripts::load_skill_usage(&*open()?, now_ms - 30 * DAY)
+    });
+    time("transcripts: mcp usage, 30 days", || {
+        machine_health::transcripts::load_mcp_usage(&*open()?, now_ms - 30 * DAY, &[])
+    });
+    time("pricing: used models", || pricing::used_models(&*open()?));
+    time("cache misses, 7 days", || digest::load_cache_misses(&*open()?, &week));
     let capacity_week: capacity::CapacityQuery = serde_json::from_value(serde_json::json!({ "start": week.start })).unwrap();
-    time("capacity, 7 days", || capacity::load_capacity_report(&open()?, &capacity_week, now_ms));
-    time_count("limit trend, 28 days", || limit_trend::load_limit_trend(&open()?, "claude", "7-day limit", now_ms - 28 * DAY, now_ms));
-    time("machine assignments", || machines::load_assignments(&open()?, &config));
+    time("capacity, 7 days", || capacity::load_capacity_report(&*open()?, &capacity_week, now_ms));
+    time_count("limit trend, 28 days", || limit_trend::load_limit_trend(&*open()?, "claude", "7-day limit", now_ms - 28 * DAY, now_ms));
+    time("machine assignments", || machines::load_assignments(&*open()?, &config));
     #[cfg(unix)]
     if let Some(bytes) = peak_rss_bytes() {
         println!("peak benchmark RSS: {} MiB", bytes / (1024 * 1024));
     }
+}
+
+/// Focused background-loop benchmark on the 1M-request database: every periodic read that runs while
+/// Arbor sits in the background (transcript waves, compaction learning, skill/MCP usage, price checks).
+///
+/// ```sh
+/// cd src-tauri && cargo test --release usage::bench::background_loops -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "benchmark: run in release with --ignored --nocapture"]
+fn background_loops_at_volume() {
+    let database = bench_database();
+    let root = &database.root;
+    let now_ms: i64 = database
+        .connection
+        .query_row("SELECT MAX(timestamp_ms) FROM usage_events", [], |row| row.get(0))
+        .unwrap();
+    let open = || open_pooled_usage_database_at(root);
+    let scanned = MACHINES.iter().map(|name| (*name).to_string()).collect::<Vec<_>>();
+    time("transcripts: wanted sessions, 30 days", || {
+        machine_health::transcripts::wanted_sessions(&*open()?, MACHINES[0], &scanned, now_ms)
+    });
+    time("transcripts: skill usage, 30 days", || {
+        machine_health::transcripts::load_skill_usage(&*open()?, now_ms - 30 * DAY)
+    });
+    time("transcripts: mcp usage, 30 days", || {
+        machine_health::transcripts::load_mcp_usage(&*open()?, now_ms - 30 * DAY, &[])
+    });
+    time("live: learn compaction points, 30 days", || {
+        live::learn_compaction_points(&*open()?, now_ms - 30 * DAY)
+    });
+    let mut learned_cache = None;
+    live::refresh_learned(&mut learned_cache, &open().unwrap(), now_ms).unwrap();
+    let mut step = 1_i64;
+    time("live: learn compaction points, 15m refresh", || {
+        step += 1;
+        live::refresh_learned(&mut learned_cache, &*open()?, now_ms + step * 15 * 60_000)
+    });
+    time("pricing: used models", || pricing::used_models(&*open()?));
+    #[cfg(unix)]
+    if let Some(bytes) = peak_rss_bytes() {
+        println!("peak background RSS: {} MiB", bytes / (1024 * 1024));
+    }
+}
+
+/// Synthetic archive pass at realistic file counts (10,000 unchanged files, 10,000 settled versions),
+/// timing the repeated no-op pass that runs every five minutes.
+///
+/// ```sh
+/// cd src-tauri && cargo test --release usage::bench::archive_idle_pass -- --ignored --nocapture
+/// ```
+#[test]
+#[ignore = "benchmark: run in release with --ignored --nocapture"]
+fn archive_idle_pass_at_volume() {
+    use machine_health::archive::{analytics, classify, index, ingest, lister, store::Store};
+    let root = std::env::temp_dir().join(format!("arbor-archive-bench-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("index")).unwrap();
+    let store = Store::create(&root.join("store"), "bench-archive", "mac", None).unwrap();
+    let db = index::open(&root.join("index/archive.db")).unwrap();
+    db.execute(
+        "INSERT INTO stores(store_id, role, machine, root, added_at) VALUES(?1, 'main', 'mac', ?2, 0)",
+        params![store.info().store_id, store.root().to_string_lossy()],
+    )
+    .unwrap();
+    let places = ingest::Places { store };
+
+    let file_count = env_number("ARBOR_BENCH_ARCHIVE_FILES", 10_000).max(100) as usize;
+    let home = root.join("home/.claude");
+    let project = home.join("projects/-bench");
+    fs::create_dir_all(&project).unwrap();
+    let now_ms = index::now_ms();
+    let source_id: i64 = {
+        db.execute(
+            "INSERT INTO sources(machine, kind, agent, root, label, retention_days, first_seen_at, last_seen_at) VALUES('mac', 'home', 'claude', ?1, '~/.claude', 30, ?2, ?2)",
+            params![home.to_string_lossy(), now_ms],
+        )
+        .unwrap();
+        db.last_insert_rowid()
+    };
+
+    // Populate archive.db directly with `file_count` already-archived files & settled versions, plus matching
+    // `ListedFile` entries and `analytics/state.db` progress, so we benchmark the steady-state 5-minute pass.
+    let analytics_dir = places.store.root().join("analytics");
+    fs::create_dir_all(&analytics_dir).unwrap();
+    let state_db = Connection::open(analytics_dir.join("state.db")).unwrap();
+    state_db
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS progress(version_id INTEGER PRIMARY KEY, read_len INTEGER NOT NULL, seen_len INTEGER NOT NULL, lines INTEGER NOT NULL, done INTEGER NOT NULL, state TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS staged(version_id INTEGER PRIMARY KEY, batch INTEGER NOT NULL, read_len INTEGER NOT NULL, seen_len INTEGER NOT NULL, lines INTEGER NOT NULL, done INTEGER NOT NULL, state TEXT NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS seen(key BLOB PRIMARY KEY, version_id INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS seen_staged(key BLOB PRIMARY KEY, version_id INTEGER NOT NULL, batch INTEGER NOT NULL) WITHOUT ROWID, STRICT;
+             CREATE TABLE IF NOT EXISTS cursor(name TEXT PRIMARY KEY, value INTEGER NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS cursor_staged(name TEXT PRIMARY KEY, value INTEGER NOT NULL, batch INTEGER NOT NULL) STRICT;
+             CREATE TABLE IF NOT EXISTS failed(version_id INTEGER PRIMARY KEY, size INTEGER NOT NULL, tries INTEGER NOT NULL, retry_at INTEGER NOT NULL) STRICT;",
+        )
+        .unwrap();
+
+    let mut listed_files = Vec::with_capacity(file_count);
+    let old_mtime_s: i64 = 1_700_000_000;
+    let old_mtime_ns: i64 = old_mtime_s * 1_000_000_000;
+    {
+        let tx = db.unchecked_transaction().unwrap();
+        let stx = state_db.unchecked_transaction().unwrap();
+        let mut ins_session = tx.prepare("INSERT INTO sessions(agent, session_id, first_seen_at) VALUES('claude', ?1, ?2)").unwrap();
+        let mut ins_member = tx.prepare("INSERT INTO members(session_pk, member) VALUES(?1, 'main')").unwrap();
+        let mut ins_version = tx.prepare("INSERT INTO versions(vk, member_id, state, encoding, size, created_at) VALUES(?1, ?2, 'settled', 'plain', 4096, ?3)").unwrap();
+        let mut ins_file = tx.prepare("INSERT INTO files(source_id, rel_path, member_id, dev, ino, size, mtime_ns, ctime_ns, version_id, matched_len, state, first_seen_at, last_seen_at) VALUES(?1, ?2, ?3, 1, ?4, 4096, ?5, ?5, ?6, 4096, 'live', ?7, ?7)").unwrap();
+        let mut ins_obs = tx.prepare("INSERT INTO observations(version_id, file_id, len, sha256, how, first_at, at) VALUES(?1, ?2, 4096, X'00', 'new', ?3, ?3)").unwrap();
+        let mut ins_prog = stx.prepare("INSERT INTO progress(version_id, read_len, seen_len, lines, done, state) VALUES(?1, 4096, 4096, 10, 1, '{}')").unwrap();
+        for i in 0..file_count {
+            let sid = format!("00000000-0000-4000-8000-{i:012x}");
+            let rel = format!("projects/-bench/{sid}.jsonl");
+            ins_session.execute(params![sid, now_ms]).unwrap();
+            let spk = tx.last_insert_rowid();
+            ins_member.execute(params![spk]).unwrap();
+            let mid = tx.last_insert_rowid();
+            ins_version.execute(params![format!("vk-{i}"), mid, now_ms - i as i64]).unwrap();
+            let vid = tx.last_insert_rowid();
+            ins_file.execute(params![source_id, rel, mid, (i + 1) as i64, old_mtime_ns, vid, now_ms]).unwrap();
+            let fid = tx.last_insert_rowid();
+            ins_obs.execute(params![vid, fid, now_ms]).unwrap();
+            if i >= 5 {
+                ins_prog.execute(params![vid]).unwrap();
+            }
+            listed_files.push(lister::ListedFile {
+                rel_path: rel,
+                dev: 1,
+                ino: (i + 1) as u64,
+                size: 4096,
+                mtime: old_mtime_s,
+                ctime: old_mtime_s,
+                via_link: false,
+            });
+        }
+        drop(ins_session);
+        drop(ins_member);
+        drop(ins_version);
+        drop(ins_file);
+        drop(ins_obs);
+        drop(ins_prog);
+        tx.commit().unwrap();
+        stx.commit().unwrap();
+    }
+
+    let listing = lister::Listing {
+        os: "Darwin".into(),
+        has_zstd: true,
+        sha_tool: "shasum".into(),
+        free_kb: Some(100_000),
+        home: Some(root.join("home").to_string_lossy().into_owned()),
+        roots: vec![lister::ListedRoot {
+            agent: "claude".into(),
+            home: home.to_string_lossy().into_owned(),
+            retention_days: Some(30),
+            files: listed_files,
+            dangling: Vec::new(),
+            unlistable: 0,
+            complete: true,
+        }],
+        ended: true,
+    };
+
+    struct SyntheticFiles;
+    impl ingest::Files for SyntheticFiles {
+        fn stat(&mut self, _path: &Path, listed: &lister::ListedFile) -> Option<classify::Seen> {
+            Some(classify::Seen {
+                dev: listed.dev,
+                ino: listed.ino,
+                size: listed.size,
+                mtime_ns: listed.mtime * 1_000_000_000,
+                ctime_ns: listed.ctime * 1_000_000_000,
+            })
+        }
+        fn head(&mut self, _path: &Path, _size: u64) -> Option<Vec<u8>> { None }
+        fn open(&mut self, _path: &Path, _size: u64) -> Result<Box<dyn classify::Source + '_>, String> {
+            Err("unchanged benchmark should not open files".into())
+        }
+    }
+
+    let options = ingest::PassOptions {
+        machine: "mac".into(),
+        user_home: Some(root.join("home").to_string_lossy().into_owned()),
+        limits: classify::LIMITS,
+        bytes_per_second: 1 << 40,
+        max_bytes: 1 << 30,
+        max_time: Duration::from_secs(60),
+        import: false,
+        sessions: machine_health::archive::SessionFilter::everything(),
+    };
+
+    time(&format!("archive ingest: {file_count} unchanged files"), || {
+        let mut files = SyntheticFiles;
+        let report = ingest::run_pass_from(&db, &places, &listing, &options, &mut files, &|| false)?;
+        assert_eq!(report.files_changed, 0);
+        Ok(db.total_changes())
+    });
+    let before_changes = db.total_changes();
+    let mut files = SyntheticFiles;
+    ingest::run_pass_from(&db, &places, &listing, &options, &mut files, &|| false).unwrap();
+    println!("archive ingest SQLite row writes per unchanged pass: {}", db.total_changes() - before_changes);
+
+    time(&format!("archive analytics todo: {file_count} versions"), || {
+        let (items, set_aside) = analytics::bench_todo(&db, &state_db, (now_ms / 1000) as u64)?;
+        assert_eq!((items.len(), set_aside), (5, 0));
+        Ok(items.len())
+    });
+
+    let _ = fs::remove_dir_all(&root);
 }

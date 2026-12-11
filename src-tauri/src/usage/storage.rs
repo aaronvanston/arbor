@@ -252,6 +252,7 @@ fn prune_expired_usage_events(
     };
     let batch_size = batch_size.max(1);
     let mut removed = 0_u64;
+    let mut completed = true;
     loop {
         let deleted = {
             let _write_guard = lock_usage_writes();
@@ -267,6 +268,7 @@ fn prune_expired_usage_events(
             }
             Err(error) => {
                 eprintln!("Stopped pruning usage history after {removed} records: {error}");
+                completed = false;
                 break;
             }
         };
@@ -278,11 +280,49 @@ fn prune_expired_usage_events(
     }
     if removed > 0 {
         let _write_guard = lock_usage_writes();
+        if completed {
+            if let Err(error) = prune_session_activity(connection, cutoff_ms) {
+                eprintln!("Failed to prune session activity for expired usage records: {error}");
+            }
+        }
         if let Err(error) = machines::remove_orphaned_assignments(connection, config) {
             eprintln!("Failed to remove machine assignments for pruned API keys: {error}");
         }
     }
     Ok(removed)
+}
+
+fn prune_session_activity(connection: &Connection, cutoff_ms: i64) -> Result<(), String> {
+    let has_expired: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage_session_activity WHERE last_ms < ?1)",
+            params![cutoff_ms],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(|error| format!("Failed to check expired session activity: {error}"))?;
+    if has_expired {
+        connection
+            .execute("DELETE FROM usage_session_activity WHERE last_ms < ?1", params![cutoff_ms])
+            .map_err(|error| format!("Failed to delete expired session activity: {error}"))?;
+    }
+    let has_expired_root: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM usage_session_activity WHERE root_last_ms IS NOT NULL AND root_last_ms < ?1)",
+            params![cutoff_ms],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|exists| exists != 0)
+        .map_err(|error| format!("Failed to check expired root session activity: {error}"))?;
+    if has_expired_root {
+        connection
+            .execute(
+                "UPDATE usage_session_activity SET root_last_ms = NULL WHERE root_last_ms IS NOT NULL AND root_last_ms < ?1",
+                params![cutoff_ms],
+            )
+            .map_err(|error| format!("Failed to clear expired root session activity: {error}"))?;
+    }
+    Ok(())
 }
 
 fn load_usage_storage_info(root: &Path) -> Result<UsageStorageInfo, String> {
@@ -317,6 +357,7 @@ fn load_usage_storage_info(root: &Path) -> Result<UsageStorageInfo, String> {
 fn compact_usage_database_at(root: &Path) -> Result<UsageCompactionResult, String> {
     // Held throughout, so the collector waits rather than writing into the VACUUM.
     let _write_guard = lock_usage_writes();
+    drain_usage_pool(Some(root));
     let connection = open_usage_database_at(root)?;
     let database_path = root.join(USAGE_DATABASE_FILE);
     let bytes_before = usage_database_bytes(&database_path)?;

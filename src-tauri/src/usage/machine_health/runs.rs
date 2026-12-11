@@ -394,7 +394,7 @@ const POOL_RETRY: Duration = Duration::from_secs(15);
 /// pool's wait or the automation's grace runs out, whichever is first; Automations runs the agent
 /// itself, so the harness a run would be handed to doesn't come into it.
 pub(super) async fn pick_for_automation(app: &tauri::AppHandle, pool_id: &str, agent: Option<AgentKind>, grace_minutes: u32) -> Result<Machine, String> {
-    let pools_saved = run_usage_task(|| pools::read_pools(&open_usage_database()?)).await?;
+    let pools_saved = run_usage_task(|| pools::read_pools(&*open_usage_database()?)).await?;
     let has_agent = |agents: &agents::MachineAgents| match agent {
         Some(agent) if agents.path_of(agent).is_none() => Offer::Nothing,
         Some(agent) => Offer::Fallback(agent),
@@ -1047,7 +1047,7 @@ async fn attempt(app: &tauri::AppHandle, run: &mut HarnessRun, request: &RunRequ
 }
 
 async fn save(run: HarnessRun) -> Result<(), String> {
-    run_usage_task(move || write_run(&open_usage_database()?, &run)).await
+    run_usage_task(move || write_run(&*open_usage_database()?, &run)).await
 }
 
 /// Starts a session on a pool: the member it picks gets it, or it's queued, spilled or refused as the pool says when
@@ -1073,7 +1073,7 @@ pub(crate) async fn start_pool_run(app: tauri::AppHandle, request: RunRequest) -
         return Err(format!("Runs aren't handed to {} now. Turn it on in Settings › Harnesses, or let the run use the command line.", request.harness.name()));
     }
     let request = RunRequest { folder: folder.clone(), repo: repo.clone(), ..request };
-    let pools_saved = run_usage_task(|| pools::read_pools(&open_usage_database()?)).await?;
+    let pools_saved = run_usage_task(|| pools::read_pools(&*open_usage_database()?)).await?;
     let mut run = HarnessRun {
         id: new_uuid(),
         trigger: request.trigger.clone(),
@@ -1124,7 +1124,7 @@ pub(crate) async fn set_run_harnesses_off(off: Vec<RunHarness>) -> Result<(), St
 
 #[tauri::command]
 pub(crate) async fn get_runs() -> Result<Vec<HarnessRun>, String> {
-    run_usage_task(|| read_runs(&open_usage_database()?, "")).await
+    run_usage_task(|| read_runs(&*open_usage_database()?, "")).await
 }
 
 /// Takes a waiting run out of the queue.
@@ -1150,7 +1150,7 @@ pub(crate) async fn cancel_run(app: tauri::AppHandle, id: String) -> Result<Vec<
 /// on its machine. T3 Code has no way to open one thread from outside, so its runs say where to look.
 #[tauri::command]
 pub(crate) async fn open_run(app: tauri::AppHandle, id: String) -> Result<(), String> {
-    let runs = run_usage_task(|| read_runs(&open_usage_database()?, "")).await?;
+    let runs = run_usage_task(|| read_runs(&*open_usage_database()?, "")).await?;
     let run = runs.into_iter().find(|run| run.id == id).ok_or("That run is no longer listed.")?;
     let (Some(machine), Some(terminal)) = (run.machine.as_deref(), run.handle.terminal.as_deref()) else {
         return Err("Only runs handed to Orca can be opened from Arbor.".into());
@@ -1189,11 +1189,11 @@ async fn drain(app: &tauri::AppHandle, now_ms: i64) -> Result<(), String> {
         }
         (sweep, check)
     };
-    let open = run_usage_task(|| read_runs(&open_usage_database()?, "WHERE state IN ('queued', 'starting', 'running')")).await?;
+    let open = run_usage_task(|| read_runs(&*open_usage_database()?, "WHERE state IN ('queued', 'starting', 'running')")).await?;
     if open.is_empty() {
         return Ok(());
     }
-    let pools_saved = run_usage_task(|| pools::read_pools(&open_usage_database()?)).await?;
+    let pools_saved = run_usage_task(|| pools::read_pools(&*open_usage_database()?)).await?;
     let mut changed = false;
     for mut run in open.iter().filter(|run| run.state == RunState::Queued || run.state == RunState::Starting).cloned() {
         let waiting = lock_held().waiting.get(&run.id).map(|waiting| (waiting.request.clone(), waiting.skip.clone()));

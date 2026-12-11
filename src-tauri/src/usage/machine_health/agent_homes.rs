@@ -1062,7 +1062,7 @@ fn machine_names(state: &MachineHealthState) -> Vec<String> {
 async fn read_view(state: &MachineHealthState) -> Result<AgentHomesView, String> {
     let machines = machine_names(state);
     let found_on = super::setup::harnesses_found(&state.lock());
-    run_usage_task(move || view(&open_usage_database()?, &machines, &found_on)).await
+    run_usage_task(move || view(&*open_usage_database()?, &machines, &found_on)).await
 }
 
 #[tauri::command]

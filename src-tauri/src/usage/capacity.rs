@@ -89,7 +89,7 @@ pub(crate) struct LimitCycle {
 pub(crate) async fn get_capacity_report(query: CapacityQuery) -> Result<CapacityReport, String> {
     run_usage_task(move || {
         let now_ms = Local::now().timestamp_millis();
-        load_capacity_report(&open_usage_database()?, &query, now_ms)
+        load_capacity_report(&*open_usage_database()?, &query, now_ms)
     })
     .await
 }
@@ -219,7 +219,7 @@ const RECENT_CYCLES: usize = 6;
 /// Accounts page can show what used a window that has already reset.
 #[tauri::command]
 pub(crate) async fn get_limit_cycles(account: String, window: String) -> Result<Vec<LimitCycle>, String> {
-    run_usage_task(move || load_limit_cycles(&open_usage_database()?, &account, &window)).await
+    run_usage_task(move || load_limit_cycles(&*open_usage_database()?, &account, &window)).await
 }
 
 fn load_limit_cycles(connection: &Connection, account: &str, window: &str) -> Result<Vec<LimitCycle>, String> {

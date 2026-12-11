@@ -129,7 +129,7 @@ pub(crate) async fn get_session_projects(
     let config = gui_config_state.snapshot()?;
     let now_ms = Local::now().timestamp_millis();
     let mut report = run_usage_task(move || {
-        load_session_projects(&open_usage_database()?, &query, &config, now_ms)
+        load_session_projects(&*open_usage_database()?, &query, &config, now_ms)
     })
     .await?;
     pull_requests::start_check(std::mem::take(&mut report.due), check_now == Some(true), now_ms);
@@ -197,7 +197,7 @@ pub(crate) async fn get_merged_pull_requests(
     let config = gui_config_state.snapshot()?;
     let now_ms = Local::now().timestamp_millis();
     let mut merged = run_usage_task(move || {
-        load_merged_pull_requests(&open_usage_database()?, &config, from_ms, to_ms, machine.as_deref(), now_ms)
+        load_merged_pull_requests(&*open_usage_database()?, &config, from_ms, to_ms, machine.as_deref(), now_ms)
     })
     .await?;
     pull_requests::start_check(std::mem::take(&mut merged.due), false, now_ms);

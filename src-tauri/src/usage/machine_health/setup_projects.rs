@@ -1570,7 +1570,7 @@ pub(crate) async fn scan_projects(
     let _ = app.emit(SETUP_PROJECTS_UPDATED_EVENT, Local::now().timestamp_millis());
     let result = async {
         let name = machine.clone();
-        let checkouts = run_usage_task(move || load_checkouts(&open_usage_database()?, &name)).await?;
+        let checkouts = run_usage_task(move || load_checkouts(&*open_usage_database()?, &name)).await?;
         let timeout = if fetch { FETCH_TIMEOUT } else { SCAN_TIMEOUT };
         let repos: Vec<String> = checkouts.repos.iter().cloned().chain(hints.iter().map(|hint| format!("?{hint}"))).collect();
         let stdout = run_checked(&target, MachineOp::ProjectsScan, &scan_script(&repos, &places, fetch), timeout).await?;

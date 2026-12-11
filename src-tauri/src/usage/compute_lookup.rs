@@ -30,7 +30,7 @@ pub(crate) struct ComputeLookup {
 
 /// One read of the Machines list and one indexed read per session, off the async runtime's workers.
 pub(crate) async fn lookup(sessions: Vec<String>) -> Result<ComputeLookup, String> {
-    run_usage_task(move || lookup_in(&open_usage_database()?, &sessions)).await
+    run_usage_task(move || lookup_in(&*open_usage_database()?, &sessions)).await
 }
 
 /// What a link's machine, as an agent typed it, comes to on the Machines list.
@@ -48,7 +48,7 @@ pub(crate) enum ListedMachine {
 pub(crate) async fn listed_machine(typed: String) -> Result<ListedMachine, String> {
     run_usage_task(move || {
         let local_names = detect_local_names();
-        Ok(matching_machine(&read_hosts(&open_usage_database()?)?, &local_names, &typed))
+        Ok(matching_machine(&read_hosts(&*open_usage_database()?)?, &local_names, &typed))
     })
     .await
 }

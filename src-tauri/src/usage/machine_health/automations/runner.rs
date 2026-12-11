@@ -501,7 +501,7 @@ async fn start_run_inner(app: &tauri::AppHandle, record: &store::Record, schedul
     };
     let id = record.id.clone();
     let (session, resume) = match record.input.session {
-        AutomationSession::Reuse => match run_usage_task(move || store::last_session(&open_usage_database()?, &id)).await? {
+        AutomationSession::Reuse => match run_usage_task(move || store::last_session(&*open_usage_database()?, &id)).await? {
             Some(session) => (Some(session), true),
             None => (None, false),
         },
@@ -585,7 +585,7 @@ async fn poll_running(app: &tauri::AppHandle) -> Result<bool, String> {
 /// Stops a run that's going: its process and what it started.
 pub(super) async fn cancel(app: &tauri::AppHandle, run_id: &str) -> Result<(), String> {
     let id = run_id.to_string();
-    let stored = run_usage_task(move || store::run(&open_usage_database()?, &id)).await?.ok_or("Arbor has no run with that id")?;
+    let stored = run_usage_task(move || store::run(&*open_usage_database()?, &id)).await?.ok_or("Arbor has no run with that id")?;
     if stored.run.status != AutomationRunStatus::Running {
         return Err("That run isn't going".into());
     }

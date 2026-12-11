@@ -829,7 +829,7 @@ pub(super) fn upsert_model_price(connection: &Connection, price: &ModelPrice) ->
 
 #[tauri::command]
 pub(crate) async fn get_usage_pricing(query: UsageQuery) -> Result<UsagePricing, String> {
-    run_usage_task(move || load_usage_pricing(&open_usage_database()?, &query)).await
+    run_usage_task(move || load_usage_pricing(&*open_usage_database()?, &query)).await
 }
 
 pub(super) fn load_usage_pricing(connection: &Connection, query: &UsageQuery) -> Result<UsagePricing, String> {
@@ -903,7 +903,7 @@ pub(crate) async fn save_usage_model_price(
     price.updated_at_ms = Local::now().timestamp_millis();
     run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        upsert_model_price(&open_usage_database()?, &price)
+        upsert_model_price(&*open_usage_database()?, &price)
     })
     .await?;
     invalidate_auto_price_tracker();
@@ -1279,8 +1279,18 @@ pub(super) fn parse_models_dev_prices(
 }
 
 pub(super) fn used_models(connection: &Connection) -> Result<std::collections::BTreeSet<String>, String> {
+    // Loose index scan over idx_usage_events_model_timestamp: jumps straight from one distinct
+    // model to the next instead of scanning every request in usage_events.
     let mut statement = connection
-        .prepare("SELECT DISTINCT model FROM usage_events WHERE model <> ''")
+        .prepare(
+            "WITH RECURSIVE models(model) AS (
+                 SELECT MIN(model) FROM usage_events WHERE model > ''
+                 UNION ALL
+                 SELECT (SELECT MIN(model) FROM usage_events WHERE model > models.model)
+                 FROM models WHERE model IS NOT NULL
+             )
+             SELECT model FROM models WHERE model IS NOT NULL",
+        )
         .map_err(|error| format!("Failed to prepare used models query: {error}"))?;
     let models = statement
         .query_map([], |row| row.get::<_, String>(0))

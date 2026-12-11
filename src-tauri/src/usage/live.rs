@@ -29,6 +29,8 @@ const FORECAST_MAX_MS: i64 = 6 * 60 * 60_000;
 /// How far back compactions are learned from, and how often that's redone.
 const LEARN_WINDOW_MS: i64 = 30 * 24 * 60 * 60_000;
 const LEARN_INTERVAL_MS: i64 = 15 * 60_000;
+/// Periodically rebuild every cached session from scratch so late backfills converge too.
+const FULL_LEARN_INTERVAL_MS: i64 = 6 * 60 * 60_000;
 /// Compaction sizes further apart than this, the larger over the smaller,
 /// come from different context windows.
 const POINT_GAP_RATIO: f64 = 1.25;
@@ -106,12 +108,33 @@ struct Compaction {
 /// Sessions page names it and model.
 pub(super) type CompactionPoints = HashMap<(String, String), Vec<u64>>;
 
-struct Learned {
+struct SessionCompaction {
+    client: String,
+    model: String,
+    before: u64,
+}
+
+struct LearnedSession {
+    last_ms: i64,
+    earliest_ms: Option<i64>,
+    compactions: Vec<SessionCompaction>,
+}
+
+pub(super) struct Learned {
     at_ms: i64,
+    since_ms: i64,
+    full_at_ms: i64,
+    db_path: String,
+    sessions: HashMap<String, LearnedSession>,
     points: Arc<CompactionPoints>,
 }
 
 static LEARNED: Mutex<Option<Learned>> = Mutex::new(None);
+
+/// Drops cached compaction points after records are pruned or rewritten.
+pub(super) fn invalidate_learned_points() {
+    *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
 
 #[tauri::command]
 pub(crate) async fn get_live_sessions(
@@ -130,15 +153,42 @@ pub(crate) async fn get_live_sessions(
 /// Where compactions happen, relearned at most every LEARN_INTERVAL_MS.
 fn learned_points(connection: &Connection, now_ms: i64) -> Result<Arc<CompactionPoints>, String> {
     let mut learned = LEARNED.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some(learned) = learned
+    refresh_learned(&mut learned, connection, now_ms)
+}
+
+/// Refreshes `cache` incrementally when `LEARN_INTERVAL_MS` has passed, rescanning only sessions
+/// that received new events or straddle the moving 30-day boundary.
+pub(super) fn refresh_learned(
+    cache: &mut Option<Learned>,
+    connection: &Connection,
+    now_ms: i64,
+) -> Result<Arc<CompactionPoints>, String> {
+    let db_path = connection.path().unwrap_or_default().to_string();
+    if let Some(learned) = cache
         .as_ref()
-        .filter(|learned| now_ms - learned.at_ms < LEARN_INTERVAL_MS)
+        .filter(|learned| learned.db_path == db_path && now_ms - learned.at_ms < LEARN_INTERVAL_MS)
     {
         return Ok(learned.points.clone());
     }
-    let points = Arc::new(learn_compaction_points(connection, now_ms - LEARN_WINDOW_MS)?);
-    *learned = Some(Learned {
+    let since_ms = now_ms - LEARN_WINDOW_MS;
+    let (prior, full_at_ms) = match cache.take() {
+        Some(existing)
+            if existing.db_path == db_path
+                && since_ms >= existing.since_ms
+                && now_ms - existing.full_at_ms < FULL_LEARN_INTERVAL_MS =>
+        {
+            (existing.sessions, existing.full_at_ms)
+        }
+        _ => (HashMap::new(), now_ms),
+    };
+    let sessions = learn_sessions(connection, since_ms, prior)?;
+    let points = Arc::new(summarize_compaction_points(&sessions));
+    *cache = Some(Learned {
         at_ms: now_ms,
+        since_ms,
+        full_at_ms,
+        db_path,
+        sessions,
         points: points.clone(),
     });
     Ok(points)
@@ -220,61 +270,155 @@ pub(super) fn load_live_sessions(
 
 /// Where each client and model's conversations have compacted since `since_ms`.
 pub(super) fn learn_compaction_points(connection: &Connection, since_ms: i64) -> Result<CompactionPoints, String> {
-    let mut statement = connection
+    let sessions = learn_sessions(connection, since_ms, HashMap::new())?;
+    Ok(summarize_compaction_points(&sessions))
+}
+
+/// Scans sessions active since `since_ms`, reusing unchanged entries from `prior` so 15-minute
+/// refreshes only read sessions that received new requests or straddle the moving window start.
+fn learn_sessions(
+    connection: &Connection,
+    since_ms: i64,
+    mut prior: HashMap<String, LearnedSession>,
+) -> Result<HashMap<String, LearnedSession>, String> {
+    let active = {
+        let mut statement = connection
+            .prepare("SELECT session_id, last_ms FROM usage_session_activity WHERE last_ms >= ?1")
+            .map_err(|error| format!("Failed to prepare the active sessions query: {error}"))?;
+        let rows = statement
+            .query_map([since_ms], |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)))
+            .map_err(|error| format!("Failed to query active sessions for compactions: {error}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("Failed to read active sessions for compactions: {error}"))?
+    };
+
+    let mut sessions = HashMap::with_capacity(active.len());
+    let mut to_scan = Vec::new();
+    for (session_id, last_ms) in active {
+        if let Some(cached) = prior.remove(&session_id) {
+            if cached.last_ms == last_ms && cached.earliest_ms.is_none_or(|first| first >= since_ms) {
+                sessions.insert(session_id, cached);
+                continue;
+            }
+        }
+        to_scan.push((session_id, last_ms));
+    }
+
+    if to_scan.is_empty() {
+        return Ok(sessions);
+    }
+
+    // Uses idx_usage_events_session(session_id, timestamp_ms) directly, reading only integer
+    // columns per row; model and user_agent are looked up by rowid only on actual compactions.
+    let mut events_stmt = connection
         .prepare(
-            "SELECT session_id, timestamp_ms, input_tokens, COALESCE(model, ''), COALESCE(user_agent, '')
-             FROM usage_events WHERE timestamp_ms >= ?1 AND session_id <> '' AND input_tokens > 0
-             ORDER BY session_id, timestamp_ms, id",
+            "SELECT id, input_tokens, timestamp_ms
+             FROM usage_events
+             WHERE session_id = ?1 AND timestamp_ms >= ?2 AND input_tokens > 0
+             ORDER BY timestamp_ms, id",
         )
         .map_err(|error| format!("Failed to prepare the compaction query: {error}"))?;
-    let mut rows = statement
-        .query([since_ms])
+    let mut meta_stmt = connection
+        .prepare("SELECT COALESCE(model, ''), COALESCE(user_agent, '') FROM usage_events WHERE id = ?1")
+        .map_err(|error| format!("Failed to prepare the compaction metadata query: {error}"))?;
+
+    let mut ids = Vec::new();
+    let mut contexts = Vec::new();
+    for (session_id, last_ms) in to_scan {
+        let (earliest_ms, compactions) = scan_session_compactions(
+            &mut events_stmt,
+            &mut meta_stmt,
+            &session_id,
+            since_ms,
+            &mut ids,
+            &mut contexts,
+        )?;
+        sessions.insert(
+            session_id,
+            LearnedSession {
+                last_ms,
+                earliest_ms,
+                compactions,
+            },
+        );
+    }
+    Ok(sessions)
+}
+
+fn scan_session_compactions(
+    events_stmt: &mut rusqlite::Statement<'_>,
+    meta_stmt: &mut rusqlite::Statement<'_>,
+    session_id: &str,
+    since_ms: i64,
+    ids: &mut Vec<i64>,
+    contexts: &mut Vec<u64>,
+) -> Result<(Option<i64>, Vec<SessionCompaction>), String> {
+    ids.clear();
+    contexts.clear();
+    let mut earliest_ms = None;
+    let mut rows = events_stmt
+        .query(params![session_id, since_ms])
         .map_err(|error| format!("Failed to query compactions: {error}"))?;
-    let mut sizes = HashMap::<(String, String), Vec<u64>>::new();
-    let mut thread = String::new();
-    let mut requests = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("Failed to read compactions: {error}"))?
     {
-        let read = || -> rusqlite::Result<(String, ThreadRequest)> {
-            Ok((
-                row.get(0)?,
-                ThreadRequest {
-                    timestamp_ms: row.get(1)?,
-                    context: from_sql_i64(row.get(2)?),
-                    model: row.get(3)?,
-                    user_agent: row.get(4)?,
-                },
-            ))
-        };
-        let (id, request) = read().map_err(|error| format!("Failed to read compactions: {error}"))?;
-        if id != thread {
-            add_compaction_sizes(&requests, &mut sizes);
-            requests.clear();
-            thread = id;
+        let id: i64 = row
+            .get(0)
+            .map_err(|error| format!("Failed to read compactions: {error}"))?;
+        let context = from_sql_i64(
+            row.get(1)
+                .map_err(|error| format!("Failed to read compactions: {error}"))?,
+        );
+        if earliest_ms.is_none() {
+            earliest_ms = Some(
+                row.get(2)
+                    .map_err(|error| format!("Failed to read compactions: {error}"))?,
+            );
         }
-        requests.push(request);
+        ids.push(id);
+        contexts.push(context);
     }
-    add_compaction_sizes(&requests, &mut sizes);
-    Ok(sizes
+    drop(rows);
+
+    if contexts.len() < 2 {
+        return Ok((earliest_ms, Vec::new()));
+    }
+    let steps = settled_conversation(contexts);
+    let found = compactions_in(contexts, &steps);
+    if found.is_empty() {
+        return Ok((earliest_ms, Vec::new()));
+    }
+
+    let mut compactions = Vec::with_capacity(found.len());
+    for compaction in found {
+        let (model, user_agent): (String, String) = meta_stmt
+            .query_row([ids[compaction.before_index]], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| format!("Failed to read compaction request metadata: {error}"))?;
+        compactions.push(SessionCompaction {
+            client: session_client_label(&user_agent).unwrap_or_default(),
+            model,
+            before: compaction.before,
+        });
+    }
+    Ok((earliest_ms, compactions))
+}
+
+fn summarize_compaction_points(sessions: &HashMap<String, LearnedSession>) -> CompactionPoints {
+    let mut sizes = HashMap::<(String, String), Vec<u64>>::new();
+    for session in sessions.values() {
+        for compaction in &session.compactions {
+            sizes
+                .entry((compaction.client.clone(), compaction.model.clone()))
+                .or_default()
+                .push(compaction.before);
+        }
+    }
+    sizes
         .into_iter()
         .map(|(key, sizes)| (key, compaction_points(sizes)))
         .filter(|(_, points)| !points.is_empty())
-        .collect())
-}
-
-/// Adds where one thread's conversation compacted, under the client and model
-/// of the request it compacted at.
-fn add_compaction_sizes(requests: &[ThreadRequest], sizes: &mut HashMap<(String, String), Vec<u64>>) {
-    let contexts = requests.iter().map(|request| request.context).collect::<Vec<_>>();
-    for compaction in compactions_in(&contexts, &settled_conversation(&contexts)) {
-        let request = &requests[compaction.before_index];
-        sizes
-            .entry(point_key(request))
-            .or_default()
-            .push(compaction.before);
-    }
+        .collect()
 }
 
 fn point_key(request: &ThreadRequest) -> (String, String) {
@@ -549,5 +693,48 @@ mod tests {
     #[test]
     fn a_session_whose_own_thread_made_no_request_has_no_context() {
         assert_eq!(live_context(&[], &[], &CompactionPoints::new()), LiveContext::default());
+    }
+
+    #[test]
+    fn incremental_compaction_learning_matches_full_scan() {
+        let connection = schema::test_database();
+        let day = 24 * 60 * 60_000_i64;
+        let base = 100 * day;
+        let insert_session = |session_id: &str, start_ms: i64, contexts: &[u64]| {
+            for (index, &context) in contexts.iter().enumerate() {
+                schema::insert_request(
+                    &connection,
+                    "timestamp_ms, session_id, input_tokens, model, user_agent",
+                    params![
+                        start_ms + index as i64 * MINUTE,
+                        session_id,
+                        context as i64,
+                        "claude-opus-5-5",
+                        CLAUDE_CODE
+                    ],
+                );
+            }
+        };
+        // Two sessions compacting around 167K within the initial 30-day window.
+        let compact_167k = [120_000, 150_000, 167_000, 40_000, 50_000, 60_000, 70_000, 80_000, 90_000];
+        insert_session("s-old-boundary", base - 30 * day + 5 * MINUTE, &compact_167k);
+        insert_session("s-mid", base - 10 * day, &compact_167k);
+
+        let mut cache = None;
+        let first = refresh_learned(&mut cache, &connection, base).unwrap();
+        assert_eq!(*first, learn_compaction_points(&connection, base - LEARN_WINDOW_MS).unwrap());
+        assert_eq!(first.get(&("Claude Code".into(), "claude-opus-5-5".into())), Some(&vec![167_000]));
+
+        // Advance 20 minutes: `s-old-boundary`'s pre-compaction requests fall outside the 30-day window,
+        // while a new session compacts at 365K twice across two sessions.
+        let later = base + 20 * MINUTE;
+        let compact_365k = [300_000, 340_000, 365_000, 80_000, 90_000, 100_000, 110_000, 120_000, 130_000];
+        insert_session("s-new-1", later - 10 * MINUTE, &compact_365k);
+        insert_session("s-new-2", later - 9 * MINUTE, &compact_365k);
+
+        let second = refresh_learned(&mut cache, &connection, later).unwrap();
+        let expected = learn_compaction_points(&connection, later - LEARN_WINDOW_MS).unwrap();
+        assert_eq!(*second, expected);
+        assert_eq!(second.get(&("Claude Code".into(), "claude-opus-5-5".into())), Some(&vec![365_000]));
     }
 }

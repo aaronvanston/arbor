@@ -40,7 +40,7 @@ pub(crate) async fn get_machine_sessions(
     let config = gui_config_state.snapshot()?;
     run_usage_task(move || {
         load_machine_sessions(
-            &open_usage_database()?,
+            &*open_usage_database()?,
             &query,
             &config,
             Local::now().timestamp_millis(),

@@ -8,6 +8,10 @@ pub(super) const USAGE_QUEUE_BATCH_SIZE: usize = 500;
 pub(super) const USAGE_INBOX_PROCESS_LIMIT: usize = 500;
 pub(super) const USAGE_INBOX_MAX_ATTEMPTS: i64 = 5;
 pub(super) const USAGE_SUBSCRIBE_RETRY_SECONDS: u64 = 30;
+/// Short coalescing window after a live subscription message arrives so multi-agent bursts
+/// commit in one SQLite transaction instead of one per request.
+const USAGE_LIVE_COALESCE_WAIT: Duration = Duration::from_millis(10);
+const USAGE_LIVE_COALESCE_MAX: usize = 64;
 /// Each batch is taken out of the inbox as it's saved, so the inbox only keeps records whose save failed or was cut
 /// short. It's looked at on start, straight after a failed save, and otherwise this seldom.
 pub(super) const USAGE_INBOX_RECOVERY_INTERVAL: Duration = Duration::from_secs(30);
@@ -193,7 +197,7 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             subscribe_retry_at = tokio::time::Instant::now();
         }
         if tokio::time::Instant::now() >= next_inbox_cleanup_at {
-            if let Err(error) = open_usage_database_at(&root)
+            if let Err(error) = open_pooled_usage_database_at(&root)
                 .and_then(|connection| cleanup_usage_inbox(&connection, Local::now()))
             {
                 eprintln!("Failed to clean up usage history inbox: {error}");
@@ -206,7 +210,7 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             next_price_sync_check_at = tokio::time::Instant::now() + Duration::from_secs(60 * 60);
         }
         if tokio::time::Instant::now() >= next_inbox_recovery_at {
-            let recovered = open_usage_database_at(&root)
+            let recovered = open_pooled_usage_database_at(&root)
                 .and_then(|mut connection| process_usage_inbox_tracking_models(&mut connection, &config));
             match recovered {
                 Ok((saved, seen_models)) if saved > 0 => {
@@ -302,10 +306,27 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             };
             match message {
                 Ok(Ok(payload)) => {
-                    match persist_raw_usage_message_tracking_models(
+                    let mut batch = vec![payload];
+                    let mut disconnected_error = None;
+                    while batch.len() < USAGE_LIVE_COALESCE_MAX {
+                        match tokio::time::timeout(
+                            USAGE_LIVE_COALESCE_WAIT,
+                            active_subscription.next_message(),
+                        )
+                        .await
+                        {
+                            Ok(Ok(next_payload)) => batch.push(next_payload),
+                            Ok(Err(error)) => {
+                                disconnected_error = Some(error);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    match persist_raw_usage_messages_tracking_models(
                         &root,
                         "redis_subscribe:usage",
-                        payload,
+                        batch,
                         &config,
                     ) {
                         Ok((saved, seen_models)) => {
@@ -323,6 +344,19 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
                             wait_or_cancel(&token, retry_seconds).await;
                             retry_seconds = (retry_seconds * 2).min(10);
                         }
+                    }
+                    if let Some(error) = disconnected_error {
+                        subscription = None;
+                        subscription_config = None;
+                        subscribe_retry_at = tokio::time::Instant::now()
+                            + Duration::from_secs(USAGE_SUBSCRIBE_RETRY_SECONDS);
+                        next_core_check_at = tokio::time::Instant::now();
+                        set_collector_status(
+                            &app,
+                            CollectorState::Collecting,
+                            &format!("Live subscription disconnected, switched to HTTP compatibility mode: {error}"),
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -492,9 +526,14 @@ pub(super) fn persist_queue_items_tracking_models(
     items: Vec<Value>,
     config: &GuiConfigFile,
 ) -> Result<(usize, Vec<(String, String)>), String> {
-    let mut connection = open_usage_database_at(root)?;
-    enqueue_usage_queue_items(&mut connection, source, items)?;
-    process_usage_inbox_tracking_models(&mut connection, config)
+    let messages = items
+        .into_iter()
+        .map(|item| {
+            serde_json::to_string(&item)
+                .map_err(|error| format!("Failed to serialize core usage records: {error}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    persist_raw_usage_messages_tracking_models(root, source, messages, config)
 }
 
 pub(super) fn enqueue_usage_queue_items(
@@ -594,18 +633,97 @@ pub(super) fn persist_raw_usage_message_from_source(
     raw_message: String,
     config: &GuiConfigFile,
 ) -> Result<usize, String> {
-    persist_raw_usage_message_tracking_models(root, source, raw_message, config).map(|(saved, _)| saved)
+    persist_raw_usage_messages_tracking_models(root, source, vec![raw_message], config).map(|(saved, _)| saved)
 }
 
-pub(super) fn persist_raw_usage_message_tracking_models(
+pub(super) fn persist_raw_usage_messages_tracking_models(
     root: &Path,
     source: &str,
-    raw_message: String,
+    messages: Vec<String>,
     config: &GuiConfigFile,
 ) -> Result<(usize, Vec<(String, String)>), String> {
-    let mut connection = open_usage_database_at(root)?;
-    enqueue_usage_raw_messages(&mut connection, source, vec![raw_message])?;
-    process_usage_inbox_tracking_models(&mut connection, config)
+    let messages = messages
+        .into_iter()
+        .filter(|message| !is_ignorable_usage_message(message))
+        .collect::<Vec<_>>();
+    if messages.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+    let mut valid_raw = Vec::with_capacity(messages.len());
+    let mut records = Vec::with_capacity(messages.len());
+    let mut decode_failed = Vec::new();
+    for raw_message in messages {
+        let hash = hash_text(&raw_message);
+        let parsed = serde_json::from_str::<Value>(&raw_message)
+            .map_err(|error| format!("Failed to parse inbox JSON: {error}"))
+            .and_then(|value| normalize_usage_record(value, config));
+        match parsed {
+            Ok(mut record) => {
+                record.collector_source = source.to_string();
+                valid_raw.push((hash, raw_message));
+                records.push(record);
+            }
+            Err(error) => {
+                decode_failed.push((hash, raw_message, bounded_usage_inbox_error(&error)));
+            }
+        }
+    }
+    let seen_models: Vec<(String, String)> = records
+        .iter()
+        .map(|record| (record.model.clone(), record.alias.clone()))
+        .collect();
+
+    let mut connection = open_pooled_usage_database_at(root)?;
+    let _write_guard = lock_usage_writes();
+    let now = Local::now().to_rfc3339();
+    let transaction = connection
+        .transaction()
+        .map_err(|error| format!("Failed to start SQLite usage persistence transaction: {error}"))?;
+    let inserted = insert_usage_records_in_transaction(&transaction, &records)?;
+    {
+        let mut inbox_stmt = transaction
+            .prepare(
+                r#"
+                INSERT INTO usage_inbox (
+                    source, message_hash, raw_message, status, attempt_count,
+                    last_error, usage_event_key, received_at, processed_at, created_at, updated_at
+                ) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?7, ?7, ?7)
+                "#,
+            )
+            .map_err(|error| format!("Failed to prepare SQLite usage inbox write: {error}"))?;
+        for ((hash, raw_message), record) in valid_raw.iter().zip(records.iter()) {
+            inbox_stmt
+                .execute(params![
+                    source,
+                    hash,
+                    raw_message,
+                    "processed",
+                    "",
+                    record.id,
+                    now,
+                ])
+                .map_err(|error| format!("Failed to write processed SQLite usage inbox row: {error}"))?;
+        }
+        for (hash, raw_message, error) in &decode_failed {
+            inbox_stmt
+                .execute(params![
+                    source,
+                    hash,
+                    raw_message,
+                    "decode_failed",
+                    error,
+                    "",
+                    now,
+                ])
+                .map_err(|write_error| {
+                    format!("Failed to write failed SQLite usage inbox row: {write_error}")
+                })?;
+        }
+    }
+    transaction
+        .commit()
+        .map_err(|error| format!("Failed to commit SQLite usage persistence transaction: {error}"))?;
+    Ok((inserted, seen_models))
 }
 
 #[cfg(test)]

@@ -27,7 +27,7 @@ pub(crate) struct CacheMisses {
 
 #[tauri::command]
 pub(crate) async fn get_cache_misses(query: UsageQuery) -> Result<CacheMisses, String> {
-    run_usage_task(move || load_cache_misses(&open_usage_database()?, &query)).await
+    run_usage_task(move || load_cache_misses(&*open_usage_database()?, &query)).await
 }
 
 /// One request of a thread, with what it takes to price it.

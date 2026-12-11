@@ -347,7 +347,7 @@ pub(crate) struct NamedPullRequests {
 pub(crate) async fn get_pull_request_states(pull_requests: Vec<PullRequestLink>) -> Result<NamedPullRequests, String> {
     let now_ms = Local::now().timestamp_millis();
     let (named, due) = run_usage_task(move || {
-        let states = load_states(&open_usage_database()?)?;
+        let states = load_states(&*open_usage_database()?)?;
         Ok(named_pull_requests(&pull_requests, &states, now_ms))
     })
     .await?;
@@ -496,7 +496,7 @@ async fn check_with_github(pull_requests: Vec<PullRequestRef>) -> Outcome {
     };
     let stored = run_usage_task(move || {
         let _write_guard = lock_usage_writes();
-        store_states(&mut open_usage_database()?, &states)
+        store_states(&mut *open_usage_database()?, &states)
     })
     .await;
     match stored {

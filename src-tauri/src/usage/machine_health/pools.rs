@@ -527,7 +527,7 @@ fn delete_pool(connection: &mut Connection, id: &str) -> Result<(), String> {
 /// Every machine pool, with its members, their weights, and its limits.
 #[tauri::command]
 pub(crate) async fn get_pools() -> Result<Vec<MachinePool>, String> {
-    run_usage_task(|| read_pools(&open_usage_database()?)).await
+    run_usage_task(|| read_pools(&*open_usage_database()?)).await
 }
 
 /// Adds a pool, or changes one. A pool given an id that isn't saved is added with it, so Undo after
@@ -575,7 +575,7 @@ pub(crate) async fn preview_pools(state: tauri::State<'_, MachineHealthState>, w
     if watching == Some(true) {
         state.touch();
     }
-    let pools = run_usage_task(|| read_pools(&open_usage_database()?)).await?;
+    let pools = run_usage_task(|| read_pools(&*open_usage_database()?)).await?;
     let (readings, interval_ms) = {
         let inner = state.lock();
         (readings(&inner), inner.interval_ms)

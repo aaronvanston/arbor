@@ -793,7 +793,7 @@ pub(super) async fn reconcile(app: &tauri::AppHandle) -> Result<bool, String> {
         match result {
             Ok(_) => {
                 let (id, value) = (record.id.clone(), value.clone());
-                run_usage_task(move || store::set_setting(&open_usage_database()?, &format!("{PLACED}{id}"), &value)).await?;
+                run_usage_task(move || store::set_setting(&*open_usage_database()?, &format!("{PLACED}{id}"), &value)).await?;
                 changed = true;
             }
             Err(error) => {
@@ -805,7 +805,7 @@ pub(super) async fn reconcile(app: &tauri::AppHandle) -> Result<bool, String> {
         let Ok(machine) = machine_named(app, placed_machine(value)) else { continue };
         if call(&machine, &remove_script(id)).await.is_ok() {
             let id = id.clone();
-            run_usage_task(move || store::remove_setting(&open_usage_database()?, &format!("{PLACED}{id}"))).await?;
+            run_usage_task(move || store::remove_setting(&*open_usage_database()?, &format!("{PLACED}{id}"))).await?;
             changed = true;
         }
     }
@@ -839,7 +839,7 @@ pub(super) async fn sync(app: &tauri::AppHandle, now: bool) -> Result<bool, Stri
         let key = format!("{SINCE}{name}");
         let since = run_usage_task({
             let key = key.clone();
-            move || store::setting(&open_usage_database()?, &key)
+            move || store::setting(&*open_usage_database()?, &key)
         })
         .await?;
         // A machine that doesn't answer is asked again next time; its runs carry on there regardless.

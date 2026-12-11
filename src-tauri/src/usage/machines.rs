@@ -116,7 +116,7 @@ pub(crate) async fn get_usage_machine_assignments(
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<Vec<MachineAssignment>, String> {
     let config = gui_config_state.snapshot()?;
-    run_usage_task(move || load_assignments(&open_usage_database()?, &config)).await
+    run_usage_task(move || load_assignments(&*open_usage_database()?, &config)).await
 }
 
 #[tauri::command]
