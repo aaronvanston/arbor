@@ -129,6 +129,9 @@ const TAILSCALE_RETRIES: [Duration; 2] = [Duration::from_secs(10), Duration::fro
 
 /// What Grove knows of a machine that rarely changes (model, chip, OS version) is asked again this often.
 const GROVE_FACTS_REFRESH_MS: i64 = 10 * 60 * 1000;
+/// When Grove's error hides SSH's own reason, re-run the fallback `ssh true` diagnostic at most this often
+/// while the machine stays down, instead of spawning a hanging SSH probe every minute.
+const SSH_CAUSE_COOLDOWN_MS: i64 = 5 * 60 * 1000;
 /// Without a working Grove, machines are sampled with Arbor's own script for one more release; after that they're
 /// only checked for being reachable.
 const LEGACY_SAMPLER: bool = true;
@@ -689,6 +692,8 @@ struct MachineSeries {
     /// The address `ping_target` resolves to, for the Tailscale path.
     address: Option<IpAddr>,
     path: Option<NetworkPath>,
+    /// When a fallback `ssh true` last diagnosed a Grove failure for this machine, and what it said.
+    ssh_cause_check: Option<(i64, String)>,
     agents: agents::MachineAgents,
     transcripts: transcripts::TranscriptScans,
     attention: attention::AttentionLog,
@@ -714,6 +719,7 @@ impl MachineSeries {
             ping_target: None,
             address: None,
             path: None,
+            ssh_cause_check: None,
             agents: agents::MachineAgents::default(),
             transcripts: transcripts::TranscriptScans::default(),
             attention: attention::AttentionLog::default(),
@@ -1339,11 +1345,13 @@ fn record_result(
             series.counters = counters;
             series.reason = reason;
             series.error = None;
+            series.ssh_cause_check = None;
             series.last_ok_at = Some(at_ms);
             series.push(point);
         }
         Ok(None) => {
             series.error = None;
+            series.ssh_cause_check = None;
             series.last_ok_at = Some(at_ms);
             series.trim(at_ms);
         }
@@ -1428,9 +1436,35 @@ async fn read_machine(state: &MachineHealthState, machine: Machine, plan: Plan, 
     let sampled = match read.await {
         // Grove keeps only ssh's last line, the same for an unknown host key and a changed one, and finds a refused login
         // only as a connection that closed, so ssh is asked why: "Permission denied" is a login to fix, not a machine
-        // that's away.
+        // that's away. Reuse that diagnosis for SSH_CAUSE_COOLDOWN_MS while the machine stays down.
         Err(error) if !machine.is_local() && host_keys::hides_ssh_cause(&error) => {
-            Err(run_checked(&machine, MachineOp::HealthCheck, "true\n", SAMPLE_TIMEOUT).await.err().unwrap_or(error))
+            let cached = state
+                .lock()
+                .series
+                .get(machine.name())
+                .and_then(|series| series.ssh_cause_check.as_ref())
+                .filter(|(checked_at, _)| now_ms - *checked_at < SSH_CAUSE_COOLDOWN_MS)
+                .map(|(_, cause)| cause.clone());
+            if let Some(cause) = cached {
+                Err(cause)
+            } else {
+                let checked = run_checked(&machine, MachineOp::HealthCheck, "true\n", SAMPLE_TIMEOUT).await;
+                let cause = match checked {
+                    Err(cause) => {
+                        if let Some(series) = state.lock().series.get_mut(machine.name()) {
+                            series.ssh_cause_check = Some((now_ms, cause.clone()));
+                        }
+                        cause
+                    }
+                    Ok(_) => {
+                        if let Some(series) = state.lock().series.get_mut(machine.name()) {
+                            series.ssh_cause_check = None;
+                        }
+                        error
+                    }
+                };
+                Err(cause)
+            }
         }
         sampled => sampled,
     };
@@ -1828,14 +1862,14 @@ fn this_mac(hosts: &[MachineHost], local_names: &[String]) -> ThisMac {
 /// Read from the saved list rather than the sampler's, which catches up with a save a moment later.
 #[tauri::command]
 pub(crate) async fn get_this_mac(state: tauri::State<'_, MachineHealthState>) -> Result<ThisMac, String> {
-    let hosts = run_usage_task(|| load_hosts(&open_usage_database()?)).await?;
+    let hosts = run_usage_task(|| load_hosts(&*open_usage_database()?)).await?;
     let local_names = state.lock().local_names.clone();
     Ok(this_mac(&hosts, &local_names))
 }
 
 #[tauri::command]
 pub(crate) async fn get_machine_hosts() -> Result<Vec<MachineHost>, String> {
-    run_usage_task(|| load_hosts(&open_usage_database()?)).await
+    run_usage_task(|| load_hosts(&*open_usage_database()?)).await
 }
 
 /// `removed` names machines to take off the list, from Machine hosts' Edit hosts; the other callers only add or update.

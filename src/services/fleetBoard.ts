@@ -779,6 +779,7 @@ let shownFingerprint = '';
 let failure = '';
 const readListeners = new Set<() => void>();
 const changeListeners = new Set<() => void>();
+const emit = (listeners: Set<() => void>) => listeners.forEach((listener) => listener());
 const subscribe = (listeners: Set<() => void>) => (listener: () => void) => {
   listeners.add(listener);
   return () => listeners.delete(listener);
@@ -788,21 +789,26 @@ const subscribeChanges = subscribe(changeListeners);
 const getSources = () => sources;
 const getShown = () => shown;
 const getFailure = () => failure;
+const readMarks = (asked = askedStore.read()): FleetMarks => ({ snoozes: snoozeStore.read(), seen: seenStore.read(), asked });
 
 export function setFleetSources(next: FleetSources) {
   const asked = askedStore.read();
   const remembered = rememberQuestions(asked, next);
   if (remembered !== asked) askedStore.write(remembered);
   sources = next;
-  const fingerprint = fleetBoardFingerprint(buildFleetBoard(next, { now: Date.now(), snoozes: snoozeStore.read(), seen: seenStore.read(), asked: remembered }));
+  const marks = readMarks(remembered);
+  const now = Date.now();
+  const board = buildFleetBoard(next, { now, ...marks });
+  const fingerprint = fleetBoardFingerprint(board);
   const changed = shown === null || failure !== '' || fingerprint !== shownFingerprint;
   failure = '';
   if (changed) {
     shown = next;
     shownFingerprint = fingerprint;
-    changeListeners.forEach((listener) => listener());
+    shared = { current: next, marks, clock: -1, now, board };
+    emit(changeListeners);
   }
-  readListeners.forEach((listener) => listener());
+  emit(readListeners);
 }
 
 /** The sources as last read, or null before the first read. */
@@ -818,8 +824,8 @@ export const onFleetBoardChange = subscribeChanges;
 export function setFleetFailure(error: string) {
   if (error === failure) return;
   failure = error;
-  changeListeners.forEach((listener) => listener());
-  readListeners.forEach((listener) => listener());
+  emit(changeListeners);
+  emit(readListeners);
 }
 
 /** Reads the sources again, for the monitor and a Retry. */
@@ -833,7 +839,7 @@ export async function loadFleetSources() {
 
 /** The board as it stands now, or null before the first read. */
 export const currentFleetBoard = (now = Date.now()) =>
-  sources ? buildFleetBoard(sources, { now, snoozes: snoozeStore.read(), seen: seenStore.read(), asked: askedStore.read() }) : null;
+  sources ? buildFleetBoard(sources, { now, ...readMarks() }) : null;
 
 /**
  * The reporter waits the Needs you alerts leave out, by session id: those that landed on a snoozed row. A row only
@@ -844,13 +850,16 @@ export function snoozedWaitIds(board: FleetBoard | null) {
   return new Set((board?.snoozed ?? []).flatMap((row) => (row.sources.includes('reporter') && row.agentSessionId ? [row.agentSessionId] : [])));
 }
 
+const useStored = <T,>(store: { subscribe: (listener: () => void) => () => void; read: () => T }) =>
+  useSyncExternalStore(store.subscribe, store.read, store.read);
+
 /** The live board, rebuilt as the sources, snoozes and seen marks change and once a minute. Null before the first read. */
 export function useFleetBoard(): { board: FleetBoard | null; failure: string; now: number } {
   const current = useSyncExternalStore(subscribeChanges, getShown, getShown);
   const error = useSyncExternalStore(subscribeChanges, getFailure, getFailure);
-  const snoozes = useSyncExternalStore(snoozeStore.subscribe, snoozeStore.read, snoozeStore.read);
-  const seen = useSyncExternalStore(seenStore.subscribe, seenStore.read, seenStore.read);
-  const asked = useSyncExternalStore(askedStore.subscribe, askedStore.read, askedStore.read);
+  const snoozes = useStored(snoozeStore);
+  const seen = useStored(seenStore);
+  const asked = useStored(askedStore);
   const clock = useQuotaClock();
   const { board, now } = sharedBoard(current, { snoozes, seen, asked }, clock);
   return useMemo(() => ({ board, failure: error, now }), [board, error, now]);
@@ -869,13 +878,14 @@ const getT3Found = () => shown?.t3Found ?? false;
  */
 let shared: { current: FleetSources | null; marks: FleetMarks; clock: number; board: FleetBoard | null; now: number } | null = null;
 function sharedBoard(current: FleetSources | null, marks: FleetMarks, clock: number) {
-  const same = shared && shared.current === current && shared.clock === clock
-    && shared.marks.snoozes === marks.snoozes && shared.marks.seen === marks.seen && shared.marks.asked === marks.asked;
-  if (!shared || !same) {
-    const now = Math.max(clock, Date.now());
-    const newest = current ? (sources ?? current) : null;
-    shared = { current, marks, clock, now, board: newest ? buildFleetBoard(newest, { now, ...marks }) : null };
+  if (shared && shared.current === current && shared.marks.snoozes === marks.snoozes && shared.marks.seen === marks.seen && shared.marks.asked === marks.asked
+    && (shared.clock === clock || (shared.clock < 0 && shared.now >= clock))) {
+    shared.clock = clock;
+    return shared;
   }
+  const now = Math.max(clock, Date.now());
+  const newest = current ? (sources ?? current) : null;
+  shared = { current, marks, clock, now, board: newest ? buildFleetBoard(newest, { now, ...marks }) : null };
   return shared;
 }
 

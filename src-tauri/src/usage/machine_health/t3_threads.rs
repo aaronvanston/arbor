@@ -559,7 +559,7 @@ fn thread_from_row(row: &[SqlValue], offset_ms: i64, titled: bool) -> Option<T3T
 }
 
 /// What the schema probe found.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct Probe {
     /// The migrations table was read.
     read: bool,
@@ -840,23 +840,48 @@ fn values(row: &rusqlite::Row<'_>, count: usize) -> rusqlite::Result<Vec<SqlValu
     (0..count).map(|index| row.get::<_, SqlValue>(index)).collect()
 }
 
+/// Validated schema probes cached by `(db_path, PRAGMA schema_version, newest_migration)` so
+/// 5-second local polls skip re-querying `sqlite_master` and `pragma_table_info` across 34 columns
+/// whenever T3 Code's schema has not changed.
+static LOCAL_PROBE_CACHE: LazyLock<Mutex<HashMap<(PathBuf, i64, Option<i64>), Probe>>> =
+    LazyLock::new(Default::default);
+const LOCAL_PROBE_CACHE_MAX: usize = 16;
+
 /// The probe, then the threads when it passes, in one transaction so they come from one snapshot.
-fn query_database(connection: &Connection, read: &mut ChannelRead) -> rusqlite::Result<()> {
+fn query_database(connection: &Connection, database: &Path, read: &mut ChannelRead) -> rusqlite::Result<()> {
     connection.execute_batch("BEGIN")?;
     let result = (|| {
+        let schema_version: i64 = connection.pragma_query_value(None, "schema_version", |row| row.get(0))?;
         read.probe.newest = connection.query_row(&LOCAL_SQL.newest, [], |row| row.get::<_, Option<i64>>(0))?;
         read.probe.read = true;
-        let mut statement = connection.prepare(&LOCAL_SQL.slots)?;
-        let slots = statement.query_map([], |row| values(row, SLOT_COLUMNS.len()))?;
-        for slot in slots {
-            if let [SqlValue::Integer(id), SqlValue::Text(name)] = &slot?[..] {
-                read.probe.slots.push((*id, name.clone()));
+        let cache_key = (database.to_path_buf(), schema_version, read.probe.newest);
+        let cached = LOCAL_PROBE_CACHE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cache_key)
+            .cloned();
+        if let Some(probe) = cached {
+            read.probe = probe;
+        } else {
+            let mut statement = connection.prepare(&LOCAL_SQL.slots)?;
+            let slots = statement.query_map([], |row| values(row, SLOT_COLUMNS.len()))?;
+            for slot in slots {
+                if let [SqlValue::Integer(id), SqlValue::Text(name)] = &slot?[..] {
+                    read.probe.slots.push((*id, name.clone()));
+                }
             }
-        }
-        let mut statement = connection.prepare(&LOCAL_SQL.columns)?;
-        let columns = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
-        for column in columns {
-            read.probe.columns.insert(column?);
+            let mut statement = connection.prepare(&LOCAL_SQL.columns)?;
+            let columns = statement.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+            for column in columns {
+                read.probe.columns.insert(column?);
+            }
+            if read.probe.skipped().is_none() {
+                let mut cache = LOCAL_PROBE_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                if cache.len() >= LOCAL_PROBE_CACHE_MAX && !cache.contains_key(&cache_key) {
+                    cache.clear();
+                }
+                cache.insert(cache_key, read.probe.clone());
+            }
         }
         if read.probe.skipped().is_none() {
             let mut statement = connection.prepare(if titles() { &LOCAL_SQL.data_titled } else { &LOCAL_SQL.data })?;
@@ -888,10 +913,11 @@ fn unchanged_during<T>(dir: &Path, read: impl FnOnce() -> T) -> Option<T> {
 /// The database as it lies, or None when it can't be opened so or changed while it was read.
 fn read_immutable(kind: T3ChannelKind, dir: &Path) -> Option<ChannelRead> {
     unchanged_during(dir, || {
-        let connection = open_immutable(&dir.join(DATABASE_FILE)).ok()?;
+        let database = dir.join(DATABASE_FILE);
+        let connection = open_immutable(&database).ok()?;
         let mut read = ChannelRead::new(kind);
         read.mode = ReadMode::Immutable;
-        read.failed = query_database(&connection, &mut read).is_err();
+        read.failed = query_database(&connection, &database, &mut read).is_err();
         Some(read)
     })
     .flatten()
@@ -913,8 +939,9 @@ fn read_channel(kind: T3ChannelKind, dir: &Path, server_running: bool) -> Channe
     }
     let mut read = ChannelRead::new(kind);
     read.server_running = server_running;
-    match open_readonly(&dir.join(DATABASE_FILE)) {
-        Ok(connection) => read.failed = query_database(&connection, &mut read).is_err(),
+    let database = dir.join(DATABASE_FILE);
+    match open_readonly(&database) {
+        Ok(connection) => read.failed = query_database(&connection, &database, &mut read).is_err(),
         Err(_) => match (!server_running).then(immutable).flatten() {
             Some(read) => return read,
             None => read.failed = true,

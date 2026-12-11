@@ -26,9 +26,10 @@ function readCollectorStatus(): Promise<UsageCollectorStatus> {
 
 /**
  * The usage collector's status, read every `refreshMs` while the window is visible. It's a cheap read
- * of the collector's in-memory state, so polling is enough to follow along.
+ * of the collector's in-memory state, so polling is enough to follow along. Pass `trackCheckedAt = false`
+ * when the caller doesn't show a relative timestamp so unchanged polls don't re-render it.
  */
-export function useCollectorStatus(refreshMs: number) {
+export function useCollectorStatus(refreshMs: number, trackCheckedAt = true) {
   const [status, setStatus] = useState<UsageCollectorStatus | null>(null);
   const [loadError, setLoadError] = useState('');
   const [checkedAt, setCheckedAt] = useState(() => Date.now());
@@ -39,13 +40,13 @@ export function useCollectorStatus(refreshMs: number) {
       try {
         const next = await readCollectorStatus();
         if (canceled) return;
-        setStatus(next);
+        setStatus((prev) => (prev && prev.state === next.state && prev.message === next.message && prev.lastCollectedAt === next.lastCollectedAt && prev.totalRecords === next.totalRecords ? prev : next));
         setLoadError('');
       } catch (error) {
         if (canceled) return;
         setLoadError(String(error));
       }
-      setCheckedAt(Date.now());
+      if (trackCheckedAt) setCheckedAt(Date.now());
     };
     void refresh();
     const stopTimer = pacedInterval(() => {
@@ -55,7 +56,7 @@ export function useCollectorStatus(refreshMs: number) {
       canceled = true;
       stopTimer();
     };
-  }, [refreshMs]);
+  }, [refreshMs, trackCheckedAt]);
 
   return { status, loadError, checkedAt };
 }
@@ -65,6 +66,6 @@ export function useCollectorStatus(refreshMs: number) {
  * blame its filters. Null until the collector has answered.
  */
 export function useNothingRecorded() {
-  const { status } = useCollectorStatus(30_000);
+  const { status } = useCollectorStatus(30_000, false);
   return status ? status.totalRecords === 0 : null;
 }

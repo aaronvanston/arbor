@@ -13,7 +13,7 @@ const REFRESH_MS = 15_000;
  */
 export function UsageCollectorBanner({ onOpenData }: { onOpenData?: () => void }) {
   const { t } = useI18n();
-  const { status } = useCollectorStatus(REFRESH_MS);
+  const { status } = useCollectorStatus(REFRESH_MS, false);
   if (status?.state !== 'error') return null;
   return (
     <Alert
