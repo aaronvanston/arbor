@@ -1556,13 +1556,17 @@ fn main() {
         }
     };
     product_analytics::start();
-    let initial_window_size = configured_window_size(&gui_config);
+    let mut initial_window_size = configured_window_size(&gui_config);
     let start_hidden = should_start_hidden(&gui_config);
 
+    let rest = window_rest::RestState::default();
     let mut context = tauri::generate_context!();
     if start_hidden {
         if let Some(window) = context.config_mut().app.windows.first_mut() {
             window.url = tauri::WebviewUrl::App("index.html?boot=background".into());
+            if cfg!(target_os = "macos") {
+                rest.silent_start(window, &mut initial_window_size);
+            }
         }
     }
     let app = tauri::Builder::default()
@@ -1583,7 +1587,7 @@ fn main() {
         .manage(compute::ComputeState::default())
         .manage(GuiConfigState::new(gui_config))
         .manage(MainWindowSizeState::new(initial_window_size))
-        .manage(window_rest::RestState::default())
+        .manage(rest)
         .manage(LaunchShowState::default())
         .manage(quit_guard::QuitGuardState::default())
         .manage(saved_store::SavedStoreState::default())
@@ -1612,6 +1616,8 @@ fn main() {
         if let tauri::WindowEvent::Focused(focused) = event {
             usage::machine_health::t3_threads::window_focus(*focused);
         }
+        // Neither a hidden resize nor changing displays while closed should replace the user's size.
+        if window.state::<window_rest::RestState>().is_compact() { return; }
         let observed_size = match event {
             tauri::WindowEvent::Resized(physical_size) => {
                 window.scale_factor().ok().and_then(|scale_factor| {
@@ -1657,8 +1663,10 @@ fn main() {
             // First, before anything can make a management request.
             management_api::remember_app(app.handle());
             move_legacy_login_item(app.handle());
-            if let Err(error) = restore_main_window_size(app.handle()) {
-                eprintln!("{error}");
+            if !app.state::<window_rest::RestState>().is_compact() {
+                if let Err(error) = restore_main_window_size(app.handle()) {
+                    eprintln!("{error}");
+                }
             }
             // Before the window is shown, so its first frame is already at the saved zoom.
             zoom::apply_saved_zoom(app.handle());

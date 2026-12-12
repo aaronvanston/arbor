@@ -618,6 +618,11 @@ pub(crate) fn show_main_window_on_main_thread(app_handle: &tauri::AppHandle) {
         return;
     };
     settle_launch_show(app_handle);
+    if app_handle.state::<crate::window_rest::RestState>().take_compact() {
+        if let Err(error) = restore_main_window_size(app_handle) {
+            eprintln!("{error}");
+        }
+    }
     set_macos_dock_visible(app_handle, true);
     if let Err(error) = window.show() {
         eprintln!("Failed to show main window: {error}");

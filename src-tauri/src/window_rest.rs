@@ -3,6 +3,7 @@
 //! the old page hands over. Never destroy the last window, or a window that has since been reopened.
 use super::*;
 use std::sync::atomic::AtomicU64;
+use tauri::utils::config::WindowConfig;
 use tokio::sync::oneshot;
 
 const FIRST: &str = "main";
@@ -12,6 +13,7 @@ const WAIT: Duration = Duration::from_secs(20);
 #[derive(Default)]
 pub(crate) struct RestState {
     other: AtomicBool,
+    compact: AtomicBool,
     sequence: AtomicU64,
     pending: Mutex<Option<Pending>>,
 }
@@ -23,7 +25,31 @@ struct Pending {
     handoff: Option<oneshot::Sender<String>>,
 }
 
+// A monitor-only page needs no large Retina backing surfaces. WebKit may also keep the
+// previous process around for a while. Restore the user's size only when they reopen.
+fn compact_config(config: &mut WindowConfig) {
+    config.width = f64::from(MIN_MAIN_WINDOW_WIDTH);
+    config.height = f64::from(MIN_MAIN_WINDOW_HEIGHT);
+    config.visible = false;
+    config.focus = false;
+}
+
 impl RestState {
+    pub(crate) fn silent_start(&self, config: &mut WindowConfig, saved: &mut Option<SavedWindowSize>) {
+        saved.get_or_insert_with(|| normalized_saved_window_size(config.width.round() as u32, config.height.round() as u32));
+        compact_config(config);
+        self.compact.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_compact(&self) -> bool {
+        self.compact.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn take_compact(&self) -> bool {
+        self.compact.swap(false, Ordering::SeqCst)
+    }
+
     fn label(&self) -> &'static str {
         if self.other.load(Ordering::SeqCst) {
             OTHER
@@ -73,6 +99,7 @@ pub(crate) fn is_app_window(label: &str) -> bool {
 
 fn closed(window: &tauri::WebviewWindow) -> bool {
     window.label() == active(window)
+        && !window.state::<RestState>().is_compact()
         && !window.is_visible().unwrap_or(true)
         && !window.is_minimized().unwrap_or(true)
         && !window.is_fullscreen().unwrap_or(true)
@@ -105,20 +132,15 @@ pub(crate) async fn prepare_window_rest(window: tauri::WebviewWindow) -> Option<
     }
     let (id, loaded) = state.stage(label)?;
     config.label = label.into();
-    config.visible = false;
-    config.focus = false;
+    compact_config(&mut config);
     config.url = tauri::WebviewUrl::App(format!("index.html?boot=background&standby={id}").into());
     let new = tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build());
     let Ok(new) = new else {
         discard(app, id);
         return None;
     };
-    // A physical size without its screen is ambiguous on a mixture of Retina and external displays.
-    let placed = window
-        .outer_position()
-        .and_then(|position| new.set_position(position))
-        .and_then(|()| window.inner_size())
-        .and_then(|size| new.set_size(size));
+    // Stay on the same display; the size is restored in logical points on reveal.
+    let placed = window.outer_position().and_then(|position| new.set_position(position));
     if placed.is_err() || !matches!(tokio::time::timeout(WAIT, loaded).await, Ok(Ok(()))) || !closed(&window) {
         discard(app, id);
         return None;
@@ -177,10 +199,19 @@ fn transfer(window: tauri::WebviewWindow, id: u64, carry: Option<String>) -> boo
         if sender.is_closed() {
             return false;
         }
+        let Some(size) = window
+            .inner_size()
+            .ok()
+            .zip(window.scale_factor().ok())
+            .and_then(|(size, scale)| logical_window_size_from_physical(&size, scale))
+        else {
+            return false;
+        };
         bridge.handoff(|| {
-            if window.destroy().is_err() {
+            if app.state::<MainWindowSizeState>().replace(size).is_err() || window.destroy().is_err() {
                 return false;
             }
+            state.compact.store(true, Ordering::SeqCst);
             state.other.store(next.label == OTHER, Ordering::SeqCst);
             let _ = sender.send(carry);
             true
@@ -195,6 +226,30 @@ fn transfer(window: tauri::WebviewWindow, id: u64, carry: Option<String>) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_monitor_window_never_saves_its_small_size_over_the_users() {
+        for prior in [None, Some(SavedWindowSize { width: 1840, height: 920 })] {
+            let mut config = WindowConfig {
+                width: 1280.,
+                height: 800.,
+                ..Default::default()
+            };
+            let state = RestState::default();
+            let mut saved = prior;
+            assert!(!state.is_compact());
+            state.silent_start(&mut config, &mut saved);
+            assert!(state.is_compact());
+            assert!(!config.visible && !config.focus);
+            assert_eq!(
+                (config.width, config.height),
+                (f64::from(MIN_MAIN_WINDOW_WIDTH), f64::from(MIN_MAIN_WINDOW_HEIGHT))
+            );
+            assert_eq!(saved.unwrap(), prior.unwrap_or(SavedWindowSize { width: 1280, height: 800 }));
+            assert!(state.take_compact());
+            assert!(!state.take_compact());
+        }
+    }
 
     #[tokio::test]
     async fn only_the_staged_window_can_wait_and_only_the_incumbent_runs_until_transfer() {
