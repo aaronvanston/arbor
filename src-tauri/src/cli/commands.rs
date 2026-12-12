@@ -860,6 +860,16 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "get_proxmox_history",
+        access: Access::Read,
+        summary: "Proxmox CPU, memory, I/O wait and network history for the online nodes of a monitored datacenter, or one node. Pick hour, day, week or month. Missing readings are null.",
+        args: &[
+            ArgSpec { name: "dcId", ts_type: "string", optional: false },
+            ArgSpec { name: "node", ts_type: "string | null", optional: true },
+            ArgSpec { name: "period", ts_type: "ProxmoxPeriod", optional: false },
+        ],
+    },
+    CommandSpec {
         name: "disconnect_compute_provider",
         access: Access::Confirm,
         summary: "Forgets a provider's key and everything read from it. Links are kept.",
@@ -2479,6 +2489,7 @@ pub(crate) async fn call(app: &tauri::AppHandle, name: &str, args: &Value) -> Op
             let args = args.clone();
             blocking(move || done(crate::compute::get_compute_sandbox_history(app.clone(), arg(&args, "provider")?, arg(&args, "sandboxId")?))).await
         }
+        "get_proxmox_history" => async { done(Box::pin(crate::compute::get_proxmox_history(app.clone(), arg(&args, "dcId")?, arg(&args, "node")?, arg(&args, "period")?)).await) }.await,
         "disconnect_compute_provider" => async { done(Box::pin(crate::compute::disconnect_compute_provider(app.clone(), arg(&args, "provider")?)).await) }.await,
         "link_compute_sandbox" => async { done(Box::pin(crate::compute::link_compute_sandbox(app.clone(), arg(&args, "provider")?, arg(&args, "sandboxId")?, arg(&args, "machine")?, arg(&args, "session")?)).await) }.await,
         "unlink_compute_sandbox" => async { done(Box::pin(crate::compute::unlink_compute_sandbox(app.clone(), arg(&args, "provider")?, arg(&args, "sandboxId")?)).await) }.await,

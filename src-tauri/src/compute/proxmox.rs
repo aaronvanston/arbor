@@ -24,6 +24,7 @@ use std::time::Duration;
 
 mod backups;
 mod config;
+pub(super) mod history;
 mod inventory;
 mod model;
 mod storage;
@@ -225,6 +226,7 @@ pub(crate) fn allows(path: &str) -> bool {
     }
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["", "cluster", "backup", id, "included_volumes"] => identifier(id),
+        ["", "nodes", node, query] if query.starts_with("rrddata?") => valid_node(node) && history::allowed_query(query),
         ["", "nodes", node, query] if query.starts_with("tasks?") => {
             valid_node(node)
                 && query.strip_prefix("tasks?typefilter=vzdump&since=").and_then(|q| q.split_once("&limit=")).is_some_and(

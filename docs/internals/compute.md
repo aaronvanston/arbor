@@ -60,7 +60,17 @@ A changed identity pauses the connection until the user removes or replaces the 
 names or VMIDs. Only one endpoint supplies a list; a rate limit applies across all of them. With monitoring on, one resource list supplies
 both projections. Only the sandbox pool can supply sandboxes, never templates, warm standbys or ambiguous guests. The
 separate inventory can't enter counts, ownership or forgotten checks. A missing lease read isn't disabled auto-stop.
-Headroom reports observed memory, not a promise that placement will succeed.
+Pool totals use online nodes. CPU usage is weighted by logical CPU count. Host RAM usage and configured limits for
+running guests are separate, and only one node can host a guest. Per-pool totals use each running guest's own
+CPU and memory readings, which exclude host work and can account for cache differently. They include warm
+standbys even though the sandbox list excludes them. Proxmox reports free storage after reservations.
+Shared mounts count once per store ID, while local stores with the same ID count once per node. Store totals can
+overlap when different stores share physical disks.
+
+The dashboard reads Proxmox's own history on demand. It selects the current online members of one monitored
+datacenter or a single listed node and checks pinned identity before reading. At each timestamp, a missing value
+on any selected host leaves a gap for that metric across the pool. Network rates sum node traffic, including
+traffic between nodes. Peaks refer to Proxmox bucket averages. History stays out of snapshots and alerts.
 
 The list, membership, configs, thin pools, storage and backup jobs have independent observation times. Storage details
 can activate a store, so known outages aren't probed. Reused readings and link events don't advance an incident or

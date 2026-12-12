@@ -916,3 +916,85 @@ fn a_shared_backup_store_is_read_once_and_another_dc_never_supplies_evidence() {
         assert!(!serde_json::to_string(&dc).unwrap().contains("SECRET"));
     }
 }
+
+#[test]
+fn pooled_history_weights_each_sample_and_leaves_missing_metrics_unknown() {
+    let (http, mut live) = setup();
+    http.answer("/cluster/resources", 200, json!({"data":[
+        {"type":"node","node":"node-a","status":"online","maxcpu":4,"cpu":0.4,"mem":80,"maxmem":100},
+        {"type":"node","node":"node-b","status":"online","maxcpu":12,"cpu":0.2,"mem":70,"maxmem":100},
+        {"type":"node","node":"node-c","status":"offline","maxcpu":64},
+        {"type":"lxc","node":"node-a","vmid":400,"pool":"core","status":"running","maxcpu":2.5,"maxmem":140,"mem":28,"cpu":0.4},
+        {"type":"qemu","node":"node-a","vmid":401,"status":"stopped","maxcpu":8,"maxmem":40},
+        {"type":"lxc","node":"node-a","vmid":402,"template":1,"maxcpu":8,"maxmem":80}
+    ]}).to_string());
+    let snap = round(&http, &mut live, 0);
+    let first = &snap.datacenters[0].inventory.as_ref().unwrap().nodes[0];
+    assert_eq!(first.logical_cpus, Some(4.));
+    assert_eq!(first.allocated_cpus, Some(2.5));
+    assert_eq!(first.allocated_ram, Some(140.));
+    assert_eq!(first.pools.len(), 1);
+    let pool = &first.pools[0];
+    assert_eq!(pool.name.as_deref(), Some("core"));
+    assert_eq!(pool.running, 1);
+    assert_eq!(pool.busy_cpus, Some(1.));
+    assert_eq!(pool.allocated_cpus, Some(2.5));
+    assert_eq!(pool.used_ram, Some(28.));
+    assert_eq!(pool.allocated_ram, Some(140.));
+    let state = ComputeState::default();
+    let id = Connection::Dc("lab".into());
+    state.lock().providers.insert(id.clone(), live);
+    let read = |name| tauri::async_runtime::block_on(proxmox::history::read(&state, &http, "lab".into(), name, ProxmoxPeriod::Day));
+    let path = "/nodes/node-a/rrddata?timeframe=day&cf=AVERAGE";
+    http.answer(path, 200, json!({"data":[
+        {"time":1800000060,"cpu":1,"maxcpu":4,"iowait":0.25,"memused":10,"netin":8,"netout":0,"notes":"SECRET"},
+        {"time":1800000000,"maxcpu":4,"cpu":0,"memused":9},
+        {"time":1800000120,"cpu":0.5,"maxcpu":4,"memused":11}
+    ]}).to_string());
+    http.answer("/nodes/node-b/rrddata?timeframe=day&cf=AVERAGE", 200, json!({"data":[
+        {"time":1800000060,"cpu":0,"maxcpu":12,"iowait":0,"memused":14,"netin":12,"netout":0},
+        {"time":1800000120,"maxcpu":12,"memused":-1}
+    ]}).to_string());
+    let points = read(None).unwrap();
+    assert_eq!(points.len(), 3);
+    assert_eq!(points[0].cpu, None);
+    assert_eq!(points[1].at_ms, 1_800_000_060_000);
+    assert_eq!(points[1].cpu, Some(0.25));
+    assert_eq!(points[1].io_wait, Some(0.0625));
+    assert_eq!(points[1].used_ram, Some(24.));
+    assert_eq!(points[1].received, Some(20.));
+    assert_eq!(points[1].sent, Some(0.));
+    assert_eq!(points[2].cpu, None);
+    assert_eq!(points[2].used_ram, None);
+    assert!(!serde_json::to_string(&points).unwrap().contains("SECRET"));
+    assert_eq!(read(Some("node-a")).unwrap()[0].cpu, Some(0.));
+    let before = http.asked();
+    for name in ["node-c", "unlisted", "../node-a"] {
+        assert!(read(Some(name)).is_err());
+    }
+    assert_eq!(http.asked(), before);
+    assert!(!before.iter().any(|p| p.starts_with("/nodes/node-c/rrddata")));
+    assert!(!proxmox::allows("/nodes/node-a/rrddata?timeframe=day&cf=AVERAGE&extra=1"));
+    assert!(!proxmox::allows("/nodes/../rrddata?timeframe=week&cf=AVERAGE"));
+    http.answer(path, 429, "");
+    assert!(read(Some("node-a")).is_err());
+    assert!(!state.lock().providers[&id].due(now_ms(), true));
+}
+
+#[test]
+fn history_requires_monitoring_and_the_pinned_cluster_even_after_a_good_inventory() {
+    let (http, mut live) = setup();
+    resources(&http, vec![]);
+    round(&http, &mut live, 0);
+    let state = ComputeState::default();
+    let id = Connection::Dc("lab".into());
+    state.lock().providers.insert(id.clone(), live);
+    let read = || tauri::async_runtime::block_on(proxmox::history::read(&state, &http, "lab".into(), None, ProxmoxPeriod::Hour));
+    http.answer("/cluster/status", 200, json!({"data":[{"type":"cluster","cluster-id":"other"}]}).to_string());
+    assert!(read().is_err());
+    assert!(!http.asked().iter().any(|p| p.contains("rrddata")));
+    state.lock().providers.get_mut(&id).unwrap().cache.proxmox.as_mut().unwrap().policy.enabled = false;
+    let before = http.asked();
+    assert!(read().is_err());
+    assert_eq!(http.asked(), before);
+}

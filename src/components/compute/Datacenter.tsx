@@ -28,6 +28,8 @@ import { Progress } from '../ui/progress';
 import { StatusDot } from '../ui/status-dot';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table';
 import { toast } from '../ui/toast';
+import { CompactPool, ResourcePool } from './ResourcePool';
+import { Meter } from '../ui/meter';
 import { CpuSparkline } from './parts';
 
 type Props = {
@@ -192,6 +194,7 @@ export function Infrastructure({ open, ...props }: Props & { open?: () => void }
   return (
     <button type="button" className="rounded-xl border p-3 text-start hover:bg-accent" onClick={open}>
       <DatacenterSummary {...props} />
+      <CompactPool dc={props.dc} />
     </button>
   );
 }
@@ -236,7 +239,7 @@ function DatacenterSummary({ dc, policy, nowMs, stale, displayName }: Props) {
       <span className={cn(attention > 0 && 'text-warning-foreground')}>
         {uncertain && !attention ? t('compute.dc.partial') : t('compute.dc.attention', { count: attention })}
       </span>
-      <WarmSummary dc={dc} policy={policy} />
+      <span>{t('compute.pool.warm')} <WarmSummary dc={dc} policy={policy} /></span>
       <span className="ms-auto">{t('compute.readAgo', { ago: formatAgo(dc.resourcesAtMs, nowMs) })}</span>
     </span>
   );
@@ -303,27 +306,7 @@ export const Datacenter = memo(function Datacenter(props: Props) {
             ))}
         </div>
       )}
-      {!environments && (
-        <InventoryTable
-          title={t('compute.dc.services')}
-          empty={t('compute.dc.noServices')}
-          columns={[
-            t('compute.dc.service'),
-            t('compute.dc.guest'),
-            t('compute.dc.uptime'),
-            t('compute.page.column.cpu'),
-            t('compute.dc.memory'),
-            t('compute.dc.disk'),
-            t('compute.dc.backup'),
-            t('compute.dc.lastBackup'),
-            t('compute.sandbox.open'),
-          ]}
-        >
-          {services.map((guest) => (
-            <ServiceRow key={serviceId(guest)} dc={dc} guest={guest} policy={policy} onOpen={onOpen} />
-          ))}
-        </InventoryTable>
-      )}
+      {(!detail || node) && <ResourcePool dc={dc} node={node} stale={stale} onNode={(name) => onOpen?.('node', name)} />}
       {(!detail || node) && (
         <InventoryTable
           title={t('compute.dc.nodes')}
@@ -350,12 +333,57 @@ export const Datacenter = memo(function Datacenter(props: Props) {
                   </span>
                 </span>
               </TableCell>
-              <TableCell>{node.cpu === null ? unknown : formatPercent(node.cpu)}</TableCell>
-              <TableCell>{bytes(node.usedRam)}</TableCell>
-              <TableCell>{bytes(node.availableRam)}</TableCell>
-              <TableCell>{bytes(node.allocatedRam)}</TableCell>
-              <TableCell>{node.runningGuests ?? unknown}</TableCell>
+              <TableCell>
+                {node.online && node.cpu !== null ? (
+                  <div className="flex items-center gap-2">
+                    <Meter value={node.cpu * 100} animated={false} tone="primary" className="w-14" />
+                    {formatPercent(node.cpu, 1)}
+                  </div>
+                ) : unknown}
+                {node.online && node.logicalCpus !== null && (
+                  <div className="text-xs text-muted-foreground">{t('compute.pool.threads', { count: node.logicalCpus })}</div>
+                )}
+              </TableCell>
+              <TableCell>
+                {node.online && node.usedRam !== null && node.availableRam !== null ? (
+                  <div className="flex items-center gap-2">
+                    <Meter value={100 * node.usedRam / (node.usedRam + node.availableRam)} animated={false} tone="primary" className="w-14" />
+                    {t('compute.dc.ratio', { used: bytes(node.usedRam), total: bytes(node.usedRam + node.availableRam) })}
+                  </div>
+                ) : unknown}
+              </TableCell>
+              <TableCell>{node.online ? bytes(node.availableRam) : unknown}</TableCell>
+              <TableCell>
+                {node.online ? bytes(node.allocatedRam) : unknown}
+                {node.online && node.allocatedRam !== null && node.usedRam !== null && node.availableRam !== null && (
+                  <div className="text-xs text-muted-foreground">
+                    {t('compute.pool.hostShare', { percent: formatPercent(node.allocatedRam / (node.usedRam + node.availableRam), 1) })}
+                  </div>
+                )}
+              </TableCell>
+              <TableCell>{node.online ? node.runningGuests ?? unknown : unknown}</TableCell>
             </TableRow>
+          ))}
+        </InventoryTable>
+      )}
+      {!environments && (
+        <InventoryTable
+          title={t('compute.dc.services')}
+          empty={t('compute.dc.noServices')}
+          columns={[
+            t('compute.dc.service'),
+            t('compute.dc.guest'),
+            t('compute.dc.uptime'),
+            t('compute.page.column.cpu'),
+            t('compute.dc.memory'),
+            t('compute.dc.disk'),
+            t('compute.dc.backup'),
+            t('compute.dc.lastBackup'),
+            t('compute.sandbox.open'),
+          ]}
+        >
+          {services.map((guest) => (
+            <ServiceRow key={serviceId(guest)} dc={dc} guest={guest} policy={policy} onOpen={onOpen} />
           ))}
         </InventoryTable>
       )}
@@ -367,6 +395,7 @@ export const Datacenter = memo(function Datacenter(props: Props) {
             t('compute.dc.store'),
             t('compute.dc.nodes'),
             t('compute.dc.capacity'),
+            t('compute.pool.used'),
             t('compute.dc.free'),
             t('compute.dc.data'),
             t('compute.dc.metadata'),
@@ -412,6 +441,14 @@ export const Datacenter = memo(function Datacenter(props: Props) {
                 )}
               </TableCell>
               <TableCell>{bytes(store.total)}</TableCell>
+              <TableCell>
+                {store.used !== null && store.total ? (
+                  <div className="flex items-center gap-2">
+                    <Meter value={100 * store.used / store.total} animated={false} tone="primary" className="w-14" />
+                    {bytes(store.used)}
+                  </div>
+                ) : unknown}
+              </TableCell>
               <TableCell>{bytes(store.available)}</TableCell>
               <TableCell>
                 <ThinMeter store={store} field="data" />

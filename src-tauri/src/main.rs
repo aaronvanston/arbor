@@ -1953,6 +1953,7 @@ fn main() {
             compute::get_compute,
             compute::refresh_compute,
             compute::get_compute_sandbox_history,
+            compute::get_proxmox_history,
             compute::connect_compute_provider,
             compute::disconnect_compute_provider,
             compute::open_compute_sandbox,

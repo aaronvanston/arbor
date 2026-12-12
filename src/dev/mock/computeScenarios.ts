@@ -4,7 +4,7 @@
  * prototype's (.scratch/remote-compute/prototype.html): cam-mbp, cedar-02 and ci-01 running six sandboxes, plan hours
  * 343 of 555.
  */
-import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbox, ComputeSession, ComputeSnapshot, ProxmoxDatacenter, ProxmoxGuest, ProxmoxInventory, Harness } from '../../native/types';
+import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbox, ComputeSession, ComputeSnapshot, ProxmoxDatacenter, ProxmoxGuest, ProxmoxInventory, ProxmoxPeriod, ProxmoxSample, Harness } from '../../native/types';
 
 /**
  * The `?compute=` scenarios. `none` (no provider connected) is the default, which keeps the perf gate's launch flat.
@@ -14,7 +14,7 @@ import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbo
 export const COMPUTE_SCENARIOS = [
   'none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
   'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working',
-  'dc-multi', 'dc-auditor', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
+  'dc-capacity', 'dc-multi', 'dc-auditor', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
   'dc', 'dc-warm', 'dc-stopped', 'dc-thin', 'dc-restricted', 'dc-empty', 'dc-stale', 'dc-quorum', 'dc-backup', 'dc-memory', 'dc-nas', 'dc-pending',
 ] as const;
 export type ComputeScenario = typeof COMPUTE_SCENARIOS[number];
@@ -347,7 +347,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
 export function computeScenarioSnapshot(scenario: ComputeScenario, now: number): ComputeSnapshot {
   const typical = () => typicalSeeds(now).map((seed) => sandbox(seed, now));
   switch (scenario) {
-    case 'dc-multi': case 'dc-auditor': case 'dc-failed-backup': case 'dc-stale-backup': case 'dc-no-archives': case 'dc-parity': case 'dc-failover': case 'dc-conflict': case 'dc-offline':
+    case 'dc-capacity': case 'dc-multi': case 'dc-auditor': case 'dc-failed-backup': case 'dc-stale-backup': case 'dc-no-archives': case 'dc-parity': case 'dc-failover': case 'dc-conflict': case 'dc-offline':
     case 'dc-pending': case 'dc': case 'dc-warm': case 'dc-stopped': case 'dc-thin': case 'dc-restricted': case 'dc-empty': case 'dc-stale': case 'dc-quorum': case 'dc-backup': case 'dc-memory': case 'dc-nas':
       return { providers: [mockDatacenter(scenario, now)] };
     case 'none': return { providers: [] };
@@ -432,7 +432,7 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     }
   }
   const empty = scenario === 'dc-empty';
-  const clustered = ['dc-quorum', 'dc-parity', 'dc-failover', 'dc-offline'].includes(scenario);
+  const clustered = ['dc-capacity', 'dc-quorum', 'dc-parity', 'dc-failover', 'dc-offline'].includes(scenario);
   const dcId = 'dc-a';
   const gib = 2 ** 30;
   const guest = (vmid: number, role: ProxmoxGuest['role'], name: string, over: Partial<ProxmoxGuest> = {}): ProxmoxGuest => ({
@@ -465,7 +465,11 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     quorate: clustered ? scenario !== 'dc-quorum' : null, resourcesAtMs: at, statusAtMs: restricted ? null : at,
     mappingAtMs: restricted ? null : at, backupsAtMs: restricted ? null : at, restricted,
     availablePools: restricted || empty ? [] : ['core', 'web'],
-    nodes: restricted ? [] : [{ name: 'node-a', online: true, cpu: 0.22, usedRam: 23 * gib, availableRam: 41 * gib, allocatedRam: 56 * gib, runningGuests: 9 }],
+    nodes: restricted ? [] : [{ name: 'node-a', online: true, logicalCpus: 24, allocatedCpus: 28, cpu: 0.22, usedRam: 23 * gib, availableRam: 41 * gib, allocatedRam: 56 * gib, runningGuests: 9,
+      pools: [
+        { name: 'core', running: 3, busyCpus: 1.8, allocatedCpus: 8, usedRam: 5 * gib, allocatedRam: 16 * gib },
+        { name: 'jobs', running: 6, busyCpus: 2.4, allocatedCpus: 20, usedRam: 12 * gib, allocatedRam: 40 * gib },
+      ] }],
     storage: restricted || empty ? [] : [
       { name: 'fast', backend: 'lvmthin', nodes: ['node-a'], shared: false, enabled: true, active: true, used: 500 * gib,
         available: 500 * gib, total: 1000 * gib, statusAtMs: at, spaceAtMs: at, unavailableNodes: [], thinAtMs: at, data: 0.5, metadata: scenario === 'dc-thin' ? 0.91 : 0.25 },
@@ -474,8 +478,16 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     ],
     guests: empty ? [] : restricted ? [guest(205, 'unclassified', 'guest-a', { warning: 'missingPool', power: 'unknown', configAtMs: null })] : guests,
   };
-  if (clustered) inventory.nodes.push({ name: 'node-b', online: scenario !== 'dc-offline', cpu: 0.12, usedRam: 8 * gib,
-    availableRam: 24 * gib, allocatedRam: 12 * gib, runningGuests: 2 });
+  if (clustered) inventory.nodes.push({ name: 'node-b', online: scenario !== 'dc-offline', logicalCpus: 8, allocatedCpus: 6, cpu: 0.12, usedRam: 8 * gib,
+    availableRam: 24 * gib, allocatedRam: 12 * gib, runningGuests: 2,
+    pools: [{ name: 'jobs', running: 2, busyCpus: 0.65, allocatedCpus: 6, usedRam: 4 * gib, allocatedRam: 12 * gib }] });
+  if (scenario === 'dc-capacity') {
+    const [local, shared] = inventory.storage;
+    if (local && shared) {
+      shared.nodes.push('node-b');
+      inventory.storage.push({ ...local, nodes: ['node-b'], used: 140 * gib, available: 860 * gib, data: 0.14 });
+    }
+  }
   if (scenario === 'dc-parity') guests.push(guest(9200, 'template', 'image-c', {
     node: 'node-b', power: 'stopped', environment: 'base', builtAtMs: at - 4 * DAY, commit: 'cafedeed',
   }));
@@ -496,4 +508,27 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     for (const limit of provider.limits) if (limit.kind === 'activeSandboxes') limit.used++;
   }
   return { ...provider, datacenters, checkedAtMs: at, status: dc.status };
+}
+
+/** Match the node mix in the inventory. A hole is missing evidence, never an idle host. */
+export function mockProxmoxHistory(dc: ProxmoxInventory, node: string | null, period: ProxmoxPeriod, gaps: boolean): ProxmoxSample[] {
+  const nodes = dc.nodes.filter((n) => n.online && (!node || node === n.name));
+  const [count, step] = ({ hour: [60, MINUTE], day: [288, 5 * MINUTE], week: [336, 30 * MINUTE], month: [720, HOUR] } as const)[period];
+  const end = Math.floor(dc.resourcesAtMs / step) * step;
+  const random = seeded(dc.dcId + period);
+  const ram = nodes.reduce((sum, n) => sum + (n.usedRam ?? 0), 0);
+  const weight = nodes.reduce((sum, n) => sum + (n.logicalCpus ?? 0), 0);
+  const cpu = nodes.reduce((sum, n) => sum + (n.logicalCpus ?? 0) * (n.cpu ?? 0), 0) / weight;
+  return Array.from({ length: count }, (_, index) => {
+    const atMs = end - (count - 1 - index) * step;
+    const x = index / count;
+    if (gaps && x > 0.52 && x < 0.64) return { atMs, cpu: null, usedRam: null, ioWait: null, received: null, sent: null };
+    const peak = Math.exp(-(((x - 0.34) * 22) ** 2)) + 0.6 * Math.exp(-(((x - 0.78) * 14) ** 2));
+    const load = 0.68 + random() * 0.56 + 2 * peak;
+    return {
+      atMs, cpu: clamp(cpu * load), usedRam: ram * (0.86 + 0.1 * x + random() * 0.05 + peak * 0.28),
+      ioWait: 0.002 * load + peak * random() * 0.024,
+      received: nodes.length * (random() + 12 * peak) * 2 ** 20, sent: nodes.length * (random() + 4 * peak) * 2 ** 20,
+    };
+  });
 }

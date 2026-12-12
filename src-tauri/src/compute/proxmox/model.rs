@@ -156,11 +156,26 @@ pub(crate) struct ProxmoxGuest {
 pub(crate) struct ProxmoxNode {
     pub name: String,
     pub online: Option<bool>,
+    pub logical_cpus: Option<f64>,
+    pub allocated_cpus: Option<f64>,
     pub cpu: Option<f64>,
     pub used_ram: Option<f64>,
     pub available_ram: Option<f64>,
     pub allocated_ram: Option<f64>,
     pub running_guests: Option<u32>,
+    pub pools: Vec<ProxmoxPoolUsage>,
+}
+
+/// Guest readings exclude host overhead. Only validated pool names and totals cross into the window.
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxmoxPoolUsage {
+    pub name: Option<String>,
+    pub running: u32,
+    pub busy_cpus: Option<f64>,
+    pub allocated_cpus: Option<f64>,
+    pub used_ram: Option<f64>,
+    pub allocated_ram: Option<f64>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, TS)]

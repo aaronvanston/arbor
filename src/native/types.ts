@@ -4634,16 +4634,42 @@ export type ProxmoxMonitoring = {
 export type ProxmoxNode = {
   name: string,
   online: boolean | null,
+  logicalCpus: number | null,
+  allocatedCpus: number | null,
   cpu: number | null,
   usedRam: number | null,
   availableRam: number | null,
   allocatedRam: number | null,
   runningGuests: number | null,
+  pools: Array<ProxmoxPoolUsage>,
+};
+
+export type ProxmoxPeriod = "hour" | "day" | "week" | "month";
+
+/**
+ * Guest readings exclude host overhead. Only validated pool names and totals cross into the window.
+ */
+export type ProxmoxPoolUsage = {
+  name: string | null,
+  running: number,
+  busyCpus: number | null,
+  allocatedCpus: number | null,
+  usedRam: number | null,
+  allocatedRam: number | null,
 };
 
 export type ProxmoxPower = "running" | "stopped" | "unknown";
 
 export type ProxmoxRole = "template" | "warmStandby" | "sandbox" | "service" | "otherPersistent" | "unclassified";
+
+export type ProxmoxSample = {
+  atMs: number,
+  cpu: number | null,
+  usedRam: number | null,
+  ioWait: number | null,
+  received: number | null,
+  sent: number | null,
+};
 
 export type ProxmoxStorage = {
   name: string,

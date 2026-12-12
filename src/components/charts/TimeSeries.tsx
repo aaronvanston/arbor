@@ -75,15 +75,17 @@ export type HoverPoint = { t: number; values: (number | null)[] };
 
 /** Nearest sample to a chart time, within `tolerance` ms; null when the window is empty or the pointer is off the trace. */
 export function nearestSample(series: Series[], t: number, tolerance: number): HoverPoint | null {
-  const base = series[0] ?? [];
-  let best: { t: number; distance: number } | null = null;
-  for (const point of base) {
+  let at: number | null = null;
+  let closest = Infinity;
+  for (const point of series[0] ?? []) {
     if (point.v === null) continue;
     const distance = Math.abs(point.t - t);
-    if (distance <= tolerance && (!best || distance < best.distance)) best = { t: point.t, distance };
+    if (distance <= tolerance && distance < closest) {
+      at = point.t;
+      closest = distance;
+    }
   }
-  if (!best) return null;
-  const at = best.t;
+  if (at === null) return null;
   return { t: at, values: series.map((points) => points.find((point) => point.t === at)?.v ?? null) };
 }
 
@@ -102,7 +104,10 @@ export function TimeSeries({
   formatTime,
   bands = [],
   marks = [],
+  cursor,
 }: {
+  /** A group of graphs can inspect the same exact bucket, including missing readings. */
+  cursor?: { at: number | null; move: (at: number | null) => void };
   series: Series[];
   windowMs: number;
   max: number;
@@ -124,27 +129,26 @@ export function TimeSeries({
 }) {
   const [anchor] = useState(() => Date.now());
   const scrollRef = useChartScroll(anchor, windowMs);
-  const pad = CHART_PAD;
-  const usable = height - pad * 2;
-  const x = (t: number) => ((t - anchor) / windowMs) * CHART_W;
-  const y = (v: number) => pad + usable - (Math.max(0, Math.min(max, v)) / max) * usable;
-  const [hover, setHover] = useState<HoverPoint | null>(null);
+  const { x, y } = useMemo(() => ({
+    x: (t: number) => ((t - anchor) / windowMs) * CHART_W,
+    y: (v: number) => height - CHART_PAD - (Math.max(0, Math.min(max, v)) / max) * (height - CHART_PAD * 2),
+  }), [anchor, windowMs, height, max]);
+  const [localHover, setHover] = useState<HoverPoint | null>(null);
+  const hover = cursor ? (cursor.at === null ? null : nearestSample(series, cursor.at, 0)) : localHover;
   const onPointerMove = (event: React.PointerEvent<HTMLDivElement>) => {
     const rect = event.currentTarget.getBoundingClientRect();
     if (rect.width <= 0) return;
-    const sx = ((event.clientX - rect.left) / rect.width) * CHART_W;
-    const offset = CHART_W - x(Date.now());
-    const t = anchor + ((sx - offset) / CHART_W) * windowMs;
+    const t = Date.now() - ((rect.right - event.clientX) / rect.width) * windowMs;
     // Snap to a sample within ~8 chart units so gaps and the far edges do not show stale readings.
-    setHover(nearestSample(series, t, (windowMs / CHART_W) * 8));
+    const point = nearestSample(series, t, (windowMs / CHART_W) * 8);
+    if (cursor) cursor.move(point?.t ?? null);
+    else setHover(point);
   };
   const hoverX = hover ? x(hover.t) + CHART_W - x(Date.now()) : 0;
   const hoverLeft = (hoverX / CHART_W) * 100;
   const flip = hoverLeft > 60;
   // The lines are drawn from the anchor, not from now, so they're the same each tick until the readings change.
   const paths = useMemo(() => series.map((points) => {
-    const x = (t: number) => ((t - anchor) / windowMs) * CHART_W;
-    const y = (v: number) => CHART_PAD + (height - CHART_PAD * 2) - (Math.max(0, Math.min(max, v)) / max) * (height - CHART_PAD * 2);
     let line = '';
     let area = '';
     let open = false;
@@ -155,25 +159,20 @@ export function TimeSeries({
         open = false;
         continue;
       }
-      const px = x(point.t);
-      const py = y(point.v);
-      if (!open) {
-        line += ` M ${px.toFixed(1)},${py.toFixed(1)}`;
-        area += ` M ${px.toFixed(1)},${height} L ${px.toFixed(1)},${py.toFixed(1)}`;
-        open = true;
-      } else {
-        line += ` L ${px.toFixed(1)},${py.toFixed(1)}`;
-        area += ` L ${px.toFixed(1)},${py.toFixed(1)}`;
-      }
-      lastX = px;
+      lastX = x(point.t);
+      const pair = `${lastX.toFixed(1)},${y(point.v).toFixed(1)}`;
+      line += ` ${open ? 'L' : 'M'} ${pair}`;
+      if (!open) area += ` M ${lastX.toFixed(1)},${height}`;
+      area += ` L ${pair}`;
+      open = true;
     }
     if (open) area += ` L ${lastX.toFixed(1)},${height} Z`;
     return { line: line.trim(), area: area.trim() };
-  }), [series, anchor, windowMs, max, height]);
+  }), [series, x, y, height]);
   const last = series.map((points) => [...points].reverse().find((point) => point.v !== null) ?? null);
   const dotAt = (t: number, v: number) => ({ left: `${(x(t) / CHART_W) * 100}%`, top: `${(y(v) / height) * 100}%` });
   return (
-    <div className="relative h-full w-full" onPointerMove={onPointerMove} onPointerLeave={() => setHover(null)} data-slot="time-series">
+    <div className="relative h-full w-full" onPointerMove={onPointerMove} onPointerLeave={() => cursor ? cursor.move(null) : setHover(null)} data-slot="time-series">
     {/* Clips what has scrolled off the left, and leaves a dot's width past the top, the foot and the right edge, where
         the newest reading's dot sits when it has just come in. A plain box, so the scroll stays on the compositor. */}
     <div className="absolute inset-y-0 left-0 -right-1 overflow-x-clip" role="img" aria-label={ariaLabel}>

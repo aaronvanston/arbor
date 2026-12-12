@@ -9,7 +9,7 @@ import type { ComputeCommands } from '../../native/compute';
 import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot, ProxmoxDatacenter, ProxmoxMonitoring } from '../../native/types';
 import { COMPUTE_HINT_KEY, COMPUTE_PROVIDER_IDS, COMPUTE_UPDATED_EVENT, parseComputeHint } from '../../services/computeHint';
 import type { CommandAnswers } from './answers';
-import { computeScenarioSnapshot, isComputeScenario, mockDatacenter, mockHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
+import { computeScenarioSnapshot, isComputeScenario, mockDatacenter, mockHistory, mockProxmoxHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
 import { mockLog, params } from './scenario';
 
 const flag = params.get('compute');
@@ -128,6 +128,12 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
     const next = snapshot();
     void emit(COMPUTE_UPDATED_EVENT, next);
     return next;
+  },
+  get_proxmox_history: ({ dcId, node, period }) => {
+    const inventory = snapshot().providers.flatMap((p) => p.datacenters).find((d) => d.dcId === dcId)?.inventory;
+    const flag = params.get('dchistory');
+    if (!inventory || flag === 'failed') throw new Error('History unavailable');
+    return flag === 'empty' ? [] : mockProxmoxHistory(inventory, node, period, flag === 'gaps');
   },
   get_compute_sandbox_history: ({ provider, sandboxId }) => {
     const sandbox = snapshot().providers.find((entry) => entry.id === provider)?.sandboxes.find((entry) => entry.id === sandboxId);

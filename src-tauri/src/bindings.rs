@@ -163,6 +163,8 @@ mod tests {
         types.visit::<crate::compute::ComputeProviderId>();
         types.visit::<crate::compute::ComputeSnapshot>();
         types.visit::<crate::compute::ComputePoint>();
+        types.visit::<crate::compute::ProxmoxSample>();
+        types.visit::<crate::compute::ProxmoxPeriod>();
         types.visit::<crate::compute::ProxmoxMonitoring>();
         types.visit::<crate::compute::ProxmoxChange>();
         types.visit::<crate::compute::ProxmoxGuestRef>();

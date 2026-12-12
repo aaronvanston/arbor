@@ -3,19 +3,19 @@ use crate::compute::{push_point, SPARK_POINTS};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Deserialize)]
-struct Member {
+pub(super) struct Member {
     #[serde(rename = "type")]
     kind: String,
     name: Option<String>,
     #[serde(rename = "cluster-id")]
-    cluster_id: Option<String>,
+    pub(super) cluster_id: Option<String>,
     #[serde(default, deserialize_with = "flag")]
     online: Option<bool>,
     #[serde(default, deserialize_with = "flag")]
     quorate: Option<bool>,
 }
 
-fn identity(members: &[Member]) -> Option<&Member> {
+pub(super) fn identity(members: &[Member]) -> Option<&Member> {
     members.iter().find(|m| m.kind == "cluster").or_else(|| members.first().filter(|m| members.len() == 1 && m.kind == "node"))
 }
 
@@ -118,7 +118,8 @@ fn nodes(rows: &[WireResource], members: &[Member], restricted: bool) -> Vec<Pro
                 name,
                 used_ram,
                 available_ram,
-                cpu: metric(row.cpu),
+                logical_cpus: metric(row.maxcpu).filter(|n| *n > 0.),
+                cpu: metric(row.cpu).filter(|n| *n <= 1.),
                 online: match row.status.as_deref() {
                     Some("online") => Some(true),
                     Some("offline") => Some(false),
@@ -135,25 +136,54 @@ fn nodes(rows: &[WireResource], members: &[Member], restricted: bool) -> Vec<Pro
             node.online = member.online;
         }
     }
+    let guests = rows.iter().filter(|r| r.template != Some(1) && matches!(r.kind.as_deref(), Some("lxc" | "qemu")));
+    // An unplaced running guest makes every node's allocation uncertain.
+    let unplaced = guests.clone().any(|r| {
+        r.status.as_deref() != Some("stopped") && !r.node.as_ref().is_some_and(|name| nodes.contains_key(name))
+    });
     for node in nodes.values_mut() {
-        if node.online != Some(true) || node.used_ram.is_none() || restricted {
+        if node.online != Some(true) || node.used_ram.is_none() || restricted || unplaced {
             continue;
         }
         node.running_guests = Some(0);
         node.allocated_ram = Some(0.);
+        node.allocated_cpus = Some(0.);
     }
-    for row in rows.iter().filter(|r| r.template != Some(1) && matches!(r.kind.as_deref(), Some("lxc" | "qemu"))) {
-        let Some(node) = row.node.as_ref().and_then(|name| nodes.get_mut(name)) else { continue };
+    let mut totals: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+    for row in guests {
+        let Some(name) = row.node.as_ref() else { continue };
+        let Some(node) = nodes.get_mut(name).filter(|n| n.running_guests.is_some()) else { continue };
         match row.status.as_deref() {
             Some("running") => {
+                let pool = row.pool.as_deref().filter(|name| valid_pool(name));
+                let usage = totals.entry(name).or_default().entry(pool).or_insert_with(|| ProxmoxPoolUsage {
+                    name: pool.map(str::to_string), running: 0, busy_cpus: Some(0.), allocated_cpus: Some(0.),
+                    used_ram: Some(0.), allocated_ram: Some(0.),
+                });
+                let ram = metric(row.maxmem).filter(|m| *m > 0.);
+                let cpus = metric(row.maxcpu).filter(|c| *c > 0.);
+                let busy = metric(row.cpu).filter(|n| *n <= 1.).zip(cpus).map(|(load, cpus)| load * cpus);
+                let add = |sum: Option<f64>, value: Option<f64>| Some(sum? + value?);
+                usage.running += 1;
+                usage.allocated_cpus = add(usage.allocated_cpus, cpus);
+                usage.allocated_ram = add(usage.allocated_ram, ram);
+                usage.busy_cpus = add(usage.busy_cpus, busy);
+                usage.used_ram = add(usage.used_ram, metric(row.mem));
                 node.running_guests = node.running_guests.map(|n| n + 1);
-                node.allocated_ram = node.allocated_ram.zip(metric(row.maxmem)).map(|(sum, mem)| sum + mem);
+                node.allocated_ram = add(node.allocated_ram, ram);
+                node.allocated_cpus = add(node.allocated_cpus, cpus);
             }
             Some("stopped") => (),
             _ => {
                 node.running_guests = None;
                 node.allocated_ram = None;
+                node.allocated_cpus = None;
             }
+        }
+    }
+    for (name, pools) in totals {
+        if let Some(node) = nodes.get_mut(name).filter(|n| n.running_guests.is_some()) {
+            node.pools = pools.into_values().collect();
         }
     }
     nodes.into_values().collect()

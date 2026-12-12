@@ -14,6 +14,7 @@ mod boat;
 mod connections;
 mod files;
 mod proxmox;
+pub(crate) use proxmox::history::{ProxmoxPeriod, ProxmoxSample};
 pub(crate) use proxmox::{ProxmoxChange, ProxmoxGuestRef, ProxmoxMonitoring, SavedMonitoring};
 #[cfg(test)]
 mod tests;
@@ -1639,6 +1640,19 @@ pub(crate) async fn refresh_compute(app: tauri::AppHandle) -> Result<ComputeSnap
         run_round(&app, RoundKind::Manual).await;
     }
     Ok(state.snapshot(now_ms()))
+}
+
+/// Proxmox CPU, memory, I/O wait and network history for the online nodes of a monitored datacenter, or one node.
+/// Pick hour, day, week or month. Missing readings are null.
+#[tauri::command]
+pub(crate) async fn get_proxmox_history(
+    app: tauri::AppHandle,
+    dc_id: String,
+    node: Option<String>,
+    period: ProxmoxPeriod,
+) -> Result<Vec<ProxmoxSample>, String> {
+    let state = app.state::<ComputeState>();
+    proxmox::history::read(&state, &http_for(&app)?, dc_id, node.as_deref(), period).await
 }
 
 /// Every CPU and memory reading Arbor holds for a sandbox, about two hours, oldest first.
