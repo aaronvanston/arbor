@@ -1,3 +1,4 @@
+import { scanned as hasScan } from '../services/setupSync';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Layers, Search, TriangleAlert } from '../components/ui/icons';
 import { MachineCrumb } from '../components/layout/MachineCrumb';
@@ -277,7 +278,7 @@ function MachineSummary({ machine, reference, differences, onScan }: {
           : t('setup.machine.unreachable');
   const comparison = machine.machine === reference
     ? <Badge variant="outline" size="sm">{t('setup.machine.reference')}</Badge>
-    : machine.scannedAt === null && !machine.homes.length
+    : !hasScan(machine)
       ? null
       : differences
         ? <Badge variant="warning" size="sm">{t(differences === 1 ? 'setup.machine.differences.one' : 'setup.machine.differences.other', { count: differences })}</Badge>
@@ -405,7 +406,8 @@ export function SetupPage({ params, onNavigate, onViewChange }: {
   const totalCount = groups.reduce((sum, group) => sum + group.rows.length, 0);
   const shownCount = shown.reduce((sum, group) => sum + group.rows.length, 0);
   const scanning = machines.some((machine) => machine.scanning);
-  const firstScan = machines.length > 0 && machines.every((machine) => machine.scannedAt === null && !machine.homes.length);
+  const scanned = machines.filter(hasScan).map((machine) => machine.machine);
+  const firstScan = machines.length > 0 && !scanned.length;
   // Which machines the archive keeps, whose Claude Code deleting old sessions loses nothing.
   const [archive, setArchive] = useState<ArchiveStatus | null>(null);
   useEffect(() => {
@@ -414,7 +416,6 @@ export function SetupPage({ params, onNavigate, onViewChange }: {
     return () => { current = false; };
   }, []);
   const checks = useMemo(() => setupChecks(machines, (machine) => archiveKeepsMachine(archive, machine)), [machines, archive]);
-  const scanned = machines.filter((machine) => machine.scannedAt !== null || machine.homes.length).map((machine) => machine.machine);
 
   /** Another of the page's views, as a step of its own, so Back returns to the one it was on. */
   const chooseTab = (next: SetupTab) => {

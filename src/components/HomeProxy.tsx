@@ -1,5 +1,5 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
+import { appVersion as readAppVersion } from '../services/buildChannel';
 import { listen } from '@tauri-apps/api/event';
 import { ArrowRight, Check, Copy, Download, Eye, EyeOff, Monitor, Play, RotateCcw, Square, TerminalSquare, Users } from './ui/icons';
 import { invokeCommand } from '../native/commands';
@@ -112,7 +112,7 @@ export const HomeProxy = memo(function HomeProxy({ machines, onNavigate }: { mac
     void loadGuiSettings();
     void loadTls();
     void loadApiKey();
-    void getVersion().then((version) => { if (!disposed.current) setInstalledAppVersion(version); }).catch(() => undefined);
+    void readAppVersion().then((version) => { if (!disposed.current) setInstalledAppVersion(version); }).catch(() => undefined);
     return () => {
       disposed.current = true;
       unlistenConfig?.();

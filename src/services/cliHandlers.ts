@@ -8,20 +8,6 @@ import { getAccountsSnapshot, loadAccountFiles, refreshAccountQuotas } from './a
 import { getAlertHistory, isUnreadAlert, markAlertsSeen, unreadAlerts } from './alertHistory';
 import { booleanArg, textArg, type CliArgs, type CliHandlers } from './cliBridge';
 import { shownIdentity } from './emailPrivacy';
-import {
-  LEND_MODES,
-  RESERVE_MODES,
-  accessSummary,
-  getModelAccess,
-  getReservePolicies,
-  recentUse,
-  reservePolicyFor,
-  setReservePolicy,
-  type LendMode,
-  type ReserveMode,
-  type ReservePolicy,
-} from './extraModelHold';
-import { freshQuotas } from './accountLimits';
 import { fileName, providerForFile, quotaKey, type AuthFile, type QuotaProvider } from './quotaService';
 import { providerOrder } from './providerLimits';
 import { getQuotaCacheSnapshot } from './quotaCache';
@@ -30,7 +16,7 @@ import { getSyncStanding } from './syncStanding';
 import { getRoutingAuto, setRoutingAuto } from './quotaRouting';
 
 /*
- * The actions Arbor's window answers for `arbor` and its MCP server: the ones whose logic lives in the window. Each
+ * The monitor service's actions for `arbor` and its MCP server. Each
  * reuses the service the page uses, so the command line and the window can't disagree. Nothing here spends a reset or
  * claims one; those stay buttons in the window.
  */
@@ -40,7 +26,7 @@ const arg = (name: string, tsType: string, optional = false): CliWindowArg => ({
 /** How low a limit gets before `status.summary` names the account. */
 const LOW_PERCENT = 10;
 
-type Account = { key: string; file: AuthFile; on: boolean };
+export type Account = { key: string; file: AuthFile; on: boolean };
 
 /** Every account the core lists that can report limits, on or off. */
 async function accounts(): Promise<Account[]> {
@@ -109,7 +95,7 @@ function describeAccount(account: Account) {
 export const cliHandlers: CliHandlers = {
   'status.summary': {
     access: 'read',
-    summary: 'Unread alerts, accounts paused at their cap or shelved, and those nearly out, from the window',
+    summary: 'Unread alerts, accounts paused at their cap or shelved, and those nearly out',
     run: async () => {
       const listed = (await accounts()).map(describeAccount);
       return {
@@ -125,7 +111,7 @@ export const cliHandlers: CliHandlers = {
   },
   'accounts.list': {
     access: 'read',
-    summary: 'Every signed-in account with its limits, cap and state: on, paused at its cap (back by itself at backAtMs) or shelved (turned off on purpose, with a reason when known, so not spare capacity). provider narrows to one provider; refresh=true reads the limits again first (respecting active 429 cooldowns unless force=true)',
+    summary: 'Account limits, caps and state: on, paused until backAtMs or deliberately shelved (not spare capacity). Filter by provider. refresh=true respects 429 cooldowns unless force=true',
     args: [arg('refresh', 'boolean', true), arg('provider', 'string', true), arg('force', 'boolean', true)],
     run: async (args) => {
       const all = await accounts();
@@ -149,7 +135,7 @@ export const cliHandlers: CliHandlers = {
   },
   'accounts.codexProfile': {
     access: 'read',
-    summary: 'ChatGPT\'s own token counts for each Codex account (or one, with account): lifetime tokens, busiest day, streaks and tokens a day, as its profile page shows them',
+    summary: 'ChatGPT token counts by Codex account: lifetime, busiest day, streaks and daily totals. Set account to select one',
     args: [arg('account', 'string', true)],
     run: async (args) => {
       const chosen = args.account === undefined || args.account === null ? null : await findAccount(args);
@@ -206,7 +192,7 @@ export const cliHandlers: CliHandlers = {
   },
   'routing.log': {
     access: 'read',
-    summary: 'What Arbor changed about routing by itself, newest first: account order it applied, and accounts it fenced to their reserve for an extra model or opened again',
+    summary: 'Automatic routing changes, newest first: account order and accounts fenced for an extra model or reopened',
     args: [arg('limit', 'number', true)],
     run: async (args) => {
       const { getRoutingLog } = await import('./routingLog');
@@ -233,81 +219,15 @@ export const cliHandlers: CliHandlers = {
   },
   'extraModels.access': {
     access: 'read',
-    summary: 'Which accounts have each extra model, as Settings › Extra models last checked, the reserve of their limit its accounts keep for it, its requests this week, and each account at or above its reserve',
+    summary: 'Last access check by model, weekly requests, reserve rules and accounts at or above reserve',
     args: [],
-    run: async () => {
-      const all = await accounts();
-      const state = getModelAccess();
-      const policies = getReservePolicies();
-      const quotas = freshQuotas(getQuotaCacheSnapshot());
-      const { providerReserves } = await import('./modelReserves');
-      const byFile = new Map(all.map((account) => [fileName(account.file), account]));
-      const describe = (names: string[]) => names.flatMap((name) => {
-        const account = byFile.get(name);
-        return account ? [{ id: accountId(account.key), name: accountName(account) }] : [];
-      });
-      return {
-        providers: Object.entries(state.providers).map(([provider, { models, accounts: checked, checkedAtMs }]) => {
-          const reserves = providerReserves(all.map((account) => account.file), quotas, state, policies, provider, Date.now());
-          return {
-            provider,
-            checkedAt: checkedAtMs ? new Date(checkedAtMs).toISOString() : null,
-            models: models.map((model) => {
-              const summary = accessSummary(state, model, checked);
-              return {
-                model,
-                have: describe(summary.have),
-                lack: describe(summary.lack),
-                unknown: describe(summary.unknown),
-                ...reservePolicyFor(policies, provider, model),
-                requestsThisWeek: recentUse(state, provider, model),
-                reserves: [...reserves].filter(([, reserve]) => reserve.models.includes(model)).flatMap(([name, reserve]) => describe([name]).map((account) => ({
-                  ...account,
-                  state: reserve.state,
-                  reservePercent: reserve.percent,
-                  remainingPercent: reserve.remaining,
-                  lendsDownTo: reserve.floor,
-                }))),
-              };
-            }),
-          };
-        }),
-      };
-    },
+    run: async () => (await import('./cliExtraModels')).access(await accounts(), accountId, accountName),
   },
   'extraModels.reserve': {
     access: 'write',
-    summary: 'Sets the reserve the accounts with an extra model keep for it: mode auto (smart, sized from this week\'s use), fixed (with percent), never or only (they serve nothing else); lend floor, all or hold for what happens once every other account is out',
+    summary: 'Set an extra model reserve: auto (weekly use), fixed (percent), never or only (serve nothing else). When others run out, lend floor, all or hold',
     args: [arg('provider', 'string'), arg('model', 'string'), arg('mode', 'string', true), arg('percent', 'number', true), arg('lend', 'string', true)],
-    run: async (args) => {
-      const provider = textArg(args, 'provider').toLowerCase();
-      const model = textArg(args, 'model').toLowerCase();
-      const change: Partial<ReservePolicy> = {};
-      if (args.mode !== undefined && args.mode !== null) {
-        const mode = textArg(args, 'mode').toLowerCase() as ReserveMode;
-        if (!RESERVE_MODES.includes(mode)) throw new Error(`mode is one of ${RESERVE_MODES.join(', ')}`);
-        change.mode = mode;
-      }
-      if (args.lend !== undefined && args.lend !== null) {
-        const lend = textArg(args, 'lend').toLowerCase() as LendMode;
-        if (!LEND_MODES.includes(lend)) throw new Error(`lend is one of ${LEND_MODES.join(', ')}`);
-        change.lend = lend;
-      }
-      if (typeof args.percent === 'number') change.percent = args.percent;
-      if (Object.keys(change).length === 0) throw new Error('Give a mode, percent or lend to change.');
-      const known = getModelAccess().providers[provider]?.models ?? [];
-      if (!known.includes(model)) {
-        throw new Error(`${model} isn't an extra model Arbor has checked for ${provider}. Open Settings › Extra models, or see arbor call extraModels.access.`);
-      }
-      const before = reservePolicyFor(getReservePolicies(), provider, model);
-      setReservePolicy(provider, model, change);
-      const after = reservePolicyFor(getReservePolicies(), provider, model);
-      // Only "only" is applied here; the limits monitor keeps reserves, and picks the change up itself.
-      const { reapplyExclusions } = await import('./extraModelAccess');
-      const changes = after.mode === 'only' || before.mode === 'only' ? (await reapplyExclusions(await invokeCommand('get_extra_models'))).changes : [];
-      if (changes.length > 0) void loadAccountFiles({ quiet: true });
-      return { provider, model, ...after, accountsChanged: changes.length };
-    },
+    run: async (args) => (await import('./cliExtraModels')).reserve(args),
   },
   'alerts.list': {
     access: 'read',
@@ -340,7 +260,7 @@ export const cliHandlers: CliHandlers = {
   },
   'sync.status': {
     access: 'read',
-    summary: 'Where each machine stands against the setup repo: in step, or behind on files, skills, MCP servers, hooks, plugins or projects',
+    summary: 'Sync status by machine: files, skills, MCP servers, hooks, plugins and projects behind the repo',
     run: async () => {
       const path = storedSetupRepo();
       if (!path) throw new Error('No setup repo is chosen yet. Pick one in Sync › Repo first.');
@@ -364,7 +284,7 @@ export const cliHandlers: CliHandlers = {
   },
   'sync.plan': {
     access: 'read',
-    summary: 'What bringing a machine in line would change, as Overview plans it: each item behind there, and each file or skill that differs',
+    summary: 'Preview Sync for one machine: items behind, differing files and skills',
     args: [arg('machine', 'string')],
     run: async (args) => (await import('./cliSync')).plan(textArg(args, 'machine')),
   },

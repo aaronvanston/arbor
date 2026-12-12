@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
 import { invokeCommand } from '../native/commands';
 import { listen } from '@tauri-apps/api/event';
 import { open } from '@tauri-apps/plugin-dialog';
@@ -12,7 +11,7 @@ import { displayAppVersion } from '../appUpdateModel';
 import { InlineNotice, useAppNotice } from '../appNotice';
 import { createVersionManagementVisitTracker } from '../services/versionManagementVisits';
 import { readCommandError } from '../services/commandError';
-import { buildChannelLabel, useBuildChannel } from '../services/buildChannel';
+import { appVersion, buildChannelLabel, useBuildChannel } from '../services/buildChannel';
 import { appUpdateRestartsProxy, settleIdleUpdate } from '../services/updateWhenIdle';
 import { devBuildLine } from '../services/devBuild';
 import { IdleUpdateNotice, useIdleUpdateGuard } from '../components/UpdateWhenIdle';
@@ -343,7 +342,7 @@ export function VersionManagementPage() {
 
     loadInstallTask();
 
-    void getVersion()
+    void appVersion()
       .then((version) => {
         if (!disposed) setInstalledAppVersion(version);
       })

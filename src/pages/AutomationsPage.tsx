@@ -114,7 +114,7 @@ function AutomationsList({ machine, state, onNavigate, onViewChange }: {
   const rows = useMemo(() => automationRows(shown, { grouped, open }), [shown, grouped, open]);
   const columns = useAutomationColumns({ now, markPaused: state === 'all', open, onToggle: toggle, onNavigate });
   const grid = useDataGrid({ data: rows, columns, getRowId: automationRowId, storageKey: AUTOMATIONS_GRID_KEY, initialLayout: defaultAutomationsLayout });
-  const foldable = useMemo(() => automationRows(shown, { grouped: true, open: new Set() }).some((row) => row.kind === 'group'), [shown]);
+  const foldable = !grouped || rows.some((row) => row.kind === 'group');
   const counts = useMemo(() => stateCounts(automations, { search, source, machine, model }), [automations, search, source, machine, model]);
   // Failing joins the switch only while something is, or while it's the one picked.
   const states = AUTOMATION_STATES.filter((entry) => entry !== 'failing' || counts.failing > 0 || state === 'failing');
@@ -242,7 +242,7 @@ function AutomationsList({ machine, state, onNavigate, onViewChange }: {
                     {sources.map((entry) => <SelectItem key={entry} value={entry}>{sourceLabel(entry)}</SelectItem>)}
                   </SelectPopup>
                 </Select>
-                {foldable || !grouped ? (
+                {foldable ? (
                   <Tooltip>
                     <TooltipTrigger render={<Button variant={grouped ? 'secondary' : 'outline'} size="sm" aria-pressed={grouped} onClick={() => automationsGrouped.set(!grouped)} />}>
                       <FoldVertical />

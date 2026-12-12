@@ -32,6 +32,12 @@ export function buildChannelLabel(channel: BuildChannel): MessageKey | null {
 
 let channel: BuildChannel = DEV_SHELL ? 'dev' : 'stable';
 let asked = false;
+let versionRead: Promise<string> | undefined;
+/** The badge and Home mount together on every cold open. Share their immutable version read. */
+export const appVersion = () => versionRead ??= getVersion().catch((error) => {
+  versionRead = undefined;
+  throw error;
+});
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void) {
@@ -39,7 +45,7 @@ function subscribe(listener: () => void) {
   if (!asked) {
     asked = true;
     // The version can't change while the app runs, so it's asked once; a failure leaves the build unmarked.
-    void getVersion().then((version) => {
+    void appVersion().then((version) => {
       const next = buildChannelOf(version, DEV_SHELL);
       if (next === channel) return;
       channel = next;

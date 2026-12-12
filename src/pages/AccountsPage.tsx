@@ -279,13 +279,15 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
       // still part of the pool. Shelved ones are out of it, so they're in neither.
       const labels = windowLabels([...items, ...paused]);
       const hidden = hiddenWindows[provider] ?? [];
-      const headlineLabel = resolveHeadlineWindow(provider, labels.filter((label) => !hidden.includes(label)), headlineWindows[provider]);
+      const columns = labels.filter((label) => !hidden.includes(label));
+      const headlineLabel = resolveHeadlineWindow(provider, columns, headlineWindows[provider]);
       return [{
         provider,
         accounts: items,
+        keys: items.map((account) => account.key),
+        columns,
         paused,
         off,
-        labels,
         metered: meteredWindowLabels([...items, ...paused]),
         hidden,
         headline: buildHeadline(items, headlineLabel, paused, provider),
@@ -424,7 +426,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                 <AlertDescription>{t('accounts.off.page')}</AlertDescription>
               </Alert>
             ) : null}
-            {grouped.map(({ provider, accounts, paused, off, labels, metered, hidden, headline, warnings }) => (
+            {grouped.map(({ provider, accounts, keys, columns, paused, off, metered, hidden, headline, warnings }) => (
               <SettingsSection
                 key={provider}
                 title={
@@ -505,18 +507,18 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                   collisionDetection={closestCenter}
                   modifiers={[verticalOnly]}
                   accessibility={reorderAnnouncements(
-                    accounts.map((account) => account.key),
+                    keys,
                     (id) => accounts.find((account) => account.key === id)?.name ?? String(id),
                     t,
                   )}
-                  onDragEnd={(event) => reorder(provider, accounts.map((account) => account.key), event)}
+                  onDragEnd={(event) => reorder(provider, keys, event)}
                 >
-                  <SortableContext items={accounts.map((account) => account.key)} strategy={verticalListSortingStrategy}>
+                  <SortableContext items={keys} strategy={verticalListSortingStrategy}>
                     {accounts.map((account) => (
                       <AccountRow
                         key={account.key}
                         account={account}
-                        columns={labels.filter((label) => !hidden.includes(label))}
+                        columns={columns}
                         warnings={warnings.filter((warning) => warning.account === account)}
                         headline={headline.label}
                         flash={flash === account.key}
@@ -544,7 +546,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                 {paused.length && reordering !== provider ? (
                   <PausedBlock
                     items={paused}
-                    columns={labels.filter((label) => !hidden.includes(label))}
+                    columns={columns}
                     reserves={reserves}
                     failures={reserveFailures}
                     flash={flash}
@@ -556,7 +558,7 @@ function AccountLimitsPage({ onNavigate }: { onNavigate?: (view: AppView) => voi
                 {off.length && reordering !== provider ? (
                   <OffBlock
                     items={off}
-                    columns={labels.filter((label) => !hidden.includes(label))}
+                    columns={columns}
                     availabilityOf={availabilityOf}
                     commands={commands}
                     flash={flash}

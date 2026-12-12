@@ -1,5 +1,4 @@
 import { useEffect, useState } from 'react';
-import { getVersion } from '@tauri-apps/api/app';
 import { invokeCommand } from '../native/commands';
 import { ExternalLink } from '../components/ui/icons';
 import { appIconImage } from '../components/AppIconPicker';
@@ -9,7 +8,7 @@ import { SettingsRow, SettingsSection } from '../components/layout/settings';
 import { Button } from '../components/ui/button';
 import { toast } from '../components/ui/toast';
 import { useI18n } from '../i18n';
-import { buildChannelLabel, useBuildChannel } from '../services/buildChannel';
+import { appVersion, buildChannelLabel, useBuildChannel } from '../services/buildChannel';
 import { Badge } from '../components/ui/badge';
 import { requestFocus } from '../focusRequests';
 import type { AppView } from '../navigation';
@@ -61,7 +60,7 @@ export function AboutSettingsPage({ onNavigate }: { onNavigate?: (view: AppView)
 
   useEffect(() => {
     let disposed = false;
-    getVersion()
+    appVersion()
       .then((current) => {
         if (!disposed) setVersion(current);
       })

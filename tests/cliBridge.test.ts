@@ -48,7 +48,7 @@ describe('the window’s answers to the command line', () => {
   });
 
   test('can’t reach anything that spends or claims a reset', () => {
-    const source = readFileSync(new URL('../src/services/cliHandlers.ts', import.meta.url), 'utf8');
+    const source = ['cliHandlers', 'cliExtraModels', 'cliSync'].map((name) => readFileSync(new URL(`../src/services/${name}.ts`, import.meta.url), 'utf8')).join('\n');
     expect(source).not.toMatch(/consumeCodexResetCredit|claimClaudeBankedReset|codexResetRedeem|quotaActions|reset-quota|managementApi/);
     // Every change that turns an account off or writes to a machine asks first.
     for (const name of ['accounts.pause', 'sync.apply', 'core.install']) expect(cliHandlers[name]?.access).toBe('confirm');
