@@ -47,7 +47,7 @@ import { Meter } from '../components/ui/meter';
 import { MachineAgentSummary } from './MachineAgents';
 import type { HealthPoint, HealthStatus, MachineHealth, MachineHealthSnapshot, MachineHistory } from '../native/types';
 import { invokeCommand } from '../native/commands';
-import { isWindowInFront, onWindowActivity } from '../lib/windowVisibility';
+import { frontPoll, isWindowInFront } from '../lib/windowVisibility';
 import { machineName } from '../services/machineNames';
 import { probeState, useMachineProbes } from '../services/machineProbes';
 
@@ -556,8 +556,15 @@ export function useMachineHealthSnapshot(windowMs: number, machine?: string) {
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    // Sampling can stay fast after blur. Don't redraw a screen of charts for each
+    // round. Use calendar minutes so a slightly early sample doesn't skip a minute.
+    let lastMinute = -1;
     const refresh = () => {
-      if (!disposed && !document.hidden) void load();
+      if (disposed || document.hidden) return;
+      const minute = Math.floor(Date.now() / 60_000);
+      if (minute === lastMinute && !isWindowInFront(document)) return;
+      lastMinute = minute;
+      void load();
     };
     refresh();
     // The sampler says when each round ends, and nothing here moves between rounds, so there's no poll.
@@ -615,11 +622,7 @@ export function useMachineHistory(machine: string, windowMs: number) {
     setError('');
     if (!long) return;
     let stopped = false;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-    let reading = false;
-    const read = async () => {
-      if (reading || stopped || !isWindowInFront(document)) return;
-      reading = true;
+    const stop = frontPoll(async () => {
       let next: MachineHistory | null = null;
       try {
         next = await invokeCommand('get_machine_history', { machine, windowMs });
@@ -629,20 +632,12 @@ export function useMachineHistory(machine: string, windowMs: number) {
         }
       } catch (reason) {
         if (!stopped) setError(String(reason));
-      } finally {
-        reading = false;
       }
-      if (!stopped && isWindowInFront(document)) timer = setTimeout(() => void read(), historyRefreshMs(next));
-    };
-    const stop = onWindowActivity((front) => {
-      if (timer !== null) clearTimeout(timer);
-      if (front) void read();
+      return historyRefreshMs(next);
     });
-    void read();
     return () => {
       stopped = true;
       stop();
-      if (timer !== null) clearTimeout(timer);
     };
   }, [machine, windowMs, long]);
   return { history: long ? history : null, error: long ? error : '' };

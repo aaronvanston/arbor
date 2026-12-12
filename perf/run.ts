@@ -717,7 +717,10 @@ async function unfocusedJourney(browser: Browser, url: string) {
     window.dispatchEvent(new Event(front ? 'focus' : 'blur'));
   }, front);
   const history = ['get_usage_overview', 'get_usage_analysis', 'get_usage_sessions', 'get_machine_sessions', 'get_usage_events', 'get_machine_history', 'get_session_archive_status', 'get_lifetime_tokens'];
-  for (const view of ['home', 'usage', 'sessions', 'machines', 'settings:session-archive']) {
+  // Alert and tray reads ask only for the last second. A page read carries chart points.
+  const charts = (data: CounterSnapshot) => data.sent.filter(({ command, args }) =>
+    command === 'get_machine_health' && JSON.parse(args).windowMs > 1_000);
+  for (const view of ['home', 'usage', 'sessions', 'machines', 'machine:ci-01', 'settings:session-archive']) {
     await focus(true);
     await openPage(page, { page: view });
     await quiet(page, network);
@@ -730,10 +733,16 @@ async function unfocusedJourney(browser: Browser, url: string) {
         if (!emit) throw new Error('The mock has no __mockEmit');
         emit('usage-records-updated');
         emit('t3-threads-updated');
+        emit('machine-health-updated');
       });
       await advance(page, network, 5_000, 5_000);
     }
-    const { commands } = await snapshot(page);
+    const background = await snapshot(page);
+    const { commands } = background;
+    const reads = charts(background);
+    if (reads.length > 1 || reads.some(({ args }) => !JSON.parse(args).passive)) {
+      pageErrors.push(`${view}: expected at most one passive chart read while unfocused, got ${reads.length}`);
+    }
     for (const name of history) {
       if (commands[name]?.calls) pageErrors.push(`${view}: ${name} ran while unfocused`);
     }
@@ -746,10 +755,17 @@ async function unfocusedJourney(browser: Browser, url: string) {
     await reset(page);
     await focus(true);
     await advance(page, network, 1_000, STEP_MS);
-    const resumed = (await snapshot(page)).commands;
+    const awake = await snapshot(page);
+    if (view === 'machines' || view.startsWith('machine:')) {
+      const reads = charts(awake);
+      if (reads.length !== 1 || reads.some(({ args }) => JSON.parse(args).passive)) {
+        pageErrors.push(`${view}: expected one active chart read on focus, got ${reads.length}`);
+      }
+    }
+    const resumed = awake.commands;
     const expected = view === 'settings:session-archive' ? 'get_session_archive_status' : view === 'sessions' ? 'get_usage_sessions' : 'get_usage_overview';
     if (resumed[expected]?.calls !== 1) pageErrors.push(`${view}: expected one ${expected} on focus, got ${resumed[expected]?.calls ?? 0}`);
-    console.log(`[real] ${view}: busy unfocused minute, ${history.reduce((n, name) => n + (commands[name]?.calls ?? 0), 0)} history reads`);
+    console.log(`[real] ${view}: busy unfocused minute, ${reads.length} chart reads, ${history.reduce((n, name) => n + (commands[name]?.calls ?? 0), 0)} history reads`);
   }
   await context.close();
 }
