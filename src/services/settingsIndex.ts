@@ -141,6 +141,13 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
   row('compute', 'key', 'compute.settings.providers.title', 'compute.settings.key.title', { description: 'compute.settings.key.saved', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES, fallback: 'compute.providers' }),
   row('compute', 'check', 'compute.settings.providers.title', 'compute.settings.check.title', { description: 'compute.settings.check.description', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES, fallback: 'compute.providers' }),
   row('compute', 'disconnect', 'compute.settings.providers.title', 'compute.settings.disconnect.title', { description: 'compute.settings.disconnect.description', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES, fallback: 'compute.providers' }),
+  ...([
+    ['monitor', 'compute.monitoring.monitor'],
+    ['service-pools', 'compute.monitoring.pools'],
+    ['warm-targets', 'compute.monitoring.targets'],
+    ['backup-exemptions', 'compute.monitoring.exemptions'],
+  ] as const).map(([name, title]) => row('compute', name, 'compute.settings.providers.title', title,
+    { names: [computeProviderName('proxmox')], fallback: 'compute.providers' })),
   section('compute', 'linking', 'compute.settings.linking.title', { description: 'compute.settings.linking.description', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES }),
 
   row('session-archive', 'folder', 'sessionArchive.title', 'sessionArchive.folder.title', { description: 'sessionArchive.setup.folderDescription' }),

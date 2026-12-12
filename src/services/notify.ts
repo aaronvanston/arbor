@@ -14,6 +14,8 @@ export type SystemNotification = {
   kind: AlertKind;
   /** A problem that wants attention now. Phones may alert louder for it. */
   urgent?: boolean;
+  /** Keep a low-priority advisory in history without a push or interruption. */
+  quiet?: boolean;
   /** What it's about, so the alert history can open it. */
   subject?: AlertSubject;
   /**
@@ -57,7 +59,7 @@ export async function notify(messages: SystemNotification[]) {
 async function deliver(messages: SystemNotification[]) {
   const due = recordAlerts(messages).flatMap(({ id, deliver }, index) => {
     const message = messages[index];
-    return deliver && message ? [{ ...message, id }] : [];
+    return deliver && message && !message.quiet ? [{ ...message, id }] : [];
   });
   if (!due.length) return;
   for (const alert of due) trackFeature('alert-sent', { kind: alert.kind });

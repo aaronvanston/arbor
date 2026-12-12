@@ -1,12 +1,12 @@
 # Compute
 
-Compute shows cloud sandboxes from a provider the user connects in Settings › Compute with an API key. Rust reads each
+Compute shows cloud sandboxes and, by opt-in, Proxmox infrastructure from Settings › Compute. Rust reads each
 connected provider once a minute (`src-tauri/src/compute.rs`, one module per provider in `compute/`), keeps the latest
 snapshot in memory, and sends it to the window as `compute-updated`. The window's side is `src/services/compute.ts`,
 which only Compute's own chunks import; launch reads `services/computeHint.ts` alone (the providers and the saved hint),
 so an install with nothing connected doesn't load the store or its figures.
 
-## Sandboxes are not machines
+## Provider resources are not machines
 
 A sandbox lives minutes or hours, belongs to an account rather than to the user's fleet, and is reached through its
 provider's API, not over SSH. Nothing in Compute touches the Machines list, `usage_machine_hosts`, Grove, Sync, host
@@ -23,7 +23,9 @@ self-hosted provider (Proxmox), the `https` origin comes from the saved credenti
 bypass apply only to private/LAN/VPN hosts (`ComputeTlsMode::SelfSignedLan`), while public hosts keep strict TLS and
 the configured proxy. Adding a call to a provider means adding its path to that allowlist; anything not on it fails
 before a request is made. The one action in the window, "Open in …", opens a dashboard address on the provider's
-validated origin with the sandbox's id through `open_with_system`.
+validated origin through `open_with_system`. For Proxmox, Rust looks up the current guest kind and VMID. An
+infrastructure link has to match the whole observed identity, including the datacenter and, when reported, the guest's
+`uid` and registration time (`rtime`). The window never supplies an origin or an arbitrary URL.
 
 A key that can only read doesn't get everything, though. Boat answers the process list, the only place a sandbox's CPU
 and memory are, only to a key with `exec`, so Settings offers both keys and says what the stronger one is for. What
@@ -43,9 +45,27 @@ never read. The key stays in Rust: the window learns only whether a provider is 
 when it expires only where a provider reports them. Boat reports neither, so with Boat both read as unknown and the
 window claims nothing about the key.
 
+Proxmox descriptions are not display text. Only validated lease timestamps, warm state and environment, and template
+build name, time and hexadecimal commit survive parsing. A tag contributes only a warm bit. An enabled job including a
+volume is evidence of coverage, not of a successful backup. An incomplete scan cannot establish missing coverage.
+
+## Proxmox scope
+
+The sandbox-only connection reads no infrastructure. Monitor infrastructure is a local policy in config.toml, bound to
+a fingerprint of the origin so changing servers doesn't carry consent across. With it on, one resource list supplies
+both projections. Only the sandbox pool can supply sandboxes, never templates, warm standbys or ambiguous guests. The
+separate inventory can't enter counts, ownership or forgotten checks. A missing lease read isn't disabled auto-stop.
+Headroom reports observed memory, not a promise that placement will succeed.
+
+The list, membership, configs, thin pools, storage and backup jobs have independent observation times. Storage details
+can activate a store, so known outages aren't probed. Reused readings and link events don't advance an incident or
+clear it. The window measures sustained conditions between distinct successes from the relevant source, suppresses
+descendant failures during a parent outage and requires two good readings for recovery. Missing backup coverage is
+history-only.
+
 ## What's kept
 
-Nothing about sandboxes goes in usage.db. The snapshot and up to 120 one-minute readings per sandbox are in memory,
+No Compute telemetry goes in usage.db. The snapshot and up to 120 readings per sandbox or service are in memory,
 dropped when a sandbox leaves the list or its provider is disconnected, so a restart starts the charts empty. Two files
 sit beside config.toml (`compute/files.rs`): `compute-secrets.json`, the keys, and `compute-claims.json`, the links.
 Both are written like the phone alert secrets, 0600 and atomically under a lock. The keys aren't in the Keychain

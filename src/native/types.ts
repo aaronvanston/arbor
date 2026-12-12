@@ -1724,6 +1724,8 @@ export type ComputeProviderSnapshot = {
    */
   listPartial: boolean,
   sandboxes: Array<ComputeSandbox>,
+  monitoring: ProxmoxMonitoring | null,
+  inventory: ProxmoxInventory | null,
 };
 
 /**
@@ -1764,6 +1766,10 @@ export type ComputeSandbox = {
    */
   stopsAtMs: number | null,
   autoStopSeconds: number | null,
+  /**
+   * No lease read is different from a lease with auto-stop disabled.
+   */
+  ttlUnknown: boolean,
   /**
    * Plan hours this month.
    */
@@ -4532,6 +4538,104 @@ export type ProjectsDrift = {
   unlisted: Array<UnlistedCheckout>,
   machines: Array<DriftMachine>,
 };
+
+export type ProxmoxGuest = {
+  target: ProxmoxGuestRef,
+  name: string,
+  node: string | null,
+  role: ProxmoxRole,
+  warning: ProxmoxWarning | null,
+  power: ProxmoxPower,
+  uptimeSeconds: number | null,
+  cpu: number | null,
+  points: Array<ComputePoint>,
+  usedRam: number | null,
+  allocatedRam: number | null,
+  rootUsed: number | null,
+  rootTotal: number | null,
+  onboot: boolean | null,
+  configAtMs: number | null,
+  environment: string | null,
+  builtAtMs: number | null,
+  commit: string | null,
+  expiresAtMs: number | null,
+  covered: boolean | null,
+};
+
+export type ProxmoxGuestKind = "lxc" | "qemu";
+
+export type ProxmoxGuestRef = {
+  dcId: string,
+  kind: ProxmoxGuestKind,
+  vmid: number,
+  uid: string | null,
+  rtime: number | null,
+};
+
+export type ProxmoxInventory = {
+  dcId: string,
+  clusterId: string | null,
+  name: string | null,
+  clustered: boolean | null,
+  quorate: boolean | null,
+  resourcesAtMs: number,
+  statusAtMs: number | null,
+  mappingAtMs: number | null,
+  backupsAtMs: number | null,
+  restricted: boolean,
+  nodes: Array<ProxmoxNode>,
+  storage: Array<ProxmoxStorage>,
+  /**
+   * Sandboxes have a single projection: the existing Compute list.
+   */
+  guests: Array<ProxmoxGuest>,
+};
+
+export type ProxmoxMonitoring = {
+  enabled: boolean,
+  servicePools: Array<string>,
+  warmTargets: Array<ProxmoxWarmTarget>,
+  backupExemptions: Array<number>,
+};
+
+export type ProxmoxNode = {
+  name: string,
+  online: boolean | null,
+  cpu: number | null,
+  usedRam: number | null,
+  availableRam: number | null,
+  allocatedRam: number | null,
+  runningGuests: number | null,
+};
+
+export type ProxmoxPower = "running" | "stopped" | "unknown";
+
+export type ProxmoxRole = "template" | "warmStandby" | "sandbox" | "service" | "otherPersistent" | "unclassified";
+
+export type ProxmoxStorage = {
+  name: string,
+  backend: string | null,
+  nodes: Array<string>,
+  unavailableNodes: Array<string>,
+  shared: boolean | null,
+  enabled: boolean | null,
+  active: boolean | null,
+  used: number | null,
+  available: number | null,
+  total: number | null,
+  statusAtMs: number | null,
+  spaceAtMs: number | null,
+  data: number | null,
+  metadata: number | null,
+  thinAtMs: number | null,
+};
+
+export type ProxmoxWarmTarget = {
+  environment: string,
+  count: number,
+};
+
+export type ProxmoxWarning = "missingPool" | "conflictingMetadata" | "notTemplate" | "unknownState";
 
 export type ProxyChecks = {
   /**

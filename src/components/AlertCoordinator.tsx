@@ -37,6 +37,7 @@ const TOAST_KIND: Record<AlertKind, ToastKind> = {
   outage: 'warning',
   proxySettings: 'error',
   computeLimit: 'warning',
+  computeInfrastructure: 'warning',
   computeSandbox: 'warning',
   computeKey: 'error',
   digest: 'info',

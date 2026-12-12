@@ -255,6 +255,11 @@ describe('the commands between the webview and the native side', () => {
       expect(names.filter((name, index) => names.indexOf(name) !== index)).toEqual([]);
     });
 
+    test('Proxmox monitoring takes a policy and dashboard links take an identity, never URLs or credentials', () => {
+      expect(signatures.get('set_proxmox_monitoring')?.args).toEqual(new Map([['policy', 'ProxmoxMonitoring']]));
+      expect(signatures.get('open_proxmox_guest')?.args).toEqual(new Map([['target', 'ProxmoxGuestRef']]));
+    });
+
     test('gives each command the arguments its Rust signature takes', () => {
       const wrong = listed.flatMap(({ name, args }) => {
         const rust = signatures.get(name)?.args ?? new Map<string, string>();

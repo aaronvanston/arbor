@@ -69,6 +69,7 @@ export type AlertKind =
   | 'digest'
   | 'proxySettings'
   | 'computeLimit'
+  | 'computeInfrastructure'
   | 'computeSandbox'
   | 'computeKey'
   | 'test';
@@ -105,6 +106,7 @@ const TOPIC: Record<AlertKind, PhoneAlertTopic | null> = {
   setupScanFailing: 'machines',
   automationFailed: 'machines',
   computeLimit: 'compute',
+  computeInfrastructure: 'compute',
   computeSandbox: 'compute',
   computeKey: 'compute',
   agentPermission: 'needsYou',

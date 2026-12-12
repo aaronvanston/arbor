@@ -6,10 +6,10 @@
  */
 import { emit } from '@tauri-apps/api/event';
 import type { ComputeCommands } from '../../native/compute';
-import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot } from '../../native/types';
+import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot, ProxmoxMonitoring } from '../../native/types';
 import { COMPUTE_HINT_KEY, COMPUTE_PROVIDER_IDS, COMPUTE_UPDATED_EVENT, parseComputeHint } from '../../services/computeHint';
 import type { CommandAnswers } from './answers';
-import { computeScenarioSnapshot, isComputeScenario, mockHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
+import { computeScenarioSnapshot, isComputeScenario, mockDatacenter, mockHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
 import { mockLog, params } from './scenario';
 
 const flag = params.get('compute');
@@ -20,11 +20,12 @@ const connectFlag = params.get('computeconnect');
 /** The provider ids a `?compute=` scenario connects, for seeding the saved hint. */
 export const computeFlagProviders = (scenario: ComputeScenario | null): ComputeProviderId[] => {
   if (!scenario || scenario === 'none') return [];
-  if (scenario === 'proxmox') return ['proxmox'];
+  if (scenario === 'proxmox' || scenario.startsWith('dc')) return ['proxmox'];
   if (scenario === 'both') return ['boat', 'proxmox'];
   return ['boat'];
 };
 
+let monitoring: ProxmoxMonitoring | undefined;
 let scenario: ComputeScenario | null = null;
 /** Providers connected in this load; overrides the initial scenario once Connect or Disconnect is used. */
 let connectedOverride: Set<ComputeProviderId> | null = null;
@@ -56,11 +57,31 @@ function activeProviders(now: number): ComputeProviderSnapshot[] {
   return COMPUTE_PROVIDER_IDS.filter((id) => connectedOverride?.has(id)).flatMap((id) => (byId[id] ? [byId[id]] : []));
 }
 
+// Like a native snapshot, a link event or a second get carries the same observation clock.
+let observedAt = Date.now();
+function monitoredInventory(provider: ComputeProviderSnapshot, policy: ProxmoxMonitoring) {
+  if (!policy.enabled) return null;
+  const inventory = provider.inventory ?? mockDatacenter('dc', observedAt).inventory;
+  if (inventory && !policy.servicePools.includes('core')) {
+    for (const guest of inventory.guests) {
+      if (guest.role === 'service') {
+        guest.role = 'otherPersistent';
+        guest.points = [];
+        guest.covered = null;
+      }
+    }
+  }
+  return inventory;
+}
+
 function snapshot(): ComputeSnapshot {
-  const now = Date.now();
+  const now = observedAt;
   return {
     providers: activeProviders(now).map((provider) => ({
       ...provider,
+      ...(provider.id === 'proxmox' && monitoring ? {
+        monitoring, inventory: monitoredInventory(provider, monitoring),
+      } : {}),
       sandboxes: provider.sandboxes.map((sandbox) => (unlinked.has(`${provider.id}/${sandbox.id}`) ? { ...sandbox, machine: null, session: null, linkedBy: null, linkProblem: 'notLinked', forgotten: null, forgottenHeld: false } : sandbox)),
     })),
   };
@@ -73,7 +94,7 @@ let rounds: number | null = null;
 /** A round a minute while something is connected, as Rust's, so "read 12s ago" moves on. None while nothing is. */
 function followRounds() {
   const connected = connectedOverride ? connectedOverride.size > 0 : current() !== 'none';
-  if (connected && rounds === null) rounds = window.setInterval(announce, 60_000);
+  if (connected && rounds === null) rounds = window.setInterval(() => { observedAt = Date.now(); announce(); }, 60_000);
   if (!connected && rounds !== null) {
     window.clearInterval(rounds);
     rounds = null;
@@ -94,6 +115,7 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
   },
   refresh_compute: () => {
     mockLog('refresh_compute', {});
+    observedAt = Date.now();
     const next = snapshot();
     void emit(COMPUTE_UPDATED_EVENT, next);
     return next;
@@ -127,6 +149,16 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
     followRounds();
     announce();
     return snapshot();
+  },
+  set_proxmox_monitoring: ({ policy }) => {
+    if (params.get('dcerror') === 'save') throw { kind: 'failed' };
+    monitoring = policy;
+    announce();
+    return snapshot();
+  },
+  open_proxmox_guest: ({ target }) => {
+    if (params.get('dcerror') === 'open') throw { kind: 'failed' };
+    mockLog('open_proxmox_guest', { target });
   },
   open_compute_sandbox: ({ provider, sandboxId }) => {
     mockLog('open_compute_sandbox', { provider, sandboxId });

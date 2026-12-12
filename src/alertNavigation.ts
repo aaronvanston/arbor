@@ -1,7 +1,7 @@
 import { invokeCommand } from './native/commands';
 import { requestFocus, type FocusTarget } from './focusRequests';
 import { accountLimitsView, automationView, computeSandboxView, computeView, machinesView, movedSetupView, sessionsView, setupChecksView, setupView, usageView, type AppView } from './navigation';
-import type { AlertDestination } from './services/alertHistory';
+import { infrastructureFocus, type AlertDestination } from './services/alertHistory';
 import { isComputeProviderId } from './services/computeHint';
 import { settingEntry } from './services/settingsIndex';
 import { setSyncMachine } from './services/syncScope';
@@ -46,6 +46,7 @@ export type AlertFocus = { focus?: { target: FocusTarget; id: string }; syncMach
 
 export function alertDestinationFocus(destination: AlertDestination): AlertFocus {
   switch (destination.kind) {
+    case 'compute': return destination.infrastructure ? { focus: { target: 'infrastructure', id: infrastructureFocus(destination.infrastructure) } } : {};
     case 'accounts':
       if (destination.account) return { focus: { target: 'account', id: destination.account } };
       return destination.provider ? { focus: { target: 'provider', id: destination.provider } } : {};

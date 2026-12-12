@@ -1,5 +1,7 @@
 //! Compute's round against canned answers: no request here reaches the network.
 
+mod datacenter;
+
 use super::*;
 use crate::usage::machine_health::harnesses::Harness;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -114,7 +116,7 @@ const LIMITS: &str = r#"{"ok":true,"type":"limits.info","canStart":true,"activeS
 fn read_from(http: &FakeHttp, live: &Live) -> ProviderRead {
     let key = ComputeKey::new(FAKE_KEY);
     let api = ProviderApi::new(boat(), &key, http);
-    tauri::async_runtime::block_on(read_provider(boat(), &api, &live.load_read_at))
+    tauri::async_runtime::block_on(read_provider(boat(), &api, &live.load_read_at, &mut ProviderCache::default()))
 }
 
 fn read_now(http: &FakeHttp, live: &mut Live, now: i64) {
@@ -132,6 +134,8 @@ fn live() -> Live {
 
 fn listed(id: &str, state: ComputeSandboxState) -> ListedSandbox {
     ListedSandbox {
+        proxmox_guest: None,
+        ttl_unknown: false,
         id: id.into(),
         name: id.into(),
         size: "default".into(),
@@ -938,16 +942,6 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
         .to_string(),
     );
     http.answer(
-        "/cluster/resources?type=node",
-        200,
-        serde_json::json!({
-            "data": [
-                { "type": "node", "node": "pve-01", "status": "online", "mem": 4294967296_u64, "maxmem": 32212254720_u64 }
-            ]
-        })
-        .to_string(),
-    );
-    http.answer(
         "/nodes/pve-01/lxc/500/config",
         200,
         serde_json::json!({
@@ -968,19 +962,19 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
 
     let mut state = Live::new(key.clone());
     let api = ProviderApi::new(pve, &state.key, &http);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     let read_debug = format!("{read:?}");
     apply_read(&mut state, read, NOW);
 
     // `/cluster/resources?type=vm` is read once per round (shared with limits), never fetched twice.
     let asked = http.asked();
     assert_eq!(asked.iter().filter(|path| path.as_str() == "/cluster/resources?type=vm").count(), 1);
-    assert_eq!(asked.iter().filter(|path| path.as_str() == "/cluster/resources?type=node").count(), 1);
+    assert!(!asked.iter().any(|path| path == "/cluster/resources?type=node" || path == "/cluster/status"));
 
     let snap = provider_snapshot(pve, &state, NOW);
     assert_eq!(snap.id, ComputeProviderId::Proxmox);
     assert_eq!(snap.status, ComputeProviderStatus::Ok);
-    assert_eq!(snap.can_start, Some(true));
+    assert_eq!(snap.can_start, None);
     assert_eq!(snap.limits, [ComputeLimit { kind: ComputeLimitKind::ActiveSandboxes, used: 1.0, max: None, resets_at_ms: None }]);
     assert_eq!(snap.sandboxes.len(), 2, "only non-template guests in the sandboxes pool");
     let running = snap.sandboxes.iter().find(|s| s.id == "pve:500").unwrap();
@@ -1004,7 +998,7 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
 }
 
 #[test]
-fn proxmox_limits_handles_empty_nodes_low_ram_http_errors_and_strict_public_tls() {
+fn proxmox_sandbox_only_needs_no_node_access_and_respects_http_errors_and_strict_public_tls() {
     let pve = provider_by_id(ComputeProviderId::Proxmox).unwrap();
     let lan_key = ComputeKey::new("https://[fd00::10]:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
     assert!(request_url(pve, &lan_key, "/cluster/resources?type=vm").is_some());
@@ -1017,48 +1011,26 @@ fn proxmox_limits_handles_empty_nodes_low_ram_http_errors_and_strict_public_tls(
         ComputeTlsMode::Strict,
     );
     pub_http.answer("/cluster/resources?type=vm", 200, r#"{"data":[]}"#);
-    // Empty node list (e.g. pool-scoped token without Sys.Audit): readiness is unknown, not blocked.
-    pub_http.answer("/cluster/resources?type=node", 200, r#"{"data":[]}"#);
     let mut state = Live::new(pub_key.clone());
     let api = ProviderApi::new(pve, &pub_key, &pub_http);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     apply_read(&mut state, read, NOW);
     let snap = provider_snapshot(pve, &state, NOW);
     assert_eq!(snap.status, ComputeProviderStatus::Ok);
     assert_eq!(snap.can_start, None);
     assert_eq!(snap.start_block, None);
 
-    // Online node with < 2 GiB free RAM blocks starts with ComputeStartBlock::Other.
-    pub_http.answer(
-        "/cluster/resources?type=node",
-        200,
-        serde_json::json!({
-            "data": [
-                { "type": "node", "node": "pve-01", "status": "online", "mem": 31_000_000_000_u64, "maxmem": 32_000_000_000_u64 }
-            ]
-        })
-        .to_string(),
-    );
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
-    apply_read(&mut state, read, NOW + 60_000);
-    let snap = provider_snapshot(pve, &state, NOW + 60_000);
-    assert_eq!(snap.can_start, Some(false));
-    assert_eq!(snap.start_block, Some(ComputeStartBlock::Other));
-
-    // 403 on nodes marks LimitsNeedScope without losing the list.
-    pub_http.answer("/cluster/resources?type=node", 403, r#"{"message":"SECRET_403"}"#);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
-    apply_read(&mut state, read, NOW + 120_000);
-    assert_eq!(state.status, ComputeProviderStatus::LimitsNeedScope);
+    assert_eq!(pub_http.asked(), ["/cluster/resources?type=vm"]);
+    assert!(snap.inventory.is_none());
 
     // 401 on list marks Refused; 595 (Proxmox node proxy error) marks Unreachable.
     pub_http.answer("/cluster/resources?type=vm", 401, r#"{"message":"No ticket"}"#);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     apply_read(&mut state, read, NOW + 180_000);
     assert_eq!(state.status, ComputeProviderStatus::Refused);
 
     pub_http.answer("/cluster/resources?type=vm", 595, r#"{"message":"No route to host"}"#);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     apply_read(&mut state, read, NOW + 240_000);
     assert_eq!(state.status, ComputeProviderStatus::Unreachable);
 }
@@ -1097,15 +1069,10 @@ fn proxmox_config_fanout_prioritizes_running_guests_bounds_concurrency_and_reads
         );
     }
     http.answer("/cluster/resources?type=vm", 200, serde_json::json!({ "data": rows }).to_string());
-    http.answer(
-        "/cluster/resources?type=node",
-        200,
-        serde_json::json!({ "data": [{ "type": "node", "node": "pve-01", "status": "online", "mem": 4294967296_u64, "maxmem": 68719476736_u64 }] }).to_string(),
-    );
 
     let mut state = Live::new(key);
     let api = ProviderApi::new(pve, &state.key, &http);
-    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at));
+    let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     apply_read(&mut state, read, NOW);
     let snap = provider_snapshot(pve, &state, NOW);
 

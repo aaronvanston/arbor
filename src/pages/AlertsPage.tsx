@@ -70,6 +70,7 @@ const KIND_LOOK: Record<AlertKind, { icon: AppIcon; tone: Tone }> = {
   outage: { icon: CloudAlert, tone: 'warning' },
   proxySettings: { icon: ServerCog, tone: 'error' },
   computeLimit: { icon: Cloud, tone: 'warning' },
+  computeInfrastructure: { icon: Cloud, tone: 'warning' },
   computeSandbox: { icon: Cloud, tone: 'warning' },
   computeKey: { icon: Cloud, tone: 'error' },
   digest: { icon: CalendarRange, tone: 'info' },

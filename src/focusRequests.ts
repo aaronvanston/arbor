@@ -9,7 +9,7 @@ import { useSyncExternalStore } from 'react';
  * the machine's name) on its page, or a session on the live board (by its board key). Unlike what a view carries in
  * its params, these reach a page that is already open, so it watches for them.
  */
-export type FocusTarget = 'machine' | 'account' | 'provider' | 'setting' | 'sign-in' | 'repo-file' | 'setup-checks' | 'pool-session' | 'machine-cleanup' | 'fleet-session';
+export type FocusTarget = 'infrastructure' | 'machine' | 'account' | 'provider' | 'setting' | 'sign-in' | 'repo-file' | 'setup-checks' | 'pool-session' | 'machine-cleanup' | 'fleet-session';
 
 let pending: Partial<Record<FocusTarget, string>> = {};
 const listeners = new Set<() => void>();

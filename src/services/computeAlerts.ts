@@ -1,3 +1,4 @@
+import { infrastructureAlert, infrastructureKey, nextInfrastructure, type InfrastructureHistory, type InfrastructureProblem } from './proxmoxAlerts';
 import type { MessageKey, MessageVariables } from '../i18n/resources';
 import { formatDuration, formatWhen } from '../lib/format';
 import type { ComputeForgotten, ComputeIssue, ComputeProviderId, ComputeProviderSnapshot, ComputeSandbox, ComputeSnapshot, ComputeStartBlock } from '../native/types';
@@ -31,6 +32,7 @@ export const DEGRADED_ALERT_MS = 5 * MINUTE_MS;
 export const KEY_EXPIRY_WARNING_MS = 7 * DAY_MS;
 
 export type ComputeProblem =
+  | InfrastructureProblem
   | { kind: 'key'; provider: ComputeProviderId; expired: boolean }
   | { kind: 'keyExpiring'; provider: ComputeProviderId; expiresAtMs: number }
   | { kind: 'planHours'; provider: ComputeProviderId; hours: PlanHours }
@@ -55,6 +57,7 @@ const planHoursKey = (provider: ComputeProviderId, resetsAtMs: number | null) =>
 
 /** What makes a problem the same one as before: its provider, its kind, and for a sandbox's, the sandbox. */
 export function computeProblemKey(problem: ComputeProblem): string {
+  if (problem.kind === 'infrastructure') return infrastructureKey(problem);
   if (problem.kind === 'planHours') return planHoursKey(problem.provider, problem.hours.resetsAtMs);
   const sandbox = 'sandbox' in problem ? `:${problem.sandbox.id}` : '';
   return `${problem.provider}:${problem.kind}${sandbox}`;
@@ -145,9 +148,11 @@ function forgottenStillOpen(provider: ComputeProviderSnapshot, key: string): boo
  * nothing running) keeps what was remembered for it, and so does a forgotten sandbox nobody has stopped or gone back to, so a provider that drops out for a minute, or sandboxes that
  * stop and start again, don't alert everything again. A provider no longer connected forgets its own.
  */
-export function nextComputeAlerts(alerted: readonly string[], snapshot: ComputeSnapshot, nowMs: number): { alert: ComputeProblem[]; alerted: string[] } {
+export function nextComputeAlerts(alerted: readonly string[], snapshot: ComputeSnapshot, nowMs: number, history: InfrastructureHistory = new Map(), settledSince = 0) {
+  const infrastructure = nextInfrastructure(history, alerted, snapshot, nowMs, settledSince);
   const problems = computeProblems(snapshot, nowMs);
   const carried = alerted.filter((key) => {
+    if (infrastructureAlert(key)) return false;
     const provider = snapshot.providers.find((entry) => entry.id === keyProvider(key));
     const kind = keyKind(key);
     if (provider === undefined || kind === undefined) return false;
@@ -157,8 +162,9 @@ export function nextComputeAlerts(alerted: readonly string[], snapshot: ComputeS
   });
   const keys = problems.map(computeProblemKey);
   return {
-    alert: problems.filter((problem) => !alerted.includes(computeProblemKey(problem))),
-    alerted: [...new Set([...keys, ...carried])],
+    history: infrastructure.history,
+    alert: [...problems.filter((problem) => !alerted.includes(computeProblemKey(problem))), ...infrastructure.alert],
+    alerted: [...new Set([...keys, ...carried, ...infrastructure.open])],
   };
 }
 
@@ -202,10 +208,17 @@ function sandboxSubject(problem: { provider: ComputeProviderId; sandbox: Compute
  */
 export function computeAlertNotification(problem: ComputeProblem, t: Translate, nowMs: number): SystemNotification {
   // One sandbox or provider can have several problems at once, so each is its own alert to fold repeats into.
+  if (problem.kind === 'infrastructure') {
+    return {
+      kind: 'computeInfrastructure', urgent: problem.level === 'critical', quiet: problem.condition === 'backup',
+      subject: { infrastructure: problem.resource }, topic: problem.condition,
+      title: t(`compute.infrastructureAlert.${problem.level}`, { name: problem.name }), body: t(`compute.infrastructureAlert.${problem.condition}`),
+    };
+  }
   return { ...problemNotification(problem, t, nowMs), topic: problem.kind };
 }
 
-function problemNotification(problem: ComputeProblem, t: Translate, nowMs: number): SystemNotification {
+function problemNotification(problem: Exclude<ComputeProblem, InfrastructureProblem>, t: Translate, nowMs: number): SystemNotification {
   const provider = computeProviderName(problem.provider);
   const when = (ms: number) => formatWhen(ms, { now: nowMs });
   switch (problem.kind) {

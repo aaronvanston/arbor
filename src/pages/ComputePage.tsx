@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, lazy, Suspense, useState } from 'react';
 import { ComputeLimits } from '../components/compute/ComputeLimits';
 import { ComputeMix } from '../components/compute/ComputeMix';
 import { ComputeStats } from '../components/compute/ComputeStats';
@@ -35,6 +35,8 @@ import {
 import { COMPUTE_PROVIDERS, computeProviderName, useConnectedComputeProviders } from '../services/computeHint';
 import { agentsFigure, loadNeedsKey } from '../services/computePage';
 import { useQuotaClock } from '../services/quotaTime';
+
+const Infrastructure = lazy(() => import('../components/compute/Datacenter').then((module) => ({ default: module.Infrastructure })));
 
 type Navigate = (view: AppView) => void;
 
@@ -110,7 +112,7 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
             <Button variant="outline" size="sm" onClick={() => onNavigate(computeView())}>{t('compute.sandbox.back')}</Button>
           </Empty>
         ) : (
-          <ComputeOverview providers={providers} grouping={params?.group} machine={params?.machine} nowMs={nowMs} onNavigate={onNavigate} />
+          <ComputeOverview datacenter={one?.id === 'proxmox'} providers={providers} grouping={params?.group} machine={params?.machine} nowMs={nowMs} onNavigate={onNavigate} />
         )}
       </PageBody>
     </Page>
@@ -168,7 +170,8 @@ function CheckNow({ providers }: { providers: readonly ComputeProviderSnapshot[]
 }
 
 /** Every provider shown, or one: what's wrong with reading them, the figures, the table, the limits and the mix. */
-export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigate }: {
+export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigate, datacenter = false }: {
+  datacenter?: boolean;
   providers: ComputeProviderSnapshot[];
   /** The table's grouping the view asks for; without one it keeps the one it was left on. */
   grouping?: ComputeGrouping;
@@ -180,6 +183,8 @@ export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigat
   const { t } = useI18n();
   const sandboxes = allSandboxes(providers);
   const agents = agentsFigure(sandboxes);
+  const pve = providers.find((provider) => provider.id === 'proxmox' && provider.monitoring?.enabled);
+  const dc = pve?.inventory && pve.monitoring ? { dc: pve.inventory, policy: pve.monitoring, nowMs, stale: providerStale(pve, nowMs) } : null;
   const stale = providers.length > 0 && providers.every((provider) => providerStale(provider, nowMs));
   return (
     <>
@@ -189,6 +194,12 @@ export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigat
           {provider.listPartial ? <ListPartialNote provider={provider} /> : null}
         </Fragment>
       ))}
+      {dc && (
+        <Suspense fallback={<Skeleton className="h-12 rounded-xl" aria-label={t('compute.page.loading')} />}>
+          <Infrastructure {...dc} open={datacenter ? undefined : () => onNavigate(computeView('proxmox'))} />
+        </Suspense>
+      )}
+      {datacenter && pve && !dc && <p className="text-sm text-muted-foreground">{t('compute.page.dcPending')}</p>}
       {agents.own > 0 && agents.notLinked === agents.own ? (
         <Alert
           icon={<Info />}

@@ -4,15 +4,19 @@
  * prototype's (.scratch/remote-compute/prototype.html): cam-mbp, cedar-02 and ci-01 running six sandboxes, plan hours
  * 343 of 555.
  */
-import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbox, ComputeSession, ComputeSnapshot, Harness } from '../../native/types';
+import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbox, ComputeSession, ComputeSnapshot, ProxmoxGuest, ProxmoxInventory, Harness } from '../../native/types';
 
 /**
  * The `?compute=` scenarios. `none` (no provider connected) is the default, which keeps the perf gate's launch flat.
  * Like Boat, every scenario's provider says neither what the key can do nor when it expires, except `readonlykey` and
  * `writekey`, a provider that does.
  */
-export type ComputeScenario = 'none' | 'typical' | 'proxmox' | 'both' | 'near' | 'blocked' | 'unreachable' | 'unlinked' | 'empty' | 'refused' | 'limits' | 'readonlykey' | 'writekey' | 'trouble' | 'paid' | 'big' | 'partial' | 'noload' | 'working';
-export const COMPUTE_SCENARIOS: readonly ComputeScenario[] = ['none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits', 'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working'];
+export const COMPUTE_SCENARIOS = [
+  'none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
+  'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working',
+  'dc', 'dc-warm', 'dc-stopped', 'dc-thin', 'dc-restricted', 'dc-empty', 'dc-stale', 'dc-quorum', 'dc-backup', 'dc-memory', 'dc-nas', 'dc-pending',
+] as const;
+export type ComputeScenario = typeof COMPUTE_SCENARIOS[number];
 
 export const isComputeScenario = (value: string | null): value is ComputeScenario => COMPUTE_SCENARIOS.includes(value as ComputeScenario);
 
@@ -114,6 +118,7 @@ function sandbox(seed: SandboxSeed, now: number): ComputeSandbox {
     createdAtMs: now - seed.ageMin * MINUTE,
     // None of these was resumed, so each run began when it was made.
     startedAtMs: now - seed.ageMin * MINUTE,
+    ttlUnknown: false,
     stopsAtMs: seed.stopsInMin === null || state === 'stopped' ? null : now + seed.stopsInMin * MINUTE,
     autoStopSeconds: seed.stopsInMin === null ? null : (seed.autoStopMin ?? seed.ageMin + seed.stopsInMin) * 60,
     monthHours: seed.monthHours,
@@ -185,6 +190,8 @@ function provider(now: number, sandboxes: ComputeSandbox[], over: ProviderOption
     planHoursPerHour: perHour,
     runOutAtMs: hours && perHour > 0 ? now + (left / perHour) * HOUR : null,
     periodEndMs,
+    inventory: null,
+    monitoring: null,
     listPartial: false,
     sandboxes,
     ...rest,
@@ -268,6 +275,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
     issueSinceMs: null,
     createdAtMs: now - ageMin * MINUTE,
     startedAtMs: now - ageMin * MINUTE,
+    ttlUnknown: false,
     stopsAtMs: stopsInMin === null ? null : now + stopsInMin * MINUTE,
     autoStopSeconds: stopsInMin === null ? null : (ageMin + stopsInMin) * 60,
     monthHours: null,
@@ -294,6 +302,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
     issueSinceMs: null,
     createdAtMs: now - 480 * MINUTE,
     startedAtMs: now - 480 * MINUTE,
+    ttlUnknown: false,
     stopsAtMs: null,
     autoStopSeconds: 7200,
     monthHours: null,
@@ -321,11 +330,13 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
     checkedAtMs: now - 15_000,
     capabilities: { limits: true, load: true, cost: false, autoStop: true },
     limits: [{ kind: 'activeSandboxes', used: 2, max: null, resetsAtMs: null }],
-    canStart: true,
+    canStart: null,
     startBlock: null,
     planHoursPerHour: null,
     runOutAtMs: null,
     periodEndMs: null,
+    inventory: null,
+    monitoring: { enabled: false, servicePools: [], warmTargets: [], backupExemptions: [] },
     listPartial: false,
     sandboxes,
   };
@@ -335,6 +346,8 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
 export function computeScenarioSnapshot(scenario: ComputeScenario, now: number): ComputeSnapshot {
   const typical = () => typicalSeeds(now).map((seed) => sandbox(seed, now));
   switch (scenario) {
+    case 'dc-pending': case 'dc': case 'dc-warm': case 'dc-stopped': case 'dc-thin': case 'dc-restricted': case 'dc-empty': case 'dc-stale': case 'dc-quorum': case 'dc-backup': case 'dc-memory': case 'dc-nas':
+      return { providers: [mockDatacenter(scenario, now)] };
     case 'none': return { providers: [] };
     case 'typical': return { providers: [provider(now, typical())] };
     case 'proxmox': return { providers: [mockProxmoxProvider(now)] };
@@ -403,4 +416,55 @@ export function mockHistory(sandbox: ComputeSandbox, now: number): ComputePoint[
   if (sandbox.load.kind !== 'read') return [];
   const minutes = Math.min(120, Math.floor((now - sandbox.startedAtMs) / MINUTE) + 1);
   return mockPoints(sandbox.id, sandbox.load.cpu, sandbox.load.memory, now, minutes, { fromMin: 70, toMin: 60 });
+}
+
+
+export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeProviderSnapshot {
+  const provider = mockProxmoxProvider(now);
+  const at = now - (scenario === 'dc-stale' ? 15 * MINUTE : 15_000);
+  const restricted = scenario === 'dc-restricted';
+  if (restricted) {
+    for (const sandbox of provider.sandboxes) {
+      sandbox.ttlUnknown = true;
+      sandbox.stopsAtMs = sandbox.autoStopSeconds = sandbox.forgotten = null;
+    }
+  }
+  const empty = scenario === 'dc-empty';
+  const clustered = scenario === 'dc-quorum';
+  const dcId = 'dc-a';
+  const gib = 2 ** 30;
+  const guest = (vmid: number, role: ProxmoxGuest['role'], name: string, over: Partial<ProxmoxGuest> = {}): ProxmoxGuest => ({
+    target: { dcId, vmid, kind: 'lxc', uid: `guest-${vmid}`, rtime: 1_700_000_000_000 },
+    name, node: 'node-a', role, warning: null, power: 'running', uptimeSeconds: 246_000, cpu: 0.21,
+    points: role === 'service' ? mockPoints(name, 0.21, 0.55, at, 30) : [],
+    usedRam: 2.2 * gib, allocatedRam: 4 * gib, rootUsed: 6 * gib, rootTotal: 32 * gib,
+    onboot: role === 'service', configAtMs: at, environment: null, builtAtMs: null, commit: null, expiresAtMs: null,
+    covered: role === 'service' ? true : null, ...over,
+  });
+  const guests = [
+    guest(201, 'service', 'core-ops', {
+      power: scenario === 'dc-stopped' ? 'stopped' : 'running', covered: scenario !== 'dc-backup',
+      usedRam: scenario === 'dc-memory' ? 3.9 * gib : 2.2 * gib,
+    }),
+    guest(202, 'service', 'cache', { target: { dcId, vmid: 202, kind: 'qemu', uid: 'guest-202', rtime: 1_710_000_000_000 }, rootUsed: null }),
+    ...[0, 1, 2, 3].map((i) => guest(600 + i, 'warmStandby', `standby-${i}`, { environment: 'base', power: scenario === 'dc-warm' && i ? 'stopped' : 'running' })),
+    guest(9100, 'template', 'image-a', { power: 'stopped', environment: 'base', builtAtMs: at - 2 * DAY, commit: 'eda711f' }),
+    guest(9101, 'template', 'image-b', { power: 'stopped' }),
+    guest(301, 'otherPersistent', 'metrics'),
+  ];
+  const inventory: ProxmoxInventory = {
+    dcId, name: clustered ? 'Lab' : 'node-a', clusterId: dcId, clustered: restricted ? null : clustered,
+    quorate: clustered ? false : null, resourcesAtMs: at, statusAtMs: restricted ? null : at,
+    mappingAtMs: restricted ? null : at, backupsAtMs: restricted ? null : at, restricted,
+    nodes: restricted ? [] : [{ name: 'node-a', online: true, cpu: 0.22, usedRam: 23 * gib, availableRam: 41 * gib, allocatedRam: 56 * gib, runningGuests: 9 }],
+    storage: restricted || empty ? [] : [
+      { name: 'fast', backend: 'lvmthin', nodes: ['node-a'], shared: false, enabled: true, active: true, used: 500 * gib,
+        available: 500 * gib, total: 1000 * gib, statusAtMs: at, spaceAtMs: at, unavailableNodes: [], thinAtMs: at, data: 0.5, metadata: scenario === 'dc-thin' ? 0.91 : 0.25 },
+      { name: 'nas-backup', backend: 'nfs', nodes: ['node-a'], shared: true, enabled: true, active: scenario !== 'dc-nas', used: 1200 * gib,
+        available: 800 * gib, total: 2000 * gib, statusAtMs: at, spaceAtMs: at, unavailableNodes: scenario === 'dc-nas' ? ['node-a'] : [], thinAtMs: null, data: null, metadata: null },
+    ],
+    guests: empty ? [] : restricted ? [guest(205, 'unclassified', 'guest-a', { warning: 'missingPool', power: 'unknown', configAtMs: null })] : guests,
+  };
+  return { ...provider, inventory: scenario === 'dc-pending' ? null : inventory, checkedAtMs: at, status: scenario === 'dc-stale' ? 'unreachable' : 'ok',
+    monitoring: { enabled: true, servicePools: ['core'], warmTargets: empty ? [] : [{ environment: 'base', count: 4 }], backupExemptions: [] } };
 }

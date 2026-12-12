@@ -1,5 +1,6 @@
 import { Fragment, useEffect, useId, useRef, useState, type ClipboardEvent } from 'react';
 import { useConfirmation } from '../components/ConfirmationDialog';
+import { MonitoringSettings } from '../components/compute/MonitoringSettings';
 import { ComputeProviderMark } from '../components/compute/ComputeProviderMark';
 import { Page, PageBody, PageBreadcrumb, PageTopbar } from '../components/layout/page';
 import { SettingsBlock, SettingsCard, SettingsGroup, SettingsRow, SettingsSection } from '../components/layout/settings';
@@ -723,6 +724,9 @@ function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProv
           status={provider.keyExpiresAtMs === null ? null : <KeyExpiry atMs={provider.keyExpiresAtMs} />}
           control={<Button variant="outline" size="sm" onClick={() => setReplacing(true)}>{t('compute.settings.key.replace')}</Button>}
         />
+      )}
+      {provider.id === 'proxmox' && provider.monitoring && (
+        <MonitoringSettings key={JSON.stringify(provider.monitoring)} policy={provider.monitoring} restricted={provider.inventory?.restricted ?? false} />
       )}
       {loadKeyCommand !== null && loadHeldBack(provider) ? (
         <CommandRow caption={t('compute.settings.key.loadHeldBack', { provider: info.name })} command={loadKeyCommand} />

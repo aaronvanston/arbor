@@ -227,3 +227,23 @@ fn physical_window_size_uses_display_scale_and_ignores_minimized_sizes() {
     assert!(logical_window_size_from_physical(&tauri::PhysicalSize::new(0, 0), 1.0).is_none());
     assert!(logical_window_size_from_physical(&physical_size, 0.0).is_none());
 }
+
+#[test]
+fn proxmox_monitoring_is_opt_in_and_round_trips_in_arbor_settings() {
+    let home = agent_test_home("gui-monitoring");
+    let path = home.join("config.toml");
+    let mut config = GuiConfigFile { management_secret_key: "test-secret".into(), ..Default::default() };
+    assert!(!config.proxmox_monitoring.policy.enabled);
+    config.proxmox_monitoring = serde_json::from_value(serde_json::json!({
+        "endpoint":"example-id","enabled":true,"servicePools":["core"],"warmTargets":[{"environment":"base","count":2}],"backupExemptions":[201]
+    })).unwrap();
+    assert!(config.proxmox_monitoring.policy.valid("jobs"));
+    assert!(!config.proxmox_monitoring.policy.valid("core"));
+    write_gui_config_to_path(&config, &path).unwrap();
+    let written = toml::from_str::<GuiConfigFile>(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(written.proxmox_monitoring, config.proxmox_monitoring);
+    config.proxmox_monitoring = Default::default();
+    write_gui_config_to_path(&config, &path).unwrap();
+    assert!(!fs::read_to_string(&path).unwrap().contains("proxmox-monitoring"));
+    fs::remove_dir_all(home).unwrap();
+}

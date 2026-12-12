@@ -164,6 +164,12 @@ arbor call link-compute-sandbox provider=proxmox sandboxId=pve:500 machine=cam-m
   dropped by itself.
 - The provider's key goes in only through Arbor's window (Settings › Compute), and Arbor never shows it back.
 
+With **Monitor infrastructure** enabled in Settings › Compute, `arbor call get_compute --json` also returns the
+Proxmox provider's `inventory`. It is read-only. Only link sandboxes, never services, warm standbys or templates.
+Check the observation times: a missing value means unknown, `ttlUnknown` is not disabled auto-stop, available RAM
+isn't a placement guarantee, and `covered` means inclusion in an enabled backup job, not a successful restore.
+Monitoring preferences and opening a guest in Proxmox are window-only.
+
 ## Cleaning up a machine
 
 What could come off a machine, and taking it off, are the same flow as its page's Clean up section. Nothing is deleted:

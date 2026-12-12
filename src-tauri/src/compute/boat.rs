@@ -237,6 +237,8 @@ impl WireSandbox {
         let restoring = self.hydrated == Some(false) && matches!(state, ComputeSandboxState::Starting | ComputeSandboxState::Running);
         let run_started_at_ms = (!restoring).then(|| created_at_ms.max(self.hydrated_at.unwrap_or(0)));
         Some(ListedSandbox {
+            proxmox_guest: None,
+            ttl_unknown: false,
             name: self.name.unwrap_or_else(|| self.id.clone()),
             id: self.id,
             size: self.size.unwrap_or_default(),
@@ -537,7 +539,7 @@ impl ComputeProvider for Boat {
         format!("{DASHBOARD_SANDBOX}{sandbox_id}")
     }
 
-    fn list<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>> {
+    fn list<'a>(&'a self, api: &'a dyn ComputeGet, _cache: &'a mut super::ProviderCache) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>> {
         Box::pin(async move {
             let mut sandboxes = Vec::new();
             let mut cursor: Option<String> = None;

@@ -408,6 +408,7 @@ struct CoreInstallTask {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
 struct GuiConfigFile {
+    proxmox_monitoring: compute::SavedMonitoring,
     port: u16,
     allow_lan: bool,
     host: String,
@@ -519,6 +520,7 @@ where
 impl Default for GuiConfigFile {
     fn default() -> Self {
         Self {
+            proxmox_monitoring: Default::default(),
             port: 8317,
             allow_lan: false,
             host: "127.0.0.1".to_string(),
@@ -1928,6 +1930,8 @@ fn main() {
             compute::connect_compute_provider,
             compute::disconnect_compute_provider,
             compute::open_compute_sandbox,
+            compute::open_proxmox_guest,
+            compute::set_proxmox_monitoring,
             compute::link_compute_sandbox,
             compute::unlink_compute_sandbox,
             usage::machine_health::agents::update_machine_agent,

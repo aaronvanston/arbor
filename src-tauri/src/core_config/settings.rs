@@ -1615,6 +1615,14 @@ pub(crate) fn write_gui_config_to_path(
             root.remove(key);
         }
     }
+    if config.proxmox_monitoring == Default::default() {
+        root.remove("proxmox-monitoring");
+    } else {
+        let policy = toml::to_string(&config.proxmox_monitoring)
+            .map_err(|_| "Couldn't save Proxmox monitoring settings.")?;
+        let policy = policy.parse::<Document>().map_err(|_| "Couldn't read Proxmox monitoring settings.")?;
+        set_codex_table_item(root, "proxmox-monitoring", Item::Table(policy.as_table().clone()));
+    }
     if config.client_key_names.is_empty() {
         root.remove(CLIENT_KEY_NAMES_GUI_KEY);
     } else {

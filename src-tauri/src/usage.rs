@@ -2853,6 +2853,7 @@ mod tests {
     #[test]
     fn normalizes_queue_records_without_persisting_secrets_or_headers() {
         let config = GuiConfigFile {
+            proxmox_monitoring: Default::default(),
             port: 8317,
             allow_lan: false,
             host: "127.0.0.1".to_string(),

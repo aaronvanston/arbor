@@ -1,30 +1,39 @@
-//! Proxmox VE: sandboxes in a Proxmox cluster's `sandboxes` pool (or a pool named in the credential), read with a
-//! Proxmox API token.
+//! Proxmox VE: sandbox leases and, only by opt-in, the datacenter's read-only inventory.
 //!
 //! Connection string pasted into Settings › Compute (stored only in compute-secrets.json, never sent to the webview):
 //!   `https://<host>[:<port>]|<user>@<realm>!<tokenid>=<secret>[|<pool>]`
 //!
-//! Optional `PVEAPIToken=` prefix on the token segment is tolerated. When `<pool>` is omitted, Arbor reads only the
-//! `sandboxes` pool so infrastructure VMs and golden templates (`template: 1`) never appear here.
+//! The pool defaults to `sandboxes`. It alone can supply sandbox rows; infrastructure never enters attribution.
 //!
-//! Only read-only GETs are permitted, and serde binds strictly the numeric/enum fields Compute displays; SSH keys,
+//! Only allowlisted GETs are permitted. Serde reduces descriptions to structured metadata; SSH keys,
 //! cloud-init payloads, network addresses, and free-text notes are skipped on deserialization. Self-signed TLS certs
 //! and proxy bypass apply only to private/LAN/VPN endpoints; public HTTPS hosts keep strict TLS and proxy settings.
 
 use super::{
-    reply_body, ComputeCapabilities, ComputeFailure, ComputeGet, ComputeKey, ComputeLimit, ComputeLimitKind,
-    ComputeProvider, ComputeProviderId, ComputeSandboxState, ComputeStartBlock, ComputeTlsMode, ListedLimits,
-    ListedSandbox, ListedSandboxes, LoadSample,
+    reply_body, ComputeCapabilities, ComputeFailure, ComputeGet, ComputeKey, ComputeLimit, ComputeLimitKind, ComputePoint,
+    ComputeProvider, ComputeProviderId, ComputeSandboxState, ComputeTlsMode, ListedLimits, ListedSandbox, ListedSandboxes, LoadSample,
+    ProviderCache,
 };
 use crate::command_error::CommandError;
 use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
 use serde::{Deserialize, Deserializer};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::Mutex;
+use std::time::Duration;
 
+mod backups;
+mod config;
+mod inventory;
+mod model;
+mod storage;
+
+use config::PveBoxMeta;
+pub(super) use inventory::Observer;
+pub(crate) use model::*;
+
+const MINUTE: i64 = 60_000;
 const DEFAULT_POOL: &str = "sandboxes";
-/// Reserve headroom (2 GiB) before marking a Proxmox cluster unable to start another sandbox.
-const MIN_FREE_RAM_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Cap per-round `/config` reads so a huge pool can't fan out unbounded requests, and bound concurrency.
 const MAX_CONFIG_READS: usize = 48;
 const CONFIG_READS_AT_ONCE: usize = 8;
@@ -93,21 +102,15 @@ fn domain_is_lan(domain: &str) -> bool {
         return true;
     }
     const LAN_SUFFIXES: &[&str] = &[".lan", ".local", ".home", ".home.arpa", ".internal", ".localdomain", ".ts.net"];
-    LAN_SUFFIXES
-        .iter()
-        .any(|suffix| name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
+    LAN_SUFFIXES.iter().any(|suffix| name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
 }
 
 fn valid_pool(pool: &str) -> bool {
-    !pool.is_empty()
-        && pool.len() <= 64
-        && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    !pool.is_empty() && pool.len() <= 64 && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
 fn valid_node(node: &str) -> bool {
-    !node.is_empty()
-        && node.len() <= 63
-        && node.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    !node.is_empty() && node.len() <= 63 && node.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Parses `https://<host>[:<port>]|<user>@<realm>!<tokenid>=<secret>[|<pool>]`.
@@ -179,32 +182,79 @@ fn parse_key(raw: &str) -> Option<ParsedKey<'_>> {
 
 /// Proxmox sandbox ids in Arbor: `pve:<vmid>` where `<vmid>` is 1–9 ASCII digits.
 pub(crate) fn is_sandbox_id(id: &str) -> bool {
-    id.strip_prefix("pve:")
-        .is_some_and(|rest| !rest.is_empty() && rest.len() <= 9 && rest.bytes().all(|b| b.is_ascii_digit()))
+    id.strip_prefix("pve:").is_some_and(|rest| !rest.is_empty() && rest.len() <= 9 && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 /// Strictly read-only Proxmox endpoints Arbor may GET.
 pub(crate) fn allows(path: &str) -> bool {
-    match path {
-        "/cluster/resources?type=vm" | "/cluster/resources?type=node" => true,
-        _ => {
-            if path.contains('?') {
-                return false;
-            }
-            let Some(rest) = path.strip_prefix("/nodes/") else {
-                return false;
-            };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() != 4 || parts[3] != "config" {
-                return false;
-            }
-            let (node, kind, vmid) = (parts[0], parts[1], parts[2]);
-            valid_node(node)
-                && matches!(kind, "lxc" | "qemu")
-                && !vmid.is_empty()
-                && vmid.len() <= 9
-                && vmid.bytes().all(|b| b.is_ascii_digit())
+    if matches!(
+        path,
+        "/cluster/status" | "/cluster/resources" | "/cluster/resources?type=vm" | "/storage?type=lvmthin" | "/cluster/backup"
+    ) {
+        return true;
+    }
+    match path.split('/').collect::<Vec<_>>().as_slice() {
+        ["", "cluster", "backup", id, "included_volumes"] => identifier(id),
+        ["", "nodes", node, "storage"] | ["", "nodes", node, "disks", "lvmthin"] => valid_node(node),
+        ["", "nodes", node, "lxc" | "qemu", vmid, "config"] => {
+            valid_node(node) && !vmid.is_empty() && vmid.len() <= 9 && vmid.bytes().all(|b| b.is_ascii_digit())
         }
+        _ => false,
+    }
+}
+
+fn identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.parse::<Ipv4Addr>().is_err()
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+fn milliseconds(seconds: Option<i64>) -> Option<i64> {
+    seconds.filter(|s| (1..=253_402_300_799).contains(s)).map(|s| s * 1000)
+}
+
+/// PVE encodes booleans both as JSON booleans and as 0/1.
+fn flag<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Flag {
+        Boolean(bool),
+        Number(u8),
+    }
+    Ok(match Option::<Flag>::deserialize(d)? {
+        Some(Flag::Boolean(value)) => Some(value),
+        Some(Flag::Number(n @ 0..=1)) => Some(n == 1),
+        _ => None,
+    })
+}
+
+/// Enrichment is best effort, with a shared deadline and back-pressure across all sources.
+struct Reads<'a> {
+    api: &'a dyn ComputeGet,
+    deadline: tokio::time::Instant,
+    limited: Mutex<Option<ComputeFailure>>,
+    slots: tokio::sync::Semaphore,
+}
+
+impl Reads<'_> {
+    fn available(&self) -> bool {
+        self.limited.lock().is_ok_and(|limited| limited.is_none()) && tokio::time::Instant::now() < self.deadline
+    }
+
+    async fn optional<T: serde::de::DeserializeOwned>(&self, path: &str) -> Option<T> {
+        let _slot = self.slots.acquire().await.ok()?;
+        if !self.available() {
+            return None;
+        }
+        let deadline = self.deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
+        let result = tokio::time::timeout_at(deadline, self.api.get(path)).await.ok()?.and_then(reply_body);
+        if let Err(failure @ ComputeFailure::RateLimited { .. }) = result {
+            *self.limited.lock().ok()? = Some(failure);
+        }
+        serde_json::from_str::<PveEnvelope<T>>(&result.ok()?).ok().map(|reply| reply.data)
     }
 }
 
@@ -249,79 +299,51 @@ struct WireResource {
     #[serde(default)]
     uptime: Option<f64>,
     #[serde(default)]
-    tags: Option<String>,
+    #[serde(rename = "tags", deserialize_with = "warm_tag")]
+    warm: bool,
+    uid: Option<String>,
+    rtime: Option<i64>,
+    disk: Option<f64>,
+    maxdisk: Option<f64>,
+    storage: Option<String>,
+    plugintype: Option<String>,
+    #[serde(default, deserialize_with = "flag")]
+    shared: Option<bool>,
 }
 
 /// True for idling warm standby pool guests (tagged `warm`), excluded just like templates until claimed.
 fn is_warm_standby(tags: Option<&str>) -> bool {
-    tags.is_some_and(|raw| {
-        raw.split([';', ',', ' '])
-            .any(|tag| tag.trim().eq_ignore_ascii_case("warm"))
-    })
+    tags.is_some_and(|raw| raw.split([';', ',', ' ']).any(|tag| tag.trim().eq_ignore_ascii_case("warm")))
 }
 
-/// Only timestamps from the `pvebox-meta:` JSON line; free-text notes are dropped as `description` is read.
-#[derive(Clone, Copy, Default, Deserialize)]
-struct PveBoxMeta {
-    #[serde(default)]
-    created_at: Option<i64>,
-    #[serde(default)]
-    expires_at: Option<i64>,
-}
-
-#[derive(Deserialize)]
-struct WireGuestConfig {
-    #[serde(default, rename = "description", deserialize_with = "pvebox_meta_field")]
-    meta: PveBoxMeta,
-}
-
-fn pvebox_meta_field<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PveBoxMeta, D::Error> {
-    let raw = Option::<String>::deserialize(deserializer)?;
-    Ok(parse_pvebox_meta(raw.as_deref()))
-}
-
-fn parse_pvebox_meta(description: Option<&str>) -> PveBoxMeta {
-    let Some(desc) = description else {
-        return PveBoxMeta::default();
-    };
-    for line in desc.lines() {
-        if let Some(json) = line.trim().strip_prefix("pvebox-meta:") {
-            if let Ok(meta) = serde_json::from_str::<PveBoxMeta>(json.trim()) {
-                return meta;
-            }
-        }
-    }
-    PveBoxMeta::default()
-}
-
-fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+fn warm_tag<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(is_warm_standby(Option::<String>::deserialize(d)?.as_deref()))
 }
 
 fn fraction(value: f64) -> f64 {
-    if value.is_finite() { value.clamp(0.0, 1.0) } else { 0.0 }
+    if value.is_finite() {
+        value.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
 }
 
 fn non_neg_u64(value: Option<f64>) -> u64 {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or(0, |v| v.round().min(u64::MAX as f64) as u64)
+    value.filter(|v| v.is_finite() && *v >= 0.0).map_or(0, |v| v.round().min(u64::MAX as f64) as u64)
 }
 
 fn vcpus_of(value: Option<f64>) -> u32 {
-    value
-        .filter(|v| v.is_finite() && *v >= 0.0)
-        .map_or(0, |v| v.round().min(f64::from(u32::MAX)) as u32)
+    value.filter(|v| v.is_finite() && *v >= 0.0).map_or(0, |v| v.round().min(f64::from(u32::MAX)) as u32)
 }
 
-fn listed_from(row: &WireResource, meta: PveBoxMeta, now_ms: i64) -> Option<ListedSandbox> {
+fn listed_from(row: &WireResource, meta: &PveBoxMeta, now_ms: i64) -> Option<ListedSandbox> {
     let vmid = row.vmid?;
     let kind = row.kind.as_deref()?;
     if !matches!(kind, "lxc" | "qemu") {
         return None;
     }
-    let node = row.node.as_deref().unwrap_or("pve");
-    let state = state_of(row.status.as_deref().unwrap_or("stopped"));
+    let node = row.node.as_deref().filter(|s| valid_node(s)).unwrap_or("pve");
+    let state = state_of(row.status.as_deref()?);
     let running = state == ComputeSandboxState::Running;
     let maxmem = non_neg_u64(row.maxmem);
     let mem = non_neg_u64(row.mem);
@@ -346,7 +368,7 @@ fn listed_from(row: &WireResource, meta: PveBoxMeta, now_ms: i64) -> Option<List
         (Some(c), Some(e)) if c > 0 && e > c => e.checked_sub(c).and_then(|secs| u32::try_from(secs).ok()),
         _ => None,
     };
-    let load_hint = if running && maxmem > 0 {
+    let load_hint = if running && maxmem > 0 && row.mem.is_some() && row.cpu.is_some() {
         Some(LoadSample {
             cpu: fraction(row.cpu.unwrap_or(0.0)),
             memory: fraction(mem as f64 / maxmem as f64),
@@ -358,8 +380,10 @@ fn listed_from(row: &WireResource, meta: PveBoxMeta, now_ms: i64) -> Option<List
     };
 
     Some(ListedSandbox {
+        proxmox_guest: None,
+        ttl_unknown: meta_created_ms.is_none(),
         id: format!("pve:{vmid}"),
-        name: row.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("sb-{vmid}")),
+        name: row.name.clone().filter(|n| identifier(n)).unwrap_or_else(|| format!("sb-{vmid}")),
         size: format!("{kind_label} · {node}"),
         vcpus: vcpus_of(row.maxcpu),
         memory_gb,
@@ -414,9 +438,7 @@ impl ComputeProvider for Proxmox {
         if parse_key(key.expose()).is_some() {
             Ok(())
         } else {
-            Err(CommandError::failed(
-                "Use https://<host>:8006|<user>@<realm>!<token>=<secret> (and optional |<pool>).",
-            ))
+            Err(CommandError::failed("Use https://<host>:8006|<user>@<realm>!<token>=<secret> (and optional |<pool>)."))
         }
     }
 
@@ -440,145 +462,35 @@ impl ComputeProvider for Proxmox {
         let Some(parsed) = key.and_then(|k| parse_key(k.expose())) else {
             return String::new();
         };
-        if let (Some(sb), Some(vmid)) = (sandbox, sandbox_id.strip_prefix("pve:")) {
-            let kind = if sb.size.starts_with("kvm ") {
-                Some("qemu")
-            } else if sb.size.starts_with("lxc ") {
-                Some("lxc")
-            } else {
-                None
-            };
-            if let Some(kind) = kind {
-                return format!("{}/#v1:0:={kind}/{vmid}", parsed.origin);
-            }
+        if let Some(target) = sandbox.filter(|s| s.id == sandbox_id).and_then(|s| s.proxmox_guest.as_ref()) {
+            return guest_url(&parsed.origin, target);
         }
         format!("{}/#v1:0:=pool/{}", parsed.origin, parsed.pool)
     }
 
-    fn list<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>> {
+    fn list<'a>(
+        &'a self,
+        api: &'a dyn ComputeGet,
+        cache: &'a mut ProviderCache,
+    ) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>> {
         Box::pin(async move {
-            let pool = api.scope().unwrap_or(DEFAULT_POOL);
-            let body = reply_body(api.get("/cluster/resources?type=vm").await?)?;
-            let env: PveEnvelope<Vec<WireResource>> =
-                serde_json::from_str(&body).map_err(|_| ComputeFailure::Unexpected)?;
-            let now = now_ms();
-
-            let mut matched: Vec<WireResource> = env
-                .data
-                .into_iter()
-                .filter(|r| {
-                    r.template.unwrap_or(0) == 0
-                        && r.pool.as_deref() == Some(pool)
-                        && !is_warm_standby(r.tags.as_deref())
-                        && matches!(r.kind.as_deref(), Some("lxc" | "qemu"))
-                        && r.vmid.is_some()
-                })
-                .collect();
-
-            // Prioritize running guests (newest VMID first) before capping `/config` reads so stopped guests can't
-            // crowd active sandboxes out of TTL and creation metadata.
-            matched.sort_by(|a, b| {
-                let rank = |row: &WireResource| match row.status.as_deref() {
-                    Some("running") => 0_u8,
-                    Some("stopped" | "paused" | "suspended") => 2_u8,
-                    _ => 1_u8,
-                };
-                rank(a).cmp(&rank(b)).then_with(|| b.vmid.cmp(&a.vmid))
-            });
-
-            let config_reads: Vec<BoxFuture<'_, (usize, PveBoxMeta)>> = matched
-                .iter()
-                .enumerate()
-                .take(MAX_CONFIG_READS)
-                .filter_map(|(idx, row)| {
-                    let (node, kind, vmid) = (row.node.as_deref()?, row.kind.as_deref()?, row.vmid?);
-                    if !valid_node(node) {
-                        return None;
-                    }
-                    let cfg_path = format!("/nodes/{node}/{kind}/{vmid}/config");
-                    Some(Box::pin(async move {
-                        let meta = match api.get(&cfg_path).await.and_then(reply_body) {
-                            Ok(cfg_body) => serde_json::from_str::<PveEnvelope<WireGuestConfig>>(&cfg_body)
-                                .map(|c| c.data.meta)
-                                .unwrap_or_default(),
-                            Err(_) => PveBoxMeta::default(),
-                        };
-                        (idx, meta)
-                    }) as BoxFuture<'_, _>)
-                })
-                .collect();
-
-            let mut metas = vec![PveBoxMeta::default(); matched.len()];
-            for (idx, meta) in futures_util::stream::iter(config_reads)
-                .buffer_unordered(CONFIG_READS_AT_ONCE)
-                .collect::<Vec<_>>()
-                .await
-            {
-                metas[idx] = meta;
-            }
-
-            let mut sandboxes: Vec<ListedSandbox> = matched
-                .iter()
-                .zip(metas)
-                .filter_map(|(row, meta)| listed_from(row, meta, now))
-                .collect();
-            sandboxes.sort_by(|a, b| b.created_at_ms.cmp(&a.created_at_ms).then_with(|| a.id.cmp(&b.id)));
-            Ok(ListedSandboxes { sandboxes, partial: false })
+            let observer = cache.proxmox.get_or_insert_with(Default::default);
+            observer.read(api, super::now_ms()).await
         })
     }
 
-    fn limits<'a>(&'a self, api: &'a dyn ComputeGet, listed: &'a [ListedSandbox]) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
+    fn limits<'a>(
+        &'a self,
+        _api: &'a dyn ComputeGet,
+        listed: &'a [ListedSandbox],
+    ) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
         Box::pin(async move {
-            let nodes_body = reply_body(api.get("/cluster/resources?type=node").await?)?;
-            let nodes_env: PveEnvelope<Vec<WireResource>> =
-                serde_json::from_str(&nodes_body).map_err(|_| ComputeFailure::Unexpected)?;
-
+            // Observed memory headroom is not a placement decision from the scheduler.
             let active = listed.iter().filter(|sandbox| sandbox.state != ComputeSandboxState::Stopped).count() as f64;
-            let nodes: Vec<&WireResource> = nodes_env
-                .data
-                .iter()
-                .filter(|n| n.kind.as_deref().is_none_or(|kind| kind == "node"))
-                .collect();
-
-            let (can_start, start_block) = if nodes.is_empty() {
-                // A pool-scoped token without node audit privileges sees no nodes here; leave readiness unknown.
-                (None, None)
-            } else {
-                let mut any_ready = false;
-                let mut any_online_without_mem = false;
-                for node in &nodes {
-                    if node.status.as_deref() != Some("online") {
-                        continue;
-                    }
-                    let maxmem = non_neg_u64(node.maxmem);
-                    if maxmem == 0 {
-                        any_online_without_mem = true;
-                        continue;
-                    }
-                    let mem = non_neg_u64(node.mem);
-                    if maxmem.saturating_sub(mem) >= MIN_FREE_RAM_BYTES {
-                        any_ready = true;
-                        break;
-                    }
-                }
-                if any_ready {
-                    (Some(true), None)
-                } else if any_online_without_mem {
-                    (None, None)
-                } else {
-                    (Some(false), Some(ComputeStartBlock::Other))
-                }
-            };
-
             Ok(ListedLimits {
-                limits: vec![ComputeLimit {
-                    kind: ComputeLimitKind::ActiveSandboxes,
-                    used: active,
-                    max: None,
-                    resets_at_ms: None,
-                }],
-                can_start,
-                start_block,
+                limits: vec![ComputeLimit { kind: ComputeLimitKind::ActiveSandboxes, used: active, max: None, resets_at_ms: None }],
+                can_start: None,
+                start_block: None,
                 period_end_ms: None,
             })
         })
@@ -587,6 +499,17 @@ impl ComputeProvider for Proxmox {
     fn load<'a>(&'a self, _api: &'a dyn ComputeGet, sandbox: &'a ListedSandbox) -> BoxFuture<'a, Result<LoadSample, ComputeFailure>> {
         Box::pin(async move { sandbox.load_hint.ok_or(ComputeFailure::NotLive) })
     }
+}
+
+fn guest_url(origin: &str, target: &ProxmoxGuestRef) -> String {
+    format!("{origin}/#v1:0:={}/{}", target.kind.path(), target.vmid)
+}
+
+pub(super) fn dashboard(key: &ComputeKey, inventory: &ProxmoxInventory, target: &ProxmoxGuestRef) -> Option<String> {
+    if inventory.dc_id != target.dc_id || !inventory.guests.iter().any(|guest| guest.target == *target) {
+        return None;
+    }
+    Some(guest_url(&parse_key(key.expose())?.origin, target))
 }
 
 #[cfg(test)]
@@ -615,27 +538,15 @@ mod tests {
         assert_eq!(v6_loop.origin, "https://[::1]:8006");
         assert_eq!(v6_loop.tls_mode, ComputeTlsMode::SelfSignedLan);
         // Tailscale / CGNAT IPv4 and .ts.net domains are treated as LAN/VPN.
-        assert_eq!(
-            parse_key("https://100.80.1.2:8006|auditor@pve!arbor=secret").unwrap().tls_mode,
-            ComputeTlsMode::SelfSignedLan
-        );
+        assert_eq!(parse_key("https://100.80.1.2:8006|auditor@pve!arbor=secret").unwrap().tls_mode, ComputeTlsMode::SelfSignedLan);
         assert_eq!(
             parse_key("https://pve.tail1234.ts.net:8006|auditor@pve!arbor=secret").unwrap().tls_mode,
             ComputeTlsMode::SelfSignedLan
         );
         // Public hosts never disable TLS certificate verification or bypass the proxy.
-        assert_eq!(
-            parse_key("https://pve.example.com:8006|auditor@pve!arbor=secret").unwrap().tls_mode,
-            ComputeTlsMode::Strict
-        );
-        assert_eq!(
-            parse_key("https://203.0.113.10:8006|auditor@pve!arbor=secret").unwrap().tls_mode,
-            ComputeTlsMode::Strict
-        );
-        assert_eq!(
-            parse_key("https://[2001:db8::1]:8006|auditor@pve!arbor=secret").unwrap().tls_mode,
-            ComputeTlsMode::Strict
-        );
+        assert_eq!(parse_key("https://pve.example.com:8006|auditor@pve!arbor=secret").unwrap().tls_mode, ComputeTlsMode::Strict);
+        assert_eq!(parse_key("https://203.0.113.10:8006|auditor@pve!arbor=secret").unwrap().tls_mode, ComputeTlsMode::Strict);
+        assert_eq!(parse_key("https://[2001:db8::1]:8006|auditor@pve!arbor=secret").unwrap().tls_mode, ComputeTlsMode::Strict);
 
         for bad in [
             "boat_abc123",
@@ -661,7 +572,13 @@ mod tests {
     fn allowlist_permits_only_read_only_cluster_and_guest_config_paths() {
         for ok in [
             "/cluster/resources?type=vm",
-            "/cluster/resources?type=node",
+            "/cluster/status",
+            "/cluster/resources",
+            "/storage?type=lvmthin",
+            "/cluster/backup",
+            "/cluster/backup/job-1/included_volumes",
+            "/nodes/node-a/storage",
+            "/nodes/node-a/disks/lvmthin",
             "/nodes/pve-01/lxc/500/config",
             "/nodes/pve-02/qemu/501/config",
         ] {
@@ -669,6 +586,12 @@ mod tests {
         }
         for bad in [
             "/cluster/resources?type=storage",
+            "/cluster/backup/../included_volumes",
+            "/cluster/backup/%2f/included_volumes",
+            "/cluster/backup/job/included_volumes?x",
+            "/nodes/node-a/storage/nas/content",
+            "/storage/fast",
+            "/nodes/node-a/disks/lvmthin/",
             "/access/users",
             "/pools/infra",
             "/nodes/pve-01/lxc/500/status/stop",
@@ -693,13 +616,17 @@ mod tests {
     }
 
     #[test]
-    fn meta_reads_only_timestamps_and_drops_free_text_notes() {
-        let cfg: WireGuestConfig = serde_json::from_str(
-            r#"{"description":"Managed by sandbox runner\npvebox-meta:{\"created_at\":1700000000,\"expires_at\":1700007200,\"note\":\"SECRET_TEXT\"}\n","sshkeys":"ssh-ed25519 SECRET_SSH"}"#,
+    fn meta_merges_standby_fields_with_timestamps_and_drops_free_text_notes() {
+        let cfg: config::WireGuestConfig = serde_json::from_str(
+            r#"{"description":"env=demo\npvebox-meta:{\"created_at\":1700000000,\"expires_at\":1700007200,\"note\":\"SECRET_TEXT\"}\nwarm=true\n","sshkeys":"ssh-ed25519 SECRET_SSH"}"#,
         )
         .unwrap();
-        assert_eq!(cfg.meta.created_at, Some(1700000000));
-        assert_eq!(cfg.meta.expires_at, Some(1700007200));
+        let meta = cfg.meta().unwrap();
+        assert_eq!(meta.created_at, Some(1700000000));
+        assert_eq!(meta.expires_at, Some(1700007200));
+        assert_eq!(meta.env.as_deref(), Some("demo"));
+        assert_eq!(meta.warm, Some(true));
+        assert!(!format!("{cfg:?}").contains("SECRET"));
     }
 
     #[test]
@@ -709,8 +636,8 @@ mod tests {
                 "pool":"sandboxes","template":0,"maxcpu":7.6,"cpu":0.25,"mem":4294967296,"maxmem":17179869184,"uptime":600}"#,
         )
         .unwrap();
-        let meta = PveBoxMeta { created_at: Some(1_799_999_400), expires_at: Some(1_800_006_600) };
-        let sb = listed_from(&row, meta, 1_800_000_000_000).unwrap();
+        let meta = PveBoxMeta { created_at: Some(1_799_999_400), expires_at: Some(1_800_006_600), ..Default::default() };
+        let sb = listed_from(&row, &meta, 1_800_000_000_000).unwrap();
         assert_eq!(sb.id, "pve:500");
         assert_eq!(sb.name, "cam-mbp-feat");
         assert_eq!(sb.size, "lxc · pve-01");
@@ -729,7 +656,7 @@ mod tests {
                 "pool":"sandboxes","template":0,"maxcpu":4,"cpu":0.0,"mem":0,"maxmem":8589934592,"uptime":0}"#,
         )
         .unwrap();
-        let stopped = listed_from(&stopped_row, meta, 1_800_000_000_000).unwrap();
+        let stopped = listed_from(&stopped_row, &meta, 1_800_000_000_000).unwrap();
         assert_eq!(stopped.state, ComputeSandboxState::Stopped);
         assert_eq!(stopped.size, "kvm · pve-02");
         assert_eq!(stopped.run_started_at_ms, Some(1_799_999_400_000));
@@ -737,8 +664,8 @@ mod tests {
         assert!(stopped.load_hint.is_none());
 
         // Non-positive created_at never produces a bogus auto_stop_seconds.
-        let bad_meta = PveBoxMeta { created_at: Some(0), expires_at: Some(1_800_006_600) };
-        assert_eq!(listed_from(&row, bad_meta, 1_800_000_000_000).unwrap().auto_stop_seconds, None);
+        let bad_meta = PveBoxMeta { created_at: Some(0), expires_at: Some(1_800_006_600), ..Default::default() };
+        assert_eq!(listed_from(&row, &bad_meta, 1_800_000_000_000).unwrap().auto_stop_seconds, None);
     }
 
     #[test]
@@ -751,14 +678,14 @@ mod tests {
 
         // Claimed from a 9-hour-old warm standby 10s ago with a 15m TTL: run_started_at_ms reflects claim time.
         let claimed_row: WireResource = serde_json::from_str(
-            r#"{"vmid":502,"type":"lxc","node":"pve-03","name":"feat-check","status":"running",
+            r#"{"vmid":502,"type":"lxc","node":"node-c","name":"feat-check","status":"running",
                 "pool":"sandboxes","template":0,"tags":"env-base;net-open;pvebox","maxcpu":2,"cpu":0.02,"mem":1073741824,"maxmem":4294967296,"uptime":32400}"#,
         )
         .unwrap();
         let now = 1_800_000_000_000_i64;
         let claim_sec = 1_799_999_990_i64;
-        let meta = PveBoxMeta { created_at: Some(claim_sec), expires_at: Some(claim_sec + 900) };
-        let sb = listed_from(&claimed_row, meta, now).unwrap();
+        let meta = PveBoxMeta { created_at: Some(claim_sec), expires_at: Some(claim_sec + 900), ..Default::default() };
+        let sb = listed_from(&claimed_row, &meta, now).unwrap();
         assert_eq!(sb.run_started_at_ms, Some(claim_sec * 1000));
         assert_eq!(sb.auto_stop_seconds, Some(900));
     }

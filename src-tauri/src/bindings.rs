@@ -162,6 +162,8 @@ mod tests {
         types.visit::<crate::compute::ComputeProviderId>();
         types.visit::<crate::compute::ComputeSnapshot>();
         types.visit::<crate::compute::ComputePoint>();
+        types.visit::<crate::compute::ProxmoxMonitoring>();
+        types.visit::<crate::compute::ProxmoxGuestRef>();
         // Setup
         types.visit::<crate::usage::machine_health::setup::SetupInventory>();
         types.visit::<crate::usage::machine_health::setup::SetupText>();

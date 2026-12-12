@@ -13,6 +13,7 @@
 mod boat;
 mod files;
 mod proxmox;
+pub(crate) use proxmox::{ProxmoxGuestRef, ProxmoxMonitoring, SavedMonitoring};
 #[cfg(test)]
 mod tests;
 
@@ -116,6 +117,8 @@ pub(crate) struct ComputeProviderSnapshot {
     /// first).
     pub(crate) list_partial: bool,
     pub(crate) sandboxes: Vec<ComputeSandbox>,
+    pub(crate) monitoring: Option<ProxmoxMonitoring>,
+    pub(crate) inventory: Option<proxmox::ProxmoxInventory>,
 }
 
 /// A limit on the account, with how much of it is used.
@@ -180,6 +183,8 @@ pub(crate) struct ComputeSandbox {
     #[ts(type = "number | null")]
     pub(crate) stops_at_ms: Option<i64>,
     pub(crate) auto_stop_seconds: Option<u32>,
+    /// No lease read is different from a lease with auto-stop disabled.
+    pub(crate) ttl_unknown: bool,
     /// Plan hours this month.
     pub(crate) month_hours: Option<f64>,
     pub(crate) month_dollars: Option<f64>,
@@ -369,6 +374,7 @@ pub(crate) fn reply_body(reply: ComputeReply) -> Result<String, ComputeFailure> 
 /// A sandbox as a provider lists it, before Arbor links it to a machine and session.
 #[derive(Clone, Debug)]
 pub(crate) struct ListedSandbox {
+    pub(crate) proxmox_guest: Option<ProxmoxGuestRef>,
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) size: String,
@@ -385,6 +391,8 @@ pub(crate) struct ListedSandbox {
     pub(crate) run_started_at_ms: Option<i64>,
     pub(crate) stops_at_ms: Option<i64>,
     pub(crate) auto_stop_seconds: Option<u32>,
+    /// No lease read is different from a lease with auto-stop disabled.
+    pub(crate) ttl_unknown: bool,
     pub(crate) month_hours: Option<f64>,
     pub(crate) month_dollars: Option<f64>,
     pub(crate) mine: bool,
@@ -472,7 +480,7 @@ pub(crate) trait ComputeProvider: Sync {
         self.dashboard_url(sandbox_id)
     }
     /// Every sandbox the key can see, all pages up to a cap, with cost where the provider gives it.
-    fn list<'a>(&'a self, api: &'a dyn ComputeGet) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>>;
+    fn list<'a>(&'a self, api: &'a dyn ComputeGet, cache: &'a mut ProviderCache) -> BoxFuture<'a, Result<ListedSandboxes, ComputeFailure>>;
     fn limits<'a>(&'a self, _api: &'a dyn ComputeGet, _listed: &'a [ListedSandbox]) -> BoxFuture<'a, Result<ListedLimits, ComputeFailure>> {
         Box::pin(async { Err(ComputeFailure::Unsupported) })
     }
@@ -696,8 +704,37 @@ struct Link {
     problem: Option<ComputeLinkProblem>,
 }
 
+/// Private per-connection enrichment. A round reads a copy outside the state lock and lands it
+/// with its list, only if the connection is still current.
+#[derive(Default, Clone)]
+pub(crate) struct ProviderCache {
+    proxmox: Option<Box<proxmox::Observer>>,
+}
+
+impl ProviderCache {
+    fn incomplete(&self) -> bool {
+        self.proxmox.as_ref().and_then(|p| p.inventory.as_ref()).is_some_and(|dc| {
+            dc.restricted || dc.guests.iter().any(|g| g.role == proxmox::ProxmoxRole::Unclassified)
+        })
+    }
+
+    fn monitoring(&self) -> Option<&ProxmoxMonitoring> {
+        self.proxmox.as_ref().map(|p| &p.policy)
+    }
+
+    fn rejects_link(&self, sandbox_id: &str) -> bool {
+        let vmid = sandbox_id.strip_prefix("pve:").and_then(|s| s.parse::<u32>().ok());
+        self.proxmox.as_ref().and_then(|p| p.inventory.as_ref()).is_some_and(|dc| {
+            // A claim can arrive just after a standby becomes a sandbox but before our next
+            // list. Keep that pending link; wanted_links still sees only actual sandboxes.
+            dc.guests.iter().any(|g| Some(g.target.vmid) == vmid && g.role != proxmox::ProxmoxRole::WarmStandby)
+        })
+    }
+}
+
 /// One connected provider: its key and what the rounds have read.
 struct Live {
+    cache: ProviderCache,
     key: ComputeKey,
     status: ComputeProviderStatus,
     key_access: ComputeKeyAccess,
@@ -723,6 +760,7 @@ struct Live {
 impl Live {
     fn new(key: ComputeKey) -> Live {
         Live {
+            cache: ProviderCache::default(),
             key,
             status: ComputeProviderStatus::Ok,
             key_access: ComputeKeyAccess::Unknown,
@@ -743,8 +781,8 @@ impl Live {
     }
 
     fn due(&self, now_ms: i64, manual: bool) -> bool {
-        let after = if manual { self.rate_limited_until_ms } else { self.next_try_at_ms.max(self.rate_limited_until_ms) };
-        now_ms + DUE_SLACK_MS >= after
+        // Timer slack applies to Arbor's own backoff, never to a provider's Retry-After.
+        now_ms >= self.rate_limited_until_ms && (manual || now_ms + DUE_SLACK_MS >= self.next_try_at_ms)
     }
 }
 
@@ -776,8 +814,8 @@ fn pick_for_load<'a>(sandboxes: &'a [ListedSandbox], read_at: &HashMap<String, i
 /// [`LOADS_AT_ONCE`] at a time. Inline `load_hint` readings from the list are taken straight away without counting
 /// against [`LOADS_PER_ROUND`]. Once a load read is rate limited, the ones not yet sent aren't: they stay unread, so
 /// they're first in line next round.
-async fn read_provider(provider: &dyn ComputeProvider, api: &dyn ComputeGet, read_at: &HashMap<String, i64>) -> ProviderRead {
-    let listed = match provider.list(api).await {
+async fn read_provider(provider: &dyn ComputeProvider, api: &dyn ComputeGet, read_at: &HashMap<String, i64>, cache: &mut ProviderCache) -> ProviderRead {
+    let listed = match provider.list(api, cache).await {
         Ok(listed) => listed,
         Err(failure) => return ProviderRead { list: Err(failure), limits: None, key: None, loads: Vec::new() },
     };
@@ -948,6 +986,11 @@ fn apply_read(live: &mut Live, read: ProviderRead, now_ms: i64) {
     live.links.retain(|id, _| ids.contains(id.as_str()));
     live.sandboxes = sandboxes;
     live.list_partial = partial;
+    // An optional enrichment can ask us to back off without losing a good resource list.
+    if let Some(ComputeFailure::RateLimited { retry_after_secs }) = live.cache.proxmox.as_ref().and_then(|p| p.limited) {
+        live.rate_limited_until_ms = live.rate_limited_until_ms.max(now_ms + retry_after_ms(retry_after_secs));
+        status = ComputeProviderStatus::RateLimited;
+    }
     live.status = status;
 }
 
@@ -1047,7 +1090,7 @@ fn busy(readings: &[ComputePoint], now_ms: i64) -> bool {
 
 /// Why a sandbox looks forgotten, from its session and its recent readings (oldest first).
 fn forgotten(sandbox: &ListedSandbox, session: Option<&ComputeSession>, readings: &[ComputePoint], now_ms: i64) -> Option<ComputeForgotten> {
-    if !sandbox.mine || sandbox.state != ComputeSandboxState::Running || busy(readings, now_ms) {
+    if !sandbox.mine || sandbox.ttl_unknown || sandbox.state != ComputeSandboxState::Running || busy(readings, now_ms) {
         return None;
     }
     // A session Arbor hasn't seen has no end it could know, so it never counts here. One that's about to stop by
@@ -1150,6 +1193,7 @@ fn provider_snapshot(provider: &dyn ComputeProvider, live: &Live, now_ms: i64) -
                 started_at_ms: sandbox.run_started_at_ms.unwrap_or(now_ms),
                 stops_at_ms: sandbox.stops_at_ms,
                 auto_stop_seconds: sandbox.auto_stop_seconds,
+                ttl_unknown: sandbox.ttl_unknown,
                 month_hours: sandbox.month_hours,
                 month_dollars: sandbox.month_dollars,
                 mine: sandbox.mine,
@@ -1178,6 +1222,8 @@ fn provider_snapshot(provider: &dyn ComputeProvider, live: &Live, now_ms: i64) -
         run_out_at_ms,
         period_end_ms: live.limits.as_ref().and_then(|limits| limits.period_end_ms),
         list_partial: live.list_partial,
+        monitoring: live.cache.monitoring().cloned(),
+        inventory: live.cache.proxmox.as_ref().and_then(|p| p.inventory.clone()),
         sandboxes,
     }
 }
@@ -1225,7 +1271,7 @@ enum RoundKind {
     Timer,
     /// "Check now", from the window or `arbor`.
     Manual,
-    /// A provider was just connected and has never been read.
+    /// A new connection or monitoring scope needs its first read.
     Connect,
 }
 
@@ -1343,7 +1389,7 @@ async fn run_round(app: &tauri::AppHandle, kind: RoundKind) {
     let _round = state.rounds.lock().await;
     let manual = kind != RoundKind::Timer;
     let now = now_ms();
-    let due: Vec<(ComputeProviderId, ComputeKey, HashMap<String, i64>)> = {
+    let due: Vec<_> = {
         let mut inner = state.lock();
         if !kind.wanted(inner.last_round.map(|at| at.elapsed())) {
             return;
@@ -1353,22 +1399,33 @@ async fn run_round(app: &tauri::AppHandle, kind: RoundKind) {
             .providers
             .iter()
             .filter(|(_, live)| live.due(now, manual))
-            .map(|(id, live)| (*id, live.key.clone(), live.load_read_at.clone()))
+            .map(|(id, live)| (*id, live.key.clone(), live.load_read_at.clone(), live.cache.clone()))
             .collect()
     };
     if !due.is_empty() {
         match http_for(app) {
             Ok(http) => {
-                for (id, key, read_at) in due {
-                    let Some(provider) = provider_by_id(id) else { continue };
-                    let api = ProviderApi::new(provider, &key, &http);
-                    let read = read_provider(provider, &api, &read_at).await;
-                    let listed = prunable_ids(&read);
+                // Keep rounds serialized, but don't queue another provider behind slow enrichment.
+                let reads = due.into_iter().filter_map(|(id, key, read_at, mut cache)| {
+                    let provider = provider_by_id(id)?;
+                    let http = &http;
+                    Some(async move {
+                        let api = ProviderApi::new(provider, &key, http);
+                        let read = read_provider(provider, &api, &read_at, &mut cache).await;
+                        (id, key, cache, read)
+                    })
+                });
+                let mut results = futures_util::stream::iter(reads).buffer_unordered(PROVIDERS.len());
+                while let Some((id, key, cache, read)) = results.next().await {
+                    let listed = if cache.incomplete() { None } else { prunable_ids(&read) };
                     {
                         let mut inner = state.lock();
-                        // Disconnected, or connected again with another key, while this round read.
+                        // A credential or monitoring scope may have changed while the round was reading.
                         match inner.providers.get_mut(&id) {
-                            Some(live) if live.key == key => apply_read(live, read, now),
+                            Some(live) if live.key == key && live.cache.monitoring() == cache.monitoring() => {
+                                live.cache = cache;
+                                apply_read(live, read, now);
+                            }
                             _ => continue,
                         }
                     }
@@ -1410,6 +1467,9 @@ pub(crate) fn start(app: tauri::AppHandle) {
     // snapshot without the saved providers then hides Compute for the whole session.
     if let Err(error) = files::secrets_path().and_then(|path| app.state::<ComputeState>().load_saved_keys(&path)) {
         eprintln!("{error}");
+    }
+    if let Ok(config) = app.state::<crate::GuiConfigState>().snapshot() {
+        set_monitoring(&app.state::<ComputeState>(), config.proxmox_monitoring);
     }
     tauri::async_runtime::spawn(run_loop(app, token));
 }
@@ -1537,13 +1597,18 @@ pub(crate) async fn connect_compute_provider(
     source.check_key(&key)?;
     let http = http_for(&app).map_err(CommandError::failed)?;
     source
-        .list(&ProviderApi::new(source, &key, &http))
+        .list(&ProviderApi::new(source, &key, &http), &mut ProviderCache::default())
         .await
         .map_err(|failure| connect_error(source.name(), failure))?;
     let saved = key.clone();
     blocking(move || files::save_key(&files::secrets_path()?, provider, Some(&saved))).await.map_err(CommandError::failed)?;
     let state = app.state::<ComputeState>();
     state.lock().providers.insert(provider, Live::new(key));
+    if provider == ComputeProviderId::Proxmox {
+        if let Ok(config) = app.state::<crate::GuiConfigState>().snapshot() {
+            set_monitoring(&state, config.proxmox_monitoring);
+        }
+    }
     run_round(&app, RoundKind::Connect).await;
     state.wake.notify_one();
     Ok(state.snapshot(now_ms()))
@@ -1564,6 +1629,78 @@ pub(crate) async fn disconnect_compute_provider(
         emit_snapshot(&app);
     }
     Ok(state.snapshot(now_ms()))
+}
+
+/// An opt-out made outside the window must also drop the inventory. An in-flight round with
+/// the old scope can't put it back when it lands.
+pub(crate) fn follow_external_monitoring(app: &tauri::AppHandle, saved: SavedMonitoring) {
+    let state = app.state::<ComputeState>();
+    if state.lock().providers.contains_key(&ComputeProviderId::Proxmox) {
+        set_monitoring(&state, saved);
+        emit_snapshot(app);
+    }
+}
+
+/// Returns true when the change leaves an enabled scope without its first inventory.
+fn set_monitoring(state: &ComputeState, saved: SavedMonitoring) -> bool {
+    let mut inner = state.lock();
+    let Some(live) = inner.providers.get_mut(&ComputeProviderId::Proxmox) else { return false };
+    let policy = saved.for_key(&live.key);
+    if live.cache.monitoring() == Some(&policy) {
+        return false;
+    }
+    let enabled = policy.enabled;
+    live.cache.proxmox = Some(Box::new(proxmox::Observer::new(&live.key, policy)));
+    enabled
+}
+
+/// Only local policy changes. Never change a provider or put its credential in config.toml.
+#[tauri::command]
+pub(crate) async fn set_proxmox_monitoring(app: tauri::AppHandle, policy: ProxmoxMonitoring) -> Result<ComputeSnapshot, CommandError> {
+    let state = app.state::<ComputeState>();
+    let round = state.rounds.lock().await;
+    let key = state.lock().providers.get(&ComputeProviderId::Proxmox)
+        .map(|live| live.key.clone())
+        .ok_or_else(|| CommandError::failed("Connect Proxmox first."))?;
+    let pool = proxmox::Proxmox.key_scope(&key).ok_or_else(|| CommandError::failed("Check the Proxmox connection."))?;
+    if !policy.valid(&pool) {
+        return Err(CommandError::failed("Check the service pools, warm targets and backup exemptions. Service pools must differ from the sandbox pool."));
+    }
+    let handle = app.clone();
+    let monitoring = SavedMonitoring::new(&key, policy);
+    let saved = monitoring.clone();
+    blocking(move || {
+        handle.state::<crate::GuiConfigState>()
+            .update(|config| {
+                config.proxmox_monitoring = saved;
+                Ok(())
+            })
+            .map(|_| ())
+    })
+    .await
+    .map_err(CommandError::failed)?;
+    let needs_inventory = set_monitoring(&state, monitoring);
+    emit_snapshot(&app);
+    drop(round);
+    if needs_inventory {
+        run_round(&app, RoundKind::Connect).await;
+    }
+    Ok(state.snapshot(now_ms()))
+}
+
+/// The window supplies an identity, never a URL. Reject stale links after a replacement.
+#[tauri::command]
+pub(crate) fn open_proxmox_guest(app: tauri::AppHandle, target: ProxmoxGuestRef) -> Result<(), String> {
+    let url = {
+        let state = app.state::<ComputeState>();
+        let inner = state.lock();
+        inner.providers.get(&ComputeProviderId::Proxmox).and_then(|live| {
+            let inventory = live.cache.proxmox.as_ref()?.inventory.as_ref()?;
+            proxmox::dashboard(&live.key, inventory, &target)
+        })
+    }
+    .ok_or_else(|| "This guest is no longer listed.".to_string())?;
+    crate::system_open::open_with_system(&app, &url, None)
 }
 
 /// Opens a sandbox's page at its provider.
@@ -1642,6 +1779,9 @@ pub(crate) async fn link_compute_sandbox(
 ) -> Result<(), String> {
     let source = provider_by_id(provider).ok_or_else(unknown_provider)?;
     let (sandbox_id, machine, session) = checked_link(source, &sandbox_id, &machine, session.as_deref())?;
+    if app.state::<ComputeState>().lock().providers.get(&provider).is_some_and(|live| live.cache.rejects_link(&sandbox_id)) {
+        return Err("Only active sandboxes can be linked, not infrastructure guests.".into());
+    }
     let machine = match compute_lookup::listed_machine(machine.clone()).await? {
         ListedMachine::Found(listed) => listed,
         ListedMachine::Several(fits) => return Err(several_machines(&machine, &fits)),

@@ -138,7 +138,7 @@ const SandboxRow = memo(function SandboxRow({ sandbox, provider, nowMs, hasCost,
       <LoadCells sandbox={sandbox} />
       <TableCell className={TABLE_NUMERIC_CLASS}>{formatSandboxAge(sandbox, nowMs)}</TableCell>
       <TableCell className={cn(TABLE_NUMERIC_CLASS, stopWarns && 'text-warning-foreground')}>
-        {!active ? t('compute.state.stopped') : stopsIn ?? t('compute.noAutoStop')}
+        {!active ? t('compute.state.stopped') : stopsIn ?? t(sandbox.ttlUnknown ? 'compute.unknown' : 'compute.noAutoStop')}
       </TableCell>
       {hasCost ? <TableCell className={TABLE_NUMERIC_CLASS}>{sandbox.monthHours === null ? '—' : t('compute.hours', { hours: formatHours(sandbox.monthHours) })}</TableCell> : null}
       {dollars ? <TableCell className={TABLE_NUMERIC_CLASS}>{sandbox.monthDollars === null ? '—' : formatMoney(sandbox.monthDollars)}</TableCell> : null}

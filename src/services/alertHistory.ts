@@ -9,7 +9,11 @@ import { savedStore } from './savedStore';
  * names each of them in `accounts` or `machines`. `on` is the machine it happened on when that isn't what it's about
  * (a session's), so narrowing Alerts to a machine finds it without making it about two things.
  */
+export type InfrastructureSubject = { dcId: string; kind: 'dc' | 'service' | 'storage' | 'warm'; id: string };
+export const infrastructureFocus = (resource: InfrastructureSubject) => `${resource.dcId}/${resource.kind}/${resource.id}`;
+
 export type AlertSubject = {
+  infrastructure?: InfrastructureSubject;
   account?: string;
   machine?: string;
   session?: string;
@@ -113,6 +117,7 @@ const CATEGORY: Record<AlertKind, AlertCategory | null> = {
   setupScanFailing: 'machines',
   // Cloud sandboxes aren't machines, but they're the fleet's, which is what the Machines filter gathers.
   computeLimit: 'machines',
+  computeInfrastructure: 'machines',
   computeSandbox: 'machines',
   computeKey: 'machines',
   outage: 'outages',
@@ -135,7 +140,7 @@ export type AlertDestination =
   | { kind: 'accounts'; account?: string; provider?: string }
   | { kind: 'machines'; machine?: string }
   | { kind: 'automation'; automation: string }
-  | { kind: 'compute'; provider?: string; sandbox?: string }
+  | { kind: 'compute'; provider?: string; sandbox?: string; infrastructure?: InfrastructureSubject }
   | { kind: 'setup'; tab?: SetupChangeView | 'repo' | 'history' | 'overview'; machine?: string }
   | { kind: 'archive' }
   | { kind: 'session'; session: string }
@@ -185,6 +190,7 @@ export function alertDestination({ kind, subject }: Pick<AlertRecord, 'kind' | '
   if (kind === 'setupWaiting' || kind === 'setupBehind') return { kind: 'setup', tab: 'overview' };
   if (kind === 'automationFailed' && subject?.automation) return { kind: 'automation', automation: subject.automation };
   // A key is fixed on Settings › Compute; limits on the provider's sandboxes, a sandbox's trouble on its own page.
+  if (kind === 'computeInfrastructure') return { kind: 'compute', provider: 'proxmox', infrastructure: subject?.infrastructure };
   if (kind === 'computeKey') {
     const setting = firstOf(subject?.setting);
     return setting ? { kind: 'setting', setting } : { kind: 'compute' };
@@ -246,6 +252,7 @@ function aboutThings(subject: AlertSubject | undefined): string[] {
     ...ids(subject.provider).map((id) => `provider:${id}`),
     ...ids(subject.automation).map((id) => `automation:${id}`),
     ...ids(subject.repo).map((id) => `repo:${id}`),
+    ...(subject.infrastructure ? [`infrastructure:${infrastructureFocus(subject.infrastructure)}`] : []),
     ...ids(subject.compute).map((id) => `compute:${id}`),
     ...ids(subject.sandbox).map((id) => `sandbox:${id}`),
   ];

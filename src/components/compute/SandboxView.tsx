@@ -123,8 +123,8 @@ function SandboxStats({ provider, sandbox, nowMs }: { provider: ComputeProviderI
       <StatBlock
         label={t('compute.sandbox.stopsIn')}
         tone={stopsIn !== null && stopsSoon(sandbox, nowMs) ? 'warning' : 'default'}
-        value={stopsIn ?? t('compute.noAutoStop')}
-        hint={sandbox.stopsAtMs === null ? t('compute.sandbox.noAutoStop', { age }) : t('compute.sandbox.stopsAt', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }), age })}
+        value={stopsIn ?? t(sandbox.ttlUnknown ? 'compute.unknown' : 'compute.noAutoStop')}
+        hint={sandbox.ttlUnknown ? t('compute.sandbox.ttlUnknown') : sandbox.stopsAtMs === null ? t('compute.sandbox.noAutoStop', { age }) : t('compute.sandbox.stopsAt', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }), age })}
       />
     </StatsGrid>
   );
