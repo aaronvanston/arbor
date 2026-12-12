@@ -69,6 +69,30 @@ export function hostKeyCheckCommand(fingerprints: string[]) {
 /** Whether this Mac slept between two monitor ticks meant to come `intervalMs` apart. */
 export const sleptBetween = (lastTickMs: number, nowMs: number, intervalMs: number) => nowMs - lastTickMs > intervalMs + SLEEP_GAP_MS;
 
+/** How long the Mac has been awake and when we last checked are different clocks. A page
+ * reload preserves both, so only a real gap between ticks starts a new settling period. */
+export function machineWakeClock(carry: unknown, now: number) {
+  let resumedAtMs = now;
+  let lastTickMs = now;
+  if (carry !== null && typeof carry === 'object' && 'resumedAtMs' in carry && 'lastTickMs' in carry
+    && typeof carry.resumedAtMs === 'number' && typeof carry.lastTickMs === 'number'
+    && carry.resumedAtMs >= 0 && carry.resumedAtMs <= carry.lastTickMs && carry.lastTickMs <= now) {
+    resumedAtMs = carry.resumedAtMs;
+    lastTickMs = carry.lastTickMs;
+  }
+  const resume = (at: number) => { resumedAtMs = lastTickMs = at; };
+  return {
+    snapshot: () => ({ resumedAtMs, lastTickMs }),
+    resume,
+    tick(at: number, intervalMs: number) {
+      const slept = sleptBetween(lastTickMs, at, intervalMs);
+      if (slept) resume(at);
+      lastTickMs = at;
+      return slept;
+    },
+  };
+}
+
 /** What this Mac's own network was doing, since a failed check can be its fault rather than the machine's. */
 export type LocalNetwork = {
   offline: boolean;

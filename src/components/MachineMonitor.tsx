@@ -7,7 +7,7 @@ import {
   machineNotifications,
   nextMachineNotifications,
   SETTLE_AFTER_RESUME_MS,
-  sleptBetween,
+  machineWakeClock,
   type MachineAlertState,
 } from '../services/machineAlerts';
 import { readFleetHealth } from '../services/machineHealth';
@@ -21,8 +21,7 @@ const HEALTH_UPDATED_EVENT = 'machine-health-updated';
 const CHECK_THROTTLE_MS = 30_000;
 /** In case a round's event is missed. */
 const CHECK_INTERVAL_MS = 2 * 60_000;
-/** The last resume, carried over a reload of the hidden window. */
-const RESUMED_CARRY = 'machines.resumedAtMs';
+const WAKE_CARRY = 'machines.wake';
 /** How often the time is noted, to tell when this Mac has slept: a minute apart while the window is hidden. */
 const WAKE_TICK_MS = 10_000;
 
@@ -66,27 +65,19 @@ export function MachineMonitor() {
     let running = false;
     let lastCheckMs = 0;
     let pending: number | undefined;
-    // A reload of the hidden window isn't a resume: nothing stopped watching, so the last one carries over, and a
-    // machine counting down to its alert carries on counting.
-    const carried = carriedOver(RESUMED_CARRY);
-    const reloaded = typeof carried === 'number' && carried <= Date.now();
-    let resumedAtMs = reloaded ? carried : Date.now();
-    let lastTickMs = resumedAtMs;
+    const clock = machineWakeClock(carriedOver(WAKE_CARRY), Date.now());
     let settled: number | undefined;
-    const resume = (atMs: number) => {
-      resumedAtMs = atMs;
+    const afterResume = () => {
       // Look again once the network has had its minute, rather than waiting for the next round.
       if (settled !== undefined) window.clearTimeout(settled);
       settled = window.setTimeout(() => {
         settled = undefined;
         schedule();
-      }, SETTLE_AFTER_RESUME_MS);
+      }, SETTLE_AFTER_RESUME_MS - (Date.now() - clock.snapshot().resumedAtMs));
     };
     let tickMs = pacedMs(WAKE_TICK_MS, isWindowHidden());
     const tick = () => {
-      const now = Date.now();
-      if (sleptBetween(lastTickMs, now, tickMs)) resume(now);
-      lastTickMs = now;
+      if (clock.tick(Date.now(), tickMs)) afterResume();
     };
     const schedule = () => {
       if (pending !== undefined) return;
@@ -109,7 +100,7 @@ export function MachineMonitor() {
         if (disposed) return;
         const next = nextMachineNotifications(state, snapshot.machines, snapshot.now, {
           offline: !navigator.onLine,
-          resumedAtMs,
+          resumedAtMs: clock.snapshot().resumedAtMs,
         });
         if (next.changed) {
           state = next.state;
@@ -129,8 +120,8 @@ export function MachineMonitor() {
 
     // Arbor starting counts as resuming: the network may still be coming up at login, and a stored count
     // ran while nothing was watching.
-    if (!reloaded || Date.now() - resumedAtMs < SETTLE_AFTER_RESUME_MS) resume(resumedAtMs);
-    const stopCarry = carryOverReload(RESUMED_CARRY, () => resumedAtMs);
+    if (Date.now() - clock.snapshot().resumedAtMs < SETTLE_AFTER_RESUME_MS) afterResume();
+    const stopCarry = carryOverReload(WAKE_CARRY, clock.snapshot);
     void check();
     const timer = window.setInterval(() => void check(), CHECK_INTERVAL_MS);
     // The gap so far is judged by the pace it was ticking at, before the pace changes.
@@ -140,7 +131,10 @@ export function MachineMonitor() {
         tickMs = pacedMs(WAKE_TICK_MS, hidden);
       },
     });
-    const online = () => resume(Date.now());
+    const online = () => {
+      clock.resume(Date.now());
+      afterResume();
+    };
     window.addEventListener('online', online);
     let stop: (() => void) | undefined;
     listen(HEALTH_UPDATED_EVENT, schedule)

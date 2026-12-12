@@ -23,10 +23,11 @@ import {
   type AwayTrack,
   type ReloadInputs,
 } from '../src/services/backgroundReload';
-import { MACHINE_DOWN_AFTER_MS, nextMachineNotifications } from '../src/services/machineAlerts';
+import { MACHINE_DOWN_AFTER_MS, machineWakeClock, nextMachineNotifications } from '../src/services/machineAlerts';
 import { holdingReload, holdReload, holdReloadWhile, reloadHolds } from '../src/services/reloadHolds';
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const T0 = 1_000 * MINUTE;
 const FREE = { unsaved: false, dialog: false, busy: false };
 
@@ -185,13 +186,21 @@ describe('no alert goes out twice across a reload', () => {
       agents: { claude: null, codex: null, checkedAt: 0, error: null, updating: [], reporter: { installed: false, homes: [] }, t3: null, orca: null },
       historyRev: 0,
     });
-    // Down since T0 + 2m, not announced yet, when the window reloads at T0 + 4m; the page before last resumed at T0.
-    const counting = { 'ci-01': { downSinceMs: T0 + 2 * MINUTE, notified: false } };
-    const later = T0 + 2 * MINUTE + MACHINE_DOWN_AFTER_MS;
-    const carried = nextMachineNotifications(counting, [{ ...health('ci-01'), lastAttemptAt: later }], later, { offline: false, resumedAtMs: T0 });
+    // Four minutes into an outage, reload a page that has been awake for an hour.
+    const counting = { 'ci-01': { downSinceMs: T0 - 4 * MINUTE, notified: false } };
+    const later = T0 - 4 * MINUTE + MACHINE_DOWN_AFTER_MS;
+    const old = machineWakeClock(null, T0 - HOUR);
+    for (let n = 1; n <= 60; n++) old.tick(T0 - HOUR + n * MINUTE, MINUTE);
+    const carry = readCarry(writeCarry({ wake: old.snapshot() }, T0), T0).wake;
+    const clock = machineWakeClock(carry, T0);
+    expect(clock.tick(T0, MINUTE)).toBe(false);
+    expect(clock.tick(later, MINUTE)).toBe(false);
+    const carried = nextMachineNotifications(counting, [{ ...health('ci-01'), lastAttemptAt: later }], later, { offline: false, resumedAtMs: clock.snapshot().resumedAtMs });
     expect(carried.alerts.map((alert) => alert.kind)).toEqual(['down']);
-    // Taken as a fresh resume instead, the count would start over at the reload.
-    const restarted = nextMachineNotifications(counting, [{ ...health('ci-01'), lastAttemptAt: later }], later, { offline: false, resumedAtMs: T0 + 4 * MINUTE });
+    // A genuine sleep spanning the reload still starts the count over.
+    const slept = machineWakeClock(carry, T0 + 3 * MINUTE);
+    expect(slept.tick(T0 + 3 * MINUTE, MINUTE)).toBe(true);
+    const restarted = nextMachineNotifications(counting, [{ ...health('ci-01'), lastAttemptAt: later }], later, { offline: false, resumedAtMs: slept.snapshot().resumedAtMs });
     expect(restarted.alerts).toEqual([]);
     const announced = nextMachineNotifications(carried.state, [{ ...health('ci-01'), lastAttemptAt: later + MINUTE }], later + MINUTE, { offline: false, resumedAtMs: T0 });
     expect(announced.alerts).toEqual([]);
