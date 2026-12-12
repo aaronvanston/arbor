@@ -80,7 +80,7 @@
   --radius-2xl: calc(var(--radius) + 8px);
 
   /* The decorative loops (spinners, pulses, skeletons) take their play state from
-     --decorative-animation-state, which pauses them while the window is hidden. */
+     --decorative-animation-state, which pauses them while the window is hidden or unfocused. */
   --animate-spin: spin 1s linear infinite var(--decorative-animation-state, running);
   --animate-pulse: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite var(--decorative-animation-state, running);
   --animate-skeleton: skeleton 2.4s infinite var(--decorative-animation-state, running);
@@ -516,45 +516,9 @@
   opacity: 0.68;
 }
 
-/* Content scrolling under the page top bar fades out instead of cutting off at a hard edge. The fade
-   grows over the first 1.5rem of scroll, so a page at rest is never
-   masked, and the scrollbar lane stays opaque. Without scroll timelines the edge stays hard. A fill body (a page that
-   is one table) never scrolls, so it has no fade, and no mask: a masked ancestor stops anything inside it, like the
-   request sheet over Requests, from blurring what's behind it. */
-@property --page-scroll-fade {
-  syntax: '<length>';
-  inherits: false;
-  initial-value: 0px;
-}
-
-@keyframes page-scroll-fade {
-  to { --page-scroll-fade: 1.5rem; }
-}
-
-@supports (animation-timeline: scroll()) {
-  [data-slot='page-scroll']:not([data-fill]) {
-    animation: page-scroll-fade linear both;
-    animation-timeline: scroll(self);
-    animation-range: 0 1.5rem;
-    mask-image:
-      linear-gradient(
-        to bottom,
-        transparent,
-        rgb(0 0 0 / 30%) calc(var(--page-scroll-fade) * 0.25),
-        rgb(0 0 0 / 82%) calc(var(--page-scroll-fade) * 0.6),
-        black var(--page-scroll-fade)
-      ),
-      linear-gradient(black, black);
-    mask-position: left top, right top;
-    mask-repeat: no-repeat;
-    mask-size: 100% 100%, var(--app-scrollbar-width) 100%;
-  }
-}
-
-/* A hidden window (minimized, closed to the tray, on another Space) pauses the decorative loops,
-   which read this through their --animate-* tokens. Nothing waits on them, so they carry on where
-   they left off when it's shown. windowVisibility.ts sets the attribute. */
-:root[data-window-hidden] {
+/* Keep the scroll surface unmasked. Even a zero-height fade puts all the charts below it into a
+   window-sized compositing layer. Rest decorative loops when another app has focus, too. */
+:root[data-window-inactive] {
   --decorative-animation-state: paused;
 }
 
@@ -596,10 +560,9 @@
   user-select: none !important;
 }
 
-/* Suppress all transitions during theme changes. The page scroll is left out: its fade runs on a
-   scroll timeline, where a 0s duration would pin it fully faded even at the top. */
+/* Suppress all transitions during theme changes. */
 .no-transitions,
-.no-transitions *:not([data-slot='page-scroll']),
+.no-transitions *,
 .no-transitions *::before,
 .no-transitions *::after {
   transition-duration: 0s !important;

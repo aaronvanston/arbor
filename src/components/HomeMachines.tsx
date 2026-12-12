@@ -1,5 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
-import { listen } from '@tauri-apps/api/event';
+import { useTodayRefresh } from '../hooks/useTodayRefresh';
 import { ArrowUpRight } from './ui/icons';
 import { useI18n } from '../i18n';
 import type { MessageKey } from '../i18n/resources';
@@ -67,45 +67,7 @@ export function useHomeMachines(): HomeMachine[] | null {
     }
   }, []);
 
-  useEffect(() => {
-    let disposed = false;
-    let stop: (() => void) | null = null;
-    let pending: number | undefined;
-    void loadSessions();
-    // The same pacing as Today's figures: new records reload at most every ten seconds, and the day rolls forward.
-    // Out of sight it waits until the window is back, rather than reading for nobody.
-    let missed = false;
-    const loadUnlessHidden = () => {
-      if (disposed) return;
-      if (document.hidden) missed = true;
-      else void loadSessions();
-    };
-    const scheduleLoad = () => {
-      if (pending !== undefined) return;
-      pending = window.setTimeout(() => {
-        pending = undefined;
-        loadUnlessHidden();
-      }, 10_000);
-    };
-    const loadWhenVisible = () => {
-      if (document.hidden || !missed) return;
-      missed = false;
-      void loadSessions();
-    };
-    document.addEventListener('visibilitychange', loadWhenVisible);
-    void listen('usage-records-updated', scheduleLoad).then((unlisten) => {
-      if (disposed) unlisten();
-      else stop = unlisten;
-    }).catch(() => undefined);
-    const timer = window.setInterval(loadUnlessHidden, 5 * 60_000);
-    return () => {
-      disposed = true;
-      stop?.();
-      window.clearInterval(timer);
-      if (pending !== undefined) window.clearTimeout(pending);
-      document.removeEventListener('visibilitychange', loadWhenVisible);
-    };
-  }, [loadSessions]);
+  useTodayRefresh(loadSessions);
 
   // Machines whose figures didn't change keep their objects, so only their own cards render again.
   return useStableValue(useMemo(

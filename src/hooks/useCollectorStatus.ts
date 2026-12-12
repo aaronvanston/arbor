@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { invokeCommand } from '../native/commands';
 import type { UsageCollectorStatus } from '../native/types';
-import { pacedInterval } from '../services/hiddenPace';
+import { frontInterval } from '../lib/windowVisibility';
 
 const SHARED_READ_MS = 5_000;
 let sharedStatus: UsageCollectorStatus | null = null;
@@ -49,9 +49,7 @@ export function useCollectorStatus(refreshMs: number, trackCheckedAt = true) {
       if (trackCheckedAt) setCheckedAt(Date.now());
     };
     void refresh();
-    const stopTimer = pacedInterval(() => {
-      if (!document.hidden) void refresh();
-    }, refreshMs);
+    const stopTimer = frontInterval(() => void refresh(), refreshMs);
     return () => {
       canceled = true;
       stopTimer();

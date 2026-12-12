@@ -1,11 +1,12 @@
 import { expect, test } from 'bun:test';
-import { trackWindowVisibility, whenWindowInFront } from '../src/lib/windowVisibility';
+import { onWindowActivity, trackWindowVisibility, whenWindowInFront } from '../src/lib/windowVisibility';
 
 function stubPage(visibilityState: DocumentVisibilityState) {
   const attributes = new Set<string>();
   const listeners = new Set<() => void>();
   const page = {
     visibilityState,
+    hasFocus: () => true,
     documentElement: {
       toggleAttribute: (name: string, force?: boolean) => {
         if (force) attributes.add(name);
@@ -20,7 +21,7 @@ function stubPage(visibilityState: DocumentVisibilityState) {
     page.visibilityState = state;
     listeners.forEach((listener) => listener());
   };
-  return { page: page as unknown as Parameters<typeof trackWindowVisibility>[0], attributes, listeners, show };
+  return { page: page as unknown as NonNullable<Parameters<typeof trackWindowVisibility>[0]>, attributes, listeners, show };
 }
 
 test('marks the page while the window is hidden and clears it when shown', () => {
@@ -70,4 +71,28 @@ test('runs what counts as looked at only while the window is showing and focused
   // Already in front, it runs straight away.
   whenWindowInFront(() => void (runs += 1), stubDocument, stubWindow)();
   expect(runs).toBe(2);
+});
+
+test('an unfocused visible window rests, then wakes once even if visibility and focus both change', () => {
+  const { page, attributes, show } = stubPage('visible');
+  const events = new EventTarget();
+  let focused = true;
+  const stop = trackWindowVisibility(Object.assign(page, { defaultView: events, hasFocus: () => focused }));
+  const changes: boolean[] = [];
+  const unsubscribe = onWindowActivity((front) => changes.push(front));
+  focused = false;
+  events.dispatchEvent(new Event('blur'));
+  expect(attributes.has('data-window-inactive')).toBe(true);
+  expect(attributes.has('data-window-hidden')).toBe(false);
+  show('hidden');
+  focused = true;
+  events.dispatchEvent(new Event('focus'));
+  show('visible');
+  events.dispatchEvent(new Event('focus'));
+  expect(attributes.has('data-window-inactive')).toBe(false);
+  stop();
+  focused = false;
+  events.dispatchEvent(new Event('blur'));
+  unsubscribe();
+  expect(changes).toEqual([false, true]);
 });

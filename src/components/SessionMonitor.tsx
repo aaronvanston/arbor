@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { invokeCommand } from '../native/commands';
-import { listen } from '@tauri-apps/api/event';
+import { liveRefresh } from '../services/liveRefresh';
 import { useAppPreferences } from '../appPreferences';
 import { lowestRaised, resolveScoped, useMachineOverrides, useProjectOverrides } from '../services/machineSettings';
 import { useI18n } from '../i18n';
@@ -63,25 +63,8 @@ export function SessionMonitor() {
       return;
     }
     let disposed = false;
-    let running = false;
-    let lastCheckMs = 0;
-    let pending: number | undefined;
-    const schedule = () => {
-      if (pending !== undefined) return;
-      pending = window.setTimeout(() => {
-        pending = undefined;
-        void check();
-      }, Math.max(0, lastCheckMs + CHECK_THROTTLE_MS - Date.now()));
-    };
-    const check = async () => {
-      if (disposed) return;
-      if (running) {
-        schedule();
-        return;
-      }
-      running = true;
+    const watch = liveRefresh(async () => {
       const nowMs = Date.now();
-      lastCheckMs = nowMs;
       try {
         const candidates = await invokeCommand('get_heavy_sessions', {
           start: new Date(nowMs - HEAVY_SESSION_WINDOW_MS).toISOString(),
@@ -114,25 +97,12 @@ export function SessionMonitor() {
         }));
       } catch (error) {
         console.warn('Failed to check how fast sessions use tokens', error);
-      } finally {
-        running = false;
       }
-    };
-
-    void check();
-    const timer = window.setInterval(() => void check(), CHECK_INTERVAL_MS);
-    let stop: (() => void) | undefined;
-    listen(USAGE_UPDATED_EVENT, schedule)
-      .then((unlisten) => {
-        if (disposed) unlisten();
-        else stop = unlisten;
-      })
-      .catch(() => undefined);
+    }, [USAGE_UPDATED_EVENT], CHECK_THROTTLE_MS, CHECK_INTERVAL_MS);
+    watch.check();
     return () => {
       disposed = true;
-      stop?.();
-      window.clearInterval(timer);
-      if (pending !== undefined) window.clearTimeout(pending);
+      watch.stop();
     };
   }, [active]);
 

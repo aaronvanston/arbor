@@ -1,3 +1,4 @@
+import { isWindowInFront, onWindowActivity } from '../lib/windowVisibility';
 import { useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react';
 import { invokeCommand } from '../native/commands';
 import { listen } from '@tauri-apps/api/event';
@@ -143,8 +144,12 @@ export function SessionDetailPage({ sessionId, onBack, onViewRequests }: { sessi
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
+    const stopActivity = onWindowActivity((front) => {
+      if (front) void schedulerRef.current!.schedule(load, true);
+      else schedulerRef.current?.cancelPending();
+    });
     listen('session-transcripts-updated', () => {
-      if (!disposed && !document.hidden) void schedulerRef.current!.schedule(load);
+      if (!disposed && isWindowInFront(document)) void schedulerRef.current!.schedule(load);
     })
       .then((stop) => {
         if (disposed) stop();
@@ -153,6 +158,7 @@ export function SessionDetailPage({ sessionId, onBack, onViewRequests }: { sessi
       .catch(() => {});
     return () => {
       disposed = true;
+      stopActivity();
       unlisten?.();
     };
   }, [load]);
@@ -164,7 +170,7 @@ export function SessionDetailPage({ sessionId, onBack, onViewRequests }: { sessi
     let disposed = false;
     let unlisten: (() => void) | null = null;
     const refresh = () => {
-      if (!disposed && !document.hidden) void schedulerRef.current!.schedule(load);
+      if (!disposed && isWindowInFront(document)) void schedulerRef.current!.schedule(load);
     };
     listen('usage-records-updated', refresh)
       .then((stop) => {

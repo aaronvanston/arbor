@@ -1601,6 +1601,9 @@ fn main() {
             return;
         }
 
+        if let tauri::WindowEvent::Focused(focused) = event {
+            usage::machine_health::t3_threads::window_focus(*focused);
+        }
         let observed_size = match event {
             tauri::WindowEvent::Resized(physical_size) => {
                 window.scale_factor().ok().and_then(|scale_factor| {

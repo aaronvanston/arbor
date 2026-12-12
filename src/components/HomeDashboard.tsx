@@ -1,6 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useState } from 'react';
 import { invokeCommand } from '../native/commands';
-import { listen } from '@tauri-apps/api/event';
+import { useTodayRefresh } from '../hooks/useTodayRefresh';
 import { ArrowUpRight, Monitor, Plus, TerminalSquare, TriangleAlert, Users } from './ui/icons';
 import type { ReactNode } from 'react';
 import { useI18n } from '../i18n';
@@ -178,47 +178,7 @@ const TodayStats = memo(function TodayStats({ onNavigate, waiting = false }: { o
     }
   }, []);
 
-  useEffect(() => {
-    if (waiting) return undefined;
-    let disposed = false;
-    let stop: (() => void) | null = null;
-    let pending: number | undefined;
-    void load();
-    // Records keep arriving while agents work, so the day's figures reload at most every ten seconds, which is as
-    // often as a summary needs. Out of sight it waits until the window is back, rather than reading for nobody.
-    let missed = false;
-    const scheduleLoad = () => {
-      if (pending !== undefined) return;
-      pending = window.setTimeout(() => {
-        pending = undefined;
-        if (disposed) return;
-        if (document.hidden) missed = true;
-        else void load();
-      }, 10_000);
-    };
-    const loadWhenVisible = () => {
-      if (document.hidden || !missed) return;
-      missed = false;
-      void load();
-    };
-    document.addEventListener('visibilitychange', loadWhenVisible);
-    void listen('usage-records-updated', scheduleLoad).then((unlisten) => {
-      if (disposed) unlisten();
-      else stop = unlisten;
-    }).catch(() => undefined);
-    // Roll the "today" window forward without waiting for a new record.
-    const timer = window.setInterval(() => {
-      if (document.hidden) missed = true;
-      else void load();
-    }, 5 * 60_000);
-    return () => {
-      disposed = true;
-      stop?.();
-      window.clearInterval(timer);
-      if (pending !== undefined) window.clearTimeout(pending);
-      document.removeEventListener('visibilitychange', loadWhenVisible);
-    };
-  }, [load, waiting]);
+  useTodayRefresh(load, waiting);
 
   const openUsage = () => onNavigate?.(usageView({ tab: 'overview' }));
   const openFailed = () => onNavigate?.(failedRequestsView());

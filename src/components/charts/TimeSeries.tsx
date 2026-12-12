@@ -1,4 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { isWindowInFront, onWindowActivity } from '../../lib/windowVisibility';
 import { cn } from '../../lib/utils';
 
 /**
@@ -30,16 +31,37 @@ const SCROLL_SPAN_MS = 86_400_000;
  */
 function useChartScroll(anchor: number, windowMs: number) {
   const ref = useRef<HTMLDivElement>(null);
+  const moving = useRef<Animation | null>(null);
   useLayoutEffect(() => {
     const element = ref.current;
     if (!element || typeof element.animate !== 'function') return;
-    const now = Date.now();
-    const animation = element.animate(
-      [{ transform: scrollAt(now, anchor, windowMs) }, { transform: scrollAt(now + SCROLL_SPAN_MS, anchor, windowMs) }],
-      { duration: SCROLL_SPAN_MS, easing: 'linear', fill: 'forwards' },
-    );
-    return () => animation.cancel();
+    const motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const sync = () => {
+      moving.current?.cancel();
+      moving.current = null;
+      const now = Date.now();
+      element.style.transform = scrollAt(now, anchor, windowMs);
+      // Start from wall time, not the frame at which the window lost focus.
+      if (!isWindowInFront(document) || motion.matches) return;
+      moving.current = element.animate(
+        [{ transform: scrollAt(now, anchor, windowMs) }, { transform: scrollAt(now + SCROLL_SPAN_MS, anchor, windowMs) }],
+        { duration: SCROLL_SPAN_MS, easing: 'linear', fill: 'forwards' },
+      );
+    };
+    sync();
+    const stop = onWindowActivity(sync);
+    motion.addEventListener('change', sync);
+    return () => {
+      stop();
+      motion.removeEventListener('change', sync);
+      moving.current?.cancel();
+      moving.current = null;
+    };
   }, [anchor, windowMs]);
+  // Static charts step forward only when React already has a reading to draw.
+  useLayoutEffect(() => {
+    if (ref.current && !moving.current) ref.current.style.transform = scrollAt(Date.now(), anchor, windowMs);
+  });
   return ref;
 }
 

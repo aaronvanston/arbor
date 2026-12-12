@@ -11,7 +11,7 @@
 //! up one id, picked out by `json_extract` inside SQLite along the one path its
 //! provider uses. `server-runtime.json` gives up its pid and start time.
 //!
-//! This Mac's databases are looked at every few seconds with rusqlite: read-only and
+//! This Mac's databases are looked at every five seconds in front, every thirty otherwise: read-only and
 //! query-only, one transaction, closed straight away so T3 Code's checkpoints never
 //! wait on Arbor. A database whose files haven't changed isn't queried. Other machines
 //! where the agents check found `~/.t3` are asked every 30 seconds, over the health
@@ -27,6 +27,16 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// How often this Mac's T3 Code databases are looked at.
 const LOCAL_TICK: Duration = Duration::from_secs(5);
+const BACKGROUND_TICK: Duration = Duration::from_secs(30);
+static IN_FRONT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn window_focus(focused: bool) {
+    // Losing focus can finish the current short tick. Only coming back warrants an immediate read.
+    if !IN_FRONT.swap(focused, Ordering::Relaxed) && focused && enabled() {
+        WAKE.notify_one();
+    }
+}
+
 /// A database whose files haven't changed is read again this often anyway, so threads leave the window on time.
 const LOCAL_REREAD_MS: i64 = 5 * 60_000;
 /// How often another machine is asked, and how long it gets to answer.
@@ -162,7 +172,7 @@ const DATA_COLUMNS: [&str; 24] = [
     "s.updated_at",
     "t.pending_approval_count",
     "t.pending_user_input_count",
-    "(SELECT MIN(a.created_at) FROM projection_pending_approvals a WHERE a.thread_id = t.thread_id AND a.status = 'pending')",
+    "waits.earliest",
     "t.interaction_mode",
     "t.has_actionable_proposed_plan",
     "tu.state",
@@ -176,7 +186,7 @@ const DATA_COLUMNS: [&str; 24] = [
     "t.updated_at",
     "r.provider_name",
     AGENT_SESSION_ID_SQL,
-    "(SELECT MAX(a.created_at) FROM projection_pending_approvals a WHERE a.thread_id = t.thread_id AND a.status = 'pending')",
+    "waits.latest",
     NO_TITLE,
 ];
 
@@ -220,7 +230,8 @@ mod column {
 /// lasts until it's acted on or the thread is filed away), or touched in the window. The joins are T3 Code's own
 /// (its latest turn, its session, active projects only). The query returns nothing unless the migrations are ones
 /// Arbor knows, so a database of another shape gives up no rows even where its columns happen to line up; a missing
-/// column fails it before it runs.
+/// column fails it before it runs. Aggregate pending times once: some databases have no thread index on approvals,
+/// so a pair of correlated lookups would scan the entire approval history twice per thread.
 fn data_from() -> String {
     let slots = SLOTS
         .iter()
@@ -233,6 +244,9 @@ fn data_from() -> String {
          LEFT JOIN projection_thread_sessions s ON s.thread_id = t.thread_id \
          LEFT JOIN projection_turns tu ON tu.thread_id = t.thread_id AND tu.turn_id = t.latest_turn_id \
          LEFT JOIN provider_session_runtime r ON r.thread_id = t.thread_id \
+         LEFT JOIN (SELECT a.thread_id, MIN(a.created_at) AS earliest, MAX(a.created_at) AS latest \
+                    FROM projection_pending_approvals a WHERE a.status = 'pending' GROUP BY a.thread_id) waits \
+             ON waits.thread_id = t.thread_id \
          WHERE t.deleted_at IS NULL AND t.archived_at IS NULL \
          AND (SELECT MAX(migration_id) FROM effect_sql_migrations) BETWEEN {OLDEST_MIGRATION} AND {NEWEST_MIGRATION} \
          AND (SELECT COUNT(*) FROM effect_sql_migrations WHERE {slots}) = {slot_count} \
@@ -959,6 +973,7 @@ struct LocalScan {
 /// Looks at this Mac's state folders. `present` are the channels there's a snapshot of; the rest are read whatever
 /// their files look like.
 fn scan_local(watch: &mut LocalWatch, present: &[T3ChannelKind], home: &Path, t3_home: Option<&str>, now_ms: i64) -> Vec<LocalScan> {
+    let _work = crate::usage::work::Job::Threads.start();
     let mut scans = Vec::new();
     for (kind, dir) in local_channels(home, t3_home) {
         if !dir.join(DATABASE_FILE).is_file() {
@@ -1420,12 +1435,13 @@ fn emit_updated(app: &tauri::AppHandle) {
     let _ = app.emit(T3_THREADS_UPDATED_EVENT, Local::now().timestamp_millis());
 }
 
-/// Reads this Mac every few seconds, and asks the other machines with T3 Code every 30, while reading is on.
+/// A busy local database changes even when the board doesn't. Behind another app, look on the
+/// same schedule as the other machines. With reading off, wait for the switch instead of polling.
 pub(super) async fn poll_loop(app: tauri::AppHandle, token: CancellationToken) {
     let state = app.state::<MachineHealthState>();
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(LOCAL_TICK) => {},
+            _ = tokio::time::sleep(if IN_FRONT.load(Ordering::Relaxed) { LOCAL_TICK } else { BACKGROUND_TICK }), if enabled() => {},
             _ = WAKE.notified() => {},
             _ = token.cancelled() => return,
         }
@@ -2240,6 +2256,32 @@ mod tests {
     ];
 
     #[test]
+    fn pending_times_do_not_rescan_approval_history_for_each_thread() {
+        let dir = temp_dir("approval-history");
+        let db = state_database(&dir, &shape(NEWEST_MIGRATION), now_ms());
+        db.execute_batch(
+            "INSERT INTO projection_pending_approvals (request_id, thread_id, status, created_at)
+             SELECT 'past-' || thread_id, thread_id, 'resolved', updated_at FROM projection_threads;",
+        ).unwrap();
+        for sql in [&LOCAL_SQL.data, &LOCAL_SQL.data_titled] {
+            let mut explain = db.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let plan: Vec<String> = explain.query_map([], |row| row.get(3)).unwrap().map(Result::unwrap).collect();
+            assert!(!plan.iter().any(|step| step.contains("CORRELATED")), "{plan:?}");
+            let mut statement = db.prepare(sql).unwrap();
+            let rows = statement.query_map([], |row| values(row, DATA_COLUMNS.len())).unwrap();
+            let threads: Vec<_> = rows.map(Result::unwrap).filter_map(|row| thread_from_row(&row, 0, false)).collect();
+            assert_eq!(threads.len(), SHOWN.len());
+            for thread in threads {
+                let waiting = thread.thread_id == "thread-approval";
+                assert_eq!(thread.approval_since_ms.is_some(), waiting);
+                assert_eq!(thread.latest_approval_at_ms.is_some(), waiting);
+            }
+        }
+        drop(db);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn the_queries_name_only_whitelisted_columns() {
         for (data, titled) in [(&LOCAL_SQL.data, false), (&LOCAL_SQL.data_titled, true)] {
             names_only_whitelisted_columns(data, titled);
@@ -2296,6 +2338,11 @@ mod tests {
             let name: String = data[index + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
             // A JSON path ('$.resume') or a time format isn't a column.
             if alias.is_empty() || name.is_empty() || before.ends_with('$') {
+                continue;
+            }
+            // The grouped projection has no source columns of its own. Its inputs (a.*) are checked below.
+            if alias == "waits" {
+                assert!(matches!(name.as_str(), "thread_id" | "earliest" | "latest"));
                 continue;
             }
             let table = ALIASES.iter().find(|(known, _)| *known == alias).map(|(_, table)| *table);
@@ -2639,7 +2686,11 @@ mod tests {
                 cursor: Some(&cursor), extra: vec![], turn: Some(("completed", updated_ms - 60_000, Some(updated_ms))), updated_ms,
             });
         }
-        writer.execute_batch("COMMIT; PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        writer.execute_batch(
+            "INSERT INTO projection_pending_approvals (request_id, thread_id, status, created_at)
+             SELECT 'past-' || thread_id, thread_id, 'resolved', updated_at FROM projection_threads;
+             COMMIT; PRAGMA wal_checkpoint(TRUNCATE);",
+        ).unwrap();
         // T3 Code writes as its agents work: an activity row and the thread's time, each its own commit.
         let mut written = 0_i64;
         let mut write = || {
@@ -2679,7 +2730,9 @@ mod tests {
             );
         };
         println!("T3 Code database: {threads} threads, {shown} shown");
-        sample("look, T3 Code writing", true);
+        sample("writing, unindexed approvals", true);
+        writer.execute_batch("CREATE INDEX approvals_by_thread ON projection_pending_approvals(thread_id, status)").unwrap();
+        sample("writing, indexed approvals", true);
         sample("look, nothing written", false);
         let _ = fs::remove_dir_all(&home);
     }

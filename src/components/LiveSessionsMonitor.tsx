@@ -1,13 +1,12 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { invokeCommand } from '../native/commands';
 import type { TrayRow } from '../native/types';
-import { listen } from '@tauri-apps/api/event';
+import { liveRefresh } from '../services/liveRefresh';
 import { useAppPreferences } from '../appPreferences';
 import { useI18n } from '../i18n';
 import { compareFleetRows, fleetSessionName, useFleetBoard } from '../services/fleetBoard';
 import { liveTrayRows, setLiveSessions, useLiveSessions, type TrayWaitingSession } from '../services/liveSessions';
 import { machineNameIn, useMachineNames } from '../services/machineNames';
-import { isWindowHidden, pacedInterval, throttleWaitMs } from '../services/hiddenPace';
 import { publishTrayRows } from '../services/trayMenu';
 
 const USAGE_UPDATED_EVENT = 'usage-records-updated';
@@ -32,57 +31,17 @@ export function LiveSessionsMonitor() {
 
   useEffect(() => {
     let disposed = false;
-    let running = false;
-    let lastCheckMs = 0;
-    let pending: number | undefined;
-    let stop: (() => void) | null = null;
-    const schedule = () => {
-      if (pending !== undefined) return;
-      pending = window.setTimeout(() => {
-        pending = undefined;
-        void check();
-      }, throttleWaitMs(lastCheckMs, Date.now(), CHECK_THROTTLE_MS, isWindowHidden()));
-    };
-    const check = async () => {
-      if (disposed || (document.hidden && !trayRef.current)) return;
-      if (running) {
-        schedule();
-        return;
-      }
-      running = true;
-      lastCheckMs = Date.now();
-      try {
-        const next = await invokeCommand('get_live_sessions');
-        if (!disposed) setLiveSessions(next);
-      } catch {
-        // A failed check keeps the last report; the next update or tick tries again.
-      } finally {
-        running = false;
-      }
-    };
-    checkRef.current = () => void check();
-    void check();
-    listen(USAGE_UPDATED_EVENT, schedule)
-      .then((unlisten) => {
-        if (disposed) unlisten();
-        else stop = unlisten;
-      })
-      .catch(() => undefined);
-    // Shown again, it checks without waiting out the hidden minute.
-    const stopTimer = pacedInterval(schedule, CHECK_INTERVAL_MS, {
-      onChange: (hidden) => {
-        if (hidden) return;
-        if (pending !== undefined) window.clearTimeout(pending);
-        pending = undefined;
-        schedule();
-      },
-    });
+    const watch = liveRefresh(async () => {
+      if (document.hidden && !trayRef.current) return;
+      const next = await invokeCommand('get_live_sessions');
+      if (!disposed) setLiveSessions(next);
+    }, [USAGE_UPDATED_EVENT], CHECK_THROTTLE_MS, CHECK_INTERVAL_MS);
+    checkRef.current = watch.check;
+    watch.check();
     return () => {
       disposed = true;
       checkRef.current = () => undefined;
-      stop?.();
-      stopTimer();
-      if (pending !== undefined) window.clearTimeout(pending);
+      watch.stop();
     };
   }, []);
 

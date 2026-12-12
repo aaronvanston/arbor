@@ -29,11 +29,11 @@ function Table({ className, containerClassName, surface = 'card', density = 'def
   stickyHeader?: boolean;
 }) {
   return (
-    <TableContext.Provider value={{ surface, density, stickyHeader }}>
+    <TableContext value={{ surface, density, stickyHeader }}>
       <div data-slot="table-container" className={cn('relative w-full overflow-x-auto', containerClassName)}>
         <table data-slot="table" className={cn('w-full caption-bottom', density === 'compact' ? 'text-xs' : 'text-sm', className)} {...props} />
       </div>
-    </TableContext.Provider>
+    </TableContext>
   );
 }
 

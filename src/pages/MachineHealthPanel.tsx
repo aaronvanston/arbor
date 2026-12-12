@@ -47,7 +47,7 @@ import { Meter } from '../components/ui/meter';
 import { MachineAgentSummary } from './MachineAgents';
 import type { HealthPoint, HealthStatus, MachineHealth, MachineHealthSnapshot, MachineHistory } from '../native/types';
 import { invokeCommand } from '../native/commands';
-import { isWindowHidden } from '../services/hiddenPace';
+import { isWindowInFront, onWindowActivity } from '../lib/windowVisibility';
 import { machineName } from '../services/machineNames';
 import { probeState, useMachineProbes } from '../services/machineProbes';
 
@@ -616,24 +616,32 @@ export function useMachineHistory(machine: string, windowMs: number) {
     if (!long) return;
     let stopped = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let reading = false;
     const read = async () => {
+      if (reading || stopped || !isWindowInFront(document)) return;
+      reading = true;
       let next: MachineHistory | null = null;
-      if (!isWindowHidden()) {
-        try {
-          next = await invokeCommand('get_machine_history', { machine, windowMs });
-          if (!stopped) {
-            setHistory(next);
-            setError('');
-          }
-        } catch (reason) {
-          if (!stopped) setError(String(reason));
+      try {
+        next = await invokeCommand('get_machine_history', { machine, windowMs });
+        if (!stopped) {
+          setHistory(next);
+          setError('');
         }
+      } catch (reason) {
+        if (!stopped) setError(String(reason));
+      } finally {
+        reading = false;
       }
-      if (!stopped) timer = setTimeout(() => void read(), historyRefreshMs(next));
+      if (!stopped && isWindowInFront(document)) timer = setTimeout(() => void read(), historyRefreshMs(next));
     };
+    const stop = onWindowActivity((front) => {
+      if (timer !== null) clearTimeout(timer);
+      if (front) void read();
+    });
     void read();
     return () => {
       stopped = true;
+      stop();
       if (timer !== null) clearTimeout(timer);
     };
   }, [machine, windowMs, long]);

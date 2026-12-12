@@ -1,3 +1,4 @@
+import { isWindowInFront, onWindowActivity } from '../lib/windowVisibility';
 import { HeavySessionBanner } from '../components/HeavySessionBanner';
 import { ArchiveBanner } from '../components/ArchiveBanner';
 import { ProviderStatusBanner } from '../components/ProviderStatusBanner';
@@ -298,6 +299,8 @@ export function UsageRecordsPage({ variant = 'usage', params, onNavigate, onView
   const optionsRef = useRef<{ key: string; loadedAt: number; value: UsageAnalysis } | null>(null);
   const [events, setEvents] = useState<UsageEventPage | null>(null);
   const [sessions, setSessions] = useState<UsageSessionPage | null>(null);
+  // Facets need every session's transcript. A quiet refresh usually needs only the visible page.
+  const sessionFacets = useRef<{ scopeKey: string; search: string; at: number; value: UsageSessionPage['facets'] } | null>(null);
   const [sessionSort, setSessionSort] = useState<UsageSessionSort>('recent');
   // Requests' order, and Failed on's own, as its grid has columns of its own; null is newest first.
   const [allOrder, setAllOrder] = useState<UsageRequestOrder | null>(() =>
@@ -464,15 +467,19 @@ export function UsageRecordsPage({ variant = 'usage', params, onNavigate, onView
           setOverviewRange(timeQuery);
           setSessionsByMachine(nextSessionsByMachine);
         } else if (activeTab === 'sessions') {
+          const prior = sessionFacets.current;
+          const words = query.search ?? '';
+          const reuse = quiet && prior?.scopeKey === scopeKey && prior.search === words && Date.now() - prior.at < OPTIONS_KEPT_MS;
           const [nextOptions, nextSessions] = await Promise.all([
             optionsRequest,
             invokeCommand('get_usage_sessions', {
-              query: { ...query, sort: sessionSort, page, page_size: pageSize, facets: true },
+              query: { ...query, sort: sessionSort, page, page_size: pageSize, facets: !reuse },
             }),
           ]);
           if (requestId !== requestIdRef.current) return;
           setOptionsAnalysis(nextOptions);
-          setSessions(nextSessions);
+          if (nextSessions.facets) sessionFacets.current = { scopeKey, search: words, at: Date.now(), value: nextSessions.facets };
+          setSessions(reuse ? { ...nextSessions, facets: prior.value } : nextSessions);
         } else if (activeTab === 'projects') {
           const checkNow = checkGithubRef.current;
           checkGithubRef.current = false;
@@ -536,7 +543,9 @@ export function UsageRecordsPage({ variant = 'usage', params, onNavigate, onView
   const loadData = useCallback(
     (quiet = false, immediate = false) => {
       // A background refresh waits its turn, unless it's one the user asked for.
-      if (quiet) return schedulerRef.current!.schedule(() => executeLoadData(true), immediate);
+      if (quiet) return schedulerRef.current!.schedule(async () => {
+        if (immediate || isWindowInFront(document)) await executeLoadData(true);
+      }, immediate);
       setLoading(true);
       // An earlier failure belongs to the view being left; clearing it lets the new one show its skeleton.
       setError('');
@@ -570,7 +579,7 @@ export function UsageRecordsPage({ variant = 'usage', params, onNavigate, onView
     let disposed = false;
     let unlisten: (() => void) | null = null;
     const refresh = () => {
-      if (!disposed && !document.hidden && !sessionOpenRef.current) void loadData(true);
+      if (!disposed && isWindowInFront(document) && !sessionOpenRef.current) void loadData(true);
     };
     listen('usage-records-updated', refresh)
       .then((stop) => {
@@ -581,17 +590,15 @@ export function UsageRecordsPage({ variant = 'usage', params, onNavigate, onView
     // New records announce themselves. The timer catches what doesn't: transcripts read, pull requests checked,
     // sessions going quiet and a rolling range moving on, none of which needs a read every few seconds.
     const timer = window.setInterval(refresh, 60_000);
-    const refreshWhenVisible = () => {
-      if (!document.hidden) refresh();
-    };
-    window.addEventListener('focus', refresh);
-    document.addEventListener('visibilitychange', refreshWhenVisible);
+    const stop = onWindowActivity((front) => {
+      if (!front) schedulerRef.current?.cancelPending();
+      else if (!sessionOpenRef.current) void loadData(true, true);
+    });
     return () => {
       disposed = true;
       unlisten?.();
       window.clearInterval(timer);
-      window.removeEventListener('focus', refresh);
-      document.removeEventListener('visibilitychange', refreshWhenVisible);
+      stop();
     };
   }, [loadData]);
 

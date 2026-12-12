@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { invokeCommand } from './native/commands';
 import { listen } from '@tauri-apps/api/event';
 import type { CoreStatus } from './native/types';
-import { pacedInterval } from './services/hiddenPace';
+import { frontInterval } from './lib/windowVisibility';
 
 /** A live core that isn't answering on its port yet reads as starting, as does one the app is still launching. */
 export function isCoreStarting(status: CoreStatus) {
@@ -70,12 +70,7 @@ export function CoreRuntimeProvider({ children }: { children: ReactNode }) {
 
     void refreshStatus();
     // Not read while hidden, so the timer needn't wake every ten seconds then either.
-    const stopTimer = pacedInterval(() => {
-      if (!document.hidden) {
-        void refreshStatus();
-      }
-    }, 10_000);
-
+    const stopTimer = frontInterval(() => void refreshStatus(), 10_000);
     return () => {
       disposed = true;
       unlisten?.();

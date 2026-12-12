@@ -1,17 +1,37 @@
 /** The parts of the page this needs, so tests can hand in a stand-in. */
-type VisibilityDocument = Pick<Document, 'visibilityState' | 'addEventListener' | 'removeEventListener'> & {
+type VisibilityDocument = FrontDocument & {
+  defaultView: FrontWindow | null;
   documentElement: Pick<HTMLElement, 'toggleAttribute'>;
 };
 
-/**
- * Marks `<html data-window-hidden>` while the window can't be seen (minimized, closed to the tray, on another
- * Space), so styles.css can pause decorative loops instead of repainting them for nobody. Returns a cleanup.
- */
+// All live charts share the same three listeners, regardless of how many machines are on screen.
+const changes = new Set<(front: boolean) => void>();
+
+export function onWindowActivity(change: (front: boolean) => void) {
+  changes.add(change);
+  return () => { changes.delete(change); };
+}
+
+/** Visibility alone doesn't change when another app takes focus on a second display. */
 export function trackWindowVisibility(page: VisibilityDocument = document): () => void {
-  const update = () => page.documentElement.toggleAttribute('data-window-hidden', page.visibilityState === 'hidden');
+  let front: boolean | undefined;
+  const update = () => {
+    const next = isWindowInFront(page);
+    page.documentElement.toggleAttribute('data-window-hidden', page.visibilityState === 'hidden');
+    if (front === next) return;
+    front = next;
+    page.documentElement.toggleAttribute('data-window-inactive', !front);
+    changes.forEach((change) => change(next));
+  };
   update();
   page.addEventListener('visibilitychange', update);
-  return () => page.removeEventListener('visibilitychange', update);
+  page.defaultView?.addEventListener('focus', update);
+  page.defaultView?.addEventListener('blur', update);
+  return () => {
+    page.removeEventListener('visibilitychange', update);
+    page.defaultView?.removeEventListener('focus', update);
+    page.defaultView?.removeEventListener('blur', update);
+  };
 }
 
 type FrontDocument = Pick<Document, 'visibilityState' | 'hasFocus' | 'addEventListener' | 'removeEventListener'>;
@@ -34,5 +54,21 @@ export function whenWindowInFront(run: () => void, page: FrontDocument = documen
   return () => {
     page.removeEventListener('visibilitychange', check);
     win.removeEventListener('focus', check);
+  };
+}
+
+/** UI-only status reads have no background deadline. Don't wake a timer just to skip the read. */
+export function frontInterval(run: () => void, ms: number) {
+  let timer = isWindowInFront(document) ? window.setInterval(run, ms) : undefined;
+  const stop = onWindowActivity((front) => {
+    window.clearInterval(timer);
+    if (front) {
+      run();
+      timer = window.setInterval(run, ms);
+    }
+  });
+  return () => {
+    stop();
+    window.clearInterval(timer);
   };
 }

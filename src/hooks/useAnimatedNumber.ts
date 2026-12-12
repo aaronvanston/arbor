@@ -1,3 +1,4 @@
+import { isWindowInBackground } from '../services/hiddenPace';
 import { useEffect, useRef, useState } from 'react';
 
 const DURATION_MS = 600;
@@ -19,7 +20,7 @@ export function useAnimatedNumber(target: number | null, step = 0, durationMs = 
     if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
     const from = valueRef.current;
     const reduceMotion = typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (target === null || from === null || from === target || typeof requestAnimationFrame !== 'function' || reduceMotion) {
+    if (target === null || from === null || from === target || typeof requestAnimationFrame !== 'function' || reduceMotion || isWindowInBackground()) {
       valueRef.current = target;
       setValue(target);
       return;
@@ -27,7 +28,7 @@ export function useAnimatedNumber(target: number | null, step = 0, durationMs = 
     const start = performance.now();
     let shown = from;
     const frame = (now: number) => {
-      const progress = Math.min(1, (now - start) / durationMs);
+      const progress = isWindowInBackground() ? 1 : Math.min(1, (now - start) / durationMs);
       const next = progress < 1 ? from + (target - from) * easeOutCubic(progress) : target;
       valueRef.current = next;
       if (progress >= 1 || !step || Math.round(next / step) !== Math.round(shown / step)) {
