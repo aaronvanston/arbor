@@ -19,6 +19,7 @@ import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { webkit, type Browser, type Frame, type Page } from 'playwright';
 import { installCounters, type CounterSnapshot } from './counters';
+import { helperPids, footprintMb as processFootprint } from './realClock';
 import { firstScreenJourney, type FirstScreen } from './firstScreen';
 import { check, ratchet, type Baseline, type CheckRow, type Counts } from './ratchet';
 import { BuildSources, formatPosition, isMockSource, type SourcePosition } from './sourcemap';
@@ -383,14 +384,7 @@ async function launch(browser: Browser, url: string, settleMs = LAUNCH_MS) {
 
 /** The WebContent processes of Playwright's WebKit, which launchd starts rather than the browser, so found by path. */
 function webContentPids(): Set<number> {
-  const result = spawnSync('ps', ['-axo', 'pid=,command='], { encoding: 'utf8' });
-  const pids = new Set<number>();
-  for (const line of result.stdout.split('\n')) {
-    if (!line.includes('ms-playwright') || !line.includes('WebContent')) continue;
-    const pid = Number.parseInt(line.trim(), 10);
-    if (pid) pids.add(pid);
-  }
-  return pids;
+  return new Set([...helperPids()].filter(([, kind]) => kind === 'WebContent').map(([pid]) => pid));
 }
 
 /** The largest resident size, in MB, among the WebContent processes started since `before`. */
@@ -409,9 +403,8 @@ function rssMb(before: Set<number>): number | null {
  */
 function footprintMb(before: Set<number>): number | null {
   const sizes = [...webContentPids()].filter((pid) => !before.has(pid)).flatMap((pid) => {
-    const match = /Footprint:\s*([\d.]+)\s*(KB|MB|GB)/.exec(spawnSync('footprint', ['-p', String(pid)], { encoding: 'utf8' }).stdout);
-    if (!match?.[1] || !match[2]) return [];
-    return [Number(match[1]) * { KB: 1 / 1024, MB: 1, GB: 1024 }[match[2] as 'KB' | 'MB' | 'GB']];
+    const size = processFootprint(pid);
+    return size === null ? [] : [size];
   });
   return sizes.length ? Math.round(Math.max(...sizes)) : null;
 }
@@ -693,6 +686,8 @@ async function measureSize(browser: Browser, origin: string, size: Size, sources
   }
   process.stdout.write('\n');
 
+  if (size.id === 'real') await unfocusedJourney(browser, url);
+
   console.log(`[${size.id}] (${elapsed()}) ${HIDDEN_MINUTES} minutes closed to the tray on ${HIDDEN_PAGE.page}…`);
   const hidden = await hiddenJourney(browser, url, sources);
 
@@ -711,6 +706,52 @@ async function measureSize(browser: Browser, origin: string, size: Size, sources
   }
   console.log(`[${size.id}] (${elapsed()}) done`);
   return { launch: launchStep, coldJs: cold, idle: { ...idleStep, rssStartMb, rssEndMb }, healthRounds, hidden, reload, pages, timing, firstScreen };
+}
+
+/** A busy proxy behind another app is neither idle nor hidden. Simulate a minute of changes on
+ * each heavy view. Count actual IPC, not the number of effects that decided not to refresh. */
+async function unfocusedJourney(browser: Browser, url: string) {
+  const { page, network, context } = await launch(browser, url);
+  const focus = (front: boolean) => page.evaluate((front) => {
+    document.hasFocus = () => front;
+    window.dispatchEvent(new Event(front ? 'focus' : 'blur'));
+  }, front);
+  const history = ['get_usage_overview', 'get_usage_analysis', 'get_usage_sessions', 'get_machine_sessions', 'get_usage_events', 'get_machine_history'];
+  for (const view of ['home', 'usage', 'sessions', 'machines']) {
+    await focus(true);
+    await openPage(page, { page: view });
+    await quiet(page, network);
+    await advance(page, network, NAVIGATION_MS, STEP_MS);
+    await focus(false);
+    await reset(page);
+    for (let tick = 0; tick < 12; tick++) {
+      await page.evaluate(() => {
+        const emit = (window as Window & { __mockEmit?: (event: string) => void }).__mockEmit;
+        if (!emit) throw new Error('The mock has no __mockEmit');
+        emit('usage-records-updated');
+        emit('t3-threads-updated');
+      });
+      await advance(page, network, 5_000, 5_000);
+    }
+    const { commands } = await snapshot(page);
+    for (const name of history) {
+      if (commands[name]?.calls) pageErrors.push(`${view}: ${name} ran while unfocused`);
+    }
+    for (const name of ['get_live_sessions', 'get_fleet_sources']) {
+      const calls = commands[name]?.calls ?? 0;
+      if (calls !== 1) pageErrors.push(`${view}: ${name} ran ${calls} times during a busy unfocused minute`);
+    }
+    const moving = await page.evaluate(() => document.getAnimations().some((animation) => animation.playState === 'running' && Number(animation.effect?.getTiming().duration) >= 86_400_000));
+    if (moving) pageErrors.push(`${view}: chart still moving while unfocused`);
+    await reset(page);
+    await focus(true);
+    await advance(page, network, 1_000, STEP_MS);
+    const resumed = (await snapshot(page)).commands;
+    const expected = view === 'sessions' ? 'get_usage_sessions' : 'get_usage_overview';
+    if (resumed[expected]?.calls !== 1) pageErrors.push(`${view}: expected one ${expected} on focus, got ${resumed[expected]?.calls ?? 0}`);
+    console.log(`[real] ${view}: busy unfocused minute, ${history.reduce((n, name) => n + (commands[name]?.calls ?? 0), 0)} history reads`);
+  }
+  await context.close();
 }
 
 /**

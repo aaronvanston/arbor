@@ -96,10 +96,11 @@ async function measure(target: { page: string; tab?: string; lens?: string }): P
     const commits = await page.evaluate(() => (window as unknown as { __cpuCommits: number }).__cpuCommits);
     // A spare WebContent process WebKit started ahead of time can exit mid-run; only processes alive throughout count.
     const used = (kind: string) => pids.filter((pid) => kinds.get(pid) === kind && start.has(pid) && end.has(pid)).reduce((sum, pid) => sum + ((end.get(pid) ?? 0) - (start.get(pid) ?? 0)), 0);
-    const contentPid = pids.filter((pid) => kinds.get(pid) === 'WebContent' && end.has(pid)).sort((a, b) => ((end.get(b) ?? 0) - (start.get(b) ?? 0)) - ((end.get(a) ?? 0) - (start.get(a) ?? 0)))[0];
+    const contentPid = pids.filter((pid) => kinds.get(pid) === 'WebContent' && start.has(pid) && end.has(pid)).sort((a, b) => ((end.get(b) ?? 0) - (start.get(b) ?? 0)) - ((end.get(a) ?? 0) - (start.get(a) ?? 0)))[0];
     const webContent = used('WebContent');
     const gpu = used('GPU');
-    return { webContent, gpu, total: webContent + gpu + used('UI'), footprintMb: contentPid ? footprintMb(contentPid) : null, commits };
+    if (!contentPid) throw new Error('No WebKit content process was measured; refusing to report zero CPU.');
+    return { webContent, gpu, total: webContent + gpu + used('UI'), footprintMb: footprintMb(contentPid), commits };
   } finally {
     await browser.close();
   }
@@ -111,7 +112,9 @@ for (const [id, target] of cases) {
   const runs: Run[] = [];
   for (let run = 0; run < RUNS; run += 1) {
     // A WebKit launch now and then never finishes loading the page; such a run is dropped and taken again.
-    const result = await Promise.race([measure(target), new Promise<null>((resolve) => setTimeout(() => resolve(null), (SECONDS + 60) * 1_000))]);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>((resolve) => { timer = setTimeout(() => resolve(null), (SECONDS + 60) * 1_000); });
+    const result = await Promise.race([measure(target), timeout]).finally(() => clearTimeout(timer));
     if (!result) {
       console.log(`  ${id} #${run + 1}: timed out, again`);
       run -= 1;
@@ -120,15 +123,16 @@ for (const [id, target] of cases) {
     runs.push(result);
     console.log(`  ${id} #${run + 1}: WebContent ${pct(result.webContent)}, GPU ${pct(result.gpu)}, all ${pct(result.total)}, footprint ${result.footprintMb ?? '?'} MB, ${result.commits} commits`);
   }
+  const footprints = runs.flatMap((r) => r.footprintMb === null ? [] : [r.footprintMb]);
   const summary = {
     webContentPct: Number(pct(median(runs.map((r) => r.webContent))).slice(0, -1)),
     gpuPct: Number(pct(median(runs.map((r) => r.gpu))).slice(0, -1)),
     totalPct: Number(pct(median(runs.map((r) => r.total))).slice(0, -1)),
-    footprintMb: median(runs.map((r) => r.footprintMb ?? 0)),
+    footprintMb: footprints.length ? median(footprints) : null,
     commitsPerMinute: Math.round(median(runs.map((r) => r.commits)) * (60 / SECONDS)),
   };
   results[id] = summary;
-  console.log(`${id}: median CPU ${summary.totalPct}% (WebContent ${summary.webContentPct}%, GPU ${summary.gpuPct}%), footprint ${summary.footprintMb} MB, ${summary.commitsPerMinute} commits/min`);
+  console.log(`${id}: median CPU ${summary.totalPct}% (WebContent ${summary.webContentPct}%, GPU ${summary.gpuPct}%), footprint ${summary.footprintMb ?? '?'} MB, ${summary.commitsPerMinute} commits/min`);
 }
 console.log(JSON.stringify(results));
 server.stop(true);

@@ -109,7 +109,7 @@ async function counts(page: Page): Promise<Omit<Checkpoint, 'hour' | 'footprintM
 
 /** The least footprint over a few real seconds: one sample lands wherever WebKit's last collection happened to be. */
 async function settledFootprint(page: Page, pid: number | undefined) {
-  if (!pid) return null;
+  if (!pid || process.platform !== 'darwin') return null;
   const samples: number[] = [];
   for (let sample = 0; sample < 4; sample += 1) {
     await page.waitForTimeout(750);
