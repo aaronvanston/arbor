@@ -61,6 +61,8 @@ const ANALYTICS_MAX_TIME: Duration = Duration::from_secs(2 * 60);
 const READ_RATE: u64 = 100_000_000;
 const GENTLE_READ_RATE: u64 = 30_000_000;
 const LIST_TIMEOUT: Duration = Duration::from_secs(120);
+/// Include machines waiting to hand off a completed listing in the limit.
+const LISTINGS_AT_ONCE: usize = 3;
 /// A machine that failed this many times in a row waits longest between tries: a pass's interval doubled each time
 /// after the first, up to this.
 const RETRY_AT_MOST: Duration = Duration::from_secs(60 * 60);
@@ -462,14 +464,20 @@ fn count(db: &Connection, sql: &str) -> Result<u64, String> {
 }
 
 fn totals(db: &Connection) -> Result<Totals, String> {
+    let (stored_bytes, raw_bytes) = db
+        .query_row("SELECT COALESCE(SUM(zlen), 0), COALESCE(SUM(len), 0) FROM chunks", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|error| error.to_string())?;
+    let (growing, pending_bytes) = db
+        .query_row("SELECT COUNT(*), COALESCE(SUM(tail_len), 0) FROM versions WHERE state = 'growing'", [], |row| Ok((row.get(0)?, row.get(1)?)))
+        .map_err(|error| error.to_string())?;
     Ok(Totals {
         sessions: count(db, "SELECT COUNT(*) FROM sessions WHERE agent != 'side'")?,
         versions: count(db, "SELECT COUNT(*) FROM versions")?,
         files: count(db, "SELECT COUNT(*) FROM files WHERE version_id IS NOT NULL")?,
-        stored_bytes: count(db, "SELECT SUM(zlen) FROM chunks")?,
-        raw_bytes: count(db, "SELECT SUM(len) FROM chunks")?,
-        growing: count(db, "SELECT COUNT(*) FROM versions WHERE state = 'growing'")?,
-        pending_bytes: count(db, "SELECT SUM(tail_len) FROM versions WHERE state = 'growing'")?,
+        stored_bytes,
+        raw_bytes,
+        growing,
+        pending_bytes,
     })
 }
 
@@ -1091,14 +1099,47 @@ enum Local {
     Waiting(String),
 }
 
-/// What a pass has to work through: this Mac's listing, each other machine's (or why it
-/// couldn't be listed) as each comes in, and the old backups still being taken in.
+/// A normal pass discovers everything. Short retries only revisit unfinished work; a machine
+/// or backup can add new versions, so either also asks the two readers to check their cursors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PassPlan {
+    /// None for a full discovery, including this Mac; otherwise just these machines.
+    fleet: Option<Vec<String>>,
+    imports: bool,
+    counting: bool,
+    analytics: bool,
+}
+
+impl PassPlan {
+    fn discovery() -> Self {
+        Self { fleet: None, imports: true, counting: true, analytics: true }
+    }
+
+    fn after(report: &PassReport) -> Option<Self> {
+        if report.budget_spent {
+            // The local share ended before the other sources had a turn.
+            return Some(Self::discovery());
+        }
+        let sources = !report.fleet_left.is_empty() || report.imports_left;
+        (sources || report.counting_left || report.analytics_left).then(|| Self {
+            fleet: Some(report.fleet_left.clone()),
+            imports: report.imports_left,
+            counting: sources || report.counting_left,
+            analytics: sources || report.analytics_left,
+        })
+    }
+
+    fn lists_homes(&self) -> bool {
+        self.fleet.as_ref().is_none_or(|machines| !machines.is_empty())
+    }
+}
+
 struct PassInput {
+    app: tauri::AppHandle,
     machine: String,
-    listing: Local,
-    fleet: tokio::sync::mpsc::UnboundedReceiver<(Machine, Result<lister::Listing, String>)>,
-    imported: Vec<(imports::PendingImport, Result<lister::Listing, String>)>,
-    /// Where the other machines' fetches run from the pass's thread.
+    listing: Option<Local>,
+    plan: PassPlan,
+    /// Where other machines' fetches and the imports' listings run from the pass's thread.
     runtime: tokio::runtime::Handle,
 }
 
@@ -1129,12 +1170,12 @@ fn note_run(db: &Connection, machine: &str, started: i64, result: &Result<PassRe
 /// listings come in, so a slow machine is kept last rather than holding up the rest. A machine that couldn't be listed
 /// or stopped answering is noted in its own run and doesn't make the archive look like it's failing. Returns whether
 /// one has more to keep, and how each went.
-fn fleet_pass(db: &Connection, places: &Places, fleet: impl IntoIterator<Item = (Machine, Result<lister::Listing, String>)>, options: &PassOptions, filter: &dyn Fn(&str) -> SessionFilter, runtime: &tokio::runtime::Handle, stop: &dyn Fn() -> bool) -> (bool, Vec<(String, Option<String>)>) {
-    let mut left = false;
+fn fleet_pass(db: &Connection, places: &Places, fleet: impl IntoIterator<Item = (Machine, Result<lister::Listing, String>)>, options: &PassOptions, filter: &dyn Fn(&str) -> SessionFilter, runtime: &tokio::runtime::Handle, stop: &dyn Fn() -> bool) -> (Vec<String>, Vec<(String, Option<String>)>) {
+    let mut left = Vec::new();
     let mut tried = Vec::new();
     for (machine, listed) in fleet {
         if stop() {
-            return (true, tried);
+            return (left, tried);
         }
         let started = index::now_ms();
         let result = listed.and_then(|listing| {
@@ -1152,8 +1193,10 @@ fn fleet_pass(db: &Connection, places: &Places, fleet: impl IntoIterator<Item = 
             };
             ingest::run_pass_from(db, places, &listing, &machine_options, &mut files, stop)
         });
-        // A machine that stopped answering is tried again at the next pass, not straight away.
-        left |= result.as_ref().is_ok_and(|report| !report.complete && !report.lost);
+        // A file changing during a read or a machine going away waits for the next discovery.
+        if result.as_ref().is_ok_and(|report| report.budget_spent) {
+            left.push(machine.name().to_string());
+        }
         tried.push((machine.name().to_string(), failure_of(&result)));
         note_run(db, machine.name(), started, &result);
     }
@@ -1163,7 +1206,7 @@ fn fleet_pass(db: &Connection, places: &Places, fleet: impl IntoIterator<Item = 
 /// Runs the pass on a thread of its own at utility priority, so it gives way to everything
 /// the user is doing.
 fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<PassReport>, String> {
-    let PassInput { machine, listing, mut fleet, imported, runtime } = input;
+    let PassInput { app, machine, listing, plan, runtime } = input;
     #[cfg(target_os = "macos")]
     unsafe {
         libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0);
@@ -1186,7 +1229,7 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
     journal::flush(&db, &places.store)?;
     // A project the user chose to keep or leave out is found by its sessions' ids in usage.db. If
     // that can't be read, every session follows its machine: kept rather than lost.
-    let sessions = if settings.projects.is_empty() { Vec::new() } else { project_sessions().unwrap_or_default() };
+    let sessions = if !plan.lists_homes() || settings.projects.is_empty() { Vec::new() } else { project_sessions().unwrap_or_default() };
     let filter = |name: &str| settings.session_filter(name, name == machine, &sessions);
     let options = PassOptions {
         machine: machine.clone(),
@@ -1202,7 +1245,7 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
     // This Mac's homes failing to list, or waiting to be tried again, is this Mac's trouble, which the archive still
     // says, but the other machines, backups and counting go on.
     let mut result = match listing {
-        Local::Listed(listing) => {
+        Some(Local::Listed(listing)) => {
             let mut result = ingest::run_pass(&db, &places, &listing, &options, &|| token.is_cancelled());
             note_run(&db, &machine, started, &result);
             let failure = failure_of(&result);
@@ -1211,45 +1254,62 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
             }
             result
         }
-        Local::Failed(error) => {
+        Some(Local::Failed(error)) => {
             note_run(&db, &machine, started, &Err(error.clone()));
             Ok(PassReport { complete: true, first_failure: Some(error.clone()), machines: vec![(machine.clone(), Some(error))], ..PassReport::default() })
         }
-        Local::Waiting(error) => Ok(PassReport { complete: true, first_failure: Some(error), ..PassReport::default() }),
+        Some(Local::Waiting(error)) => Ok(PassReport { complete: true, first_failure: Some(error), ..PassReport::default() }),
+        None => Ok(PassReport { complete: true, ..PassReport::default() }),
     };
-    // The other machines, backups and counting wait until everything listed here is kept, so a
-    // catch-up pass goes to this Mac's homes first.
-    if let Some(report) = result.as_mut().ok().filter(|report| report.complete) {
-        let listings = std::iter::from_fn(|| fleet.blocking_recv());
-        let (fleet_left, tried) = fleet_pass(&db, &places, listings, &options, &filter, &runtime, &|| token.is_cancelled());
-        report.fleet_left = fleet_left;
-        report.machines.extend(tried);
-        // Old backups are taken in whole: their sessions aren't in usage.db to be told apart.
-        let import_options = PassOptions { max_bytes: IMPORT_MAX_BYTES, max_time: IMPORT_MAX_TIME, sessions: SessionFilter::everything(), ..options };
-        match imports::run(&db, &places, &imported, &import_options, &|| token.is_cancelled()) {
-            Ok(left) => report.imports_left = left,
-            Err(error) => {
-                report.first_failure.get_or_insert(error);
+    // Don't launch remote scripts or list backups for a pass that won't reach them. A file
+    // changing while read keeps this Mac's run incomplete for trimming, but mustn't starve others.
+    if let Some(report) = result.as_mut().ok().filter(|report| !report.budget_spent && !token.is_cancelled()) {
+        if plan.lists_homes() && settings.keeps_any() {
+            let mut fleet = other_machines_listed(&app, &settings, plan.fleet.as_deref(), &runtime);
+            let listings = std::iter::from_fn(|| fleet.blocking_recv());
+            let (fleet_left, tried) = fleet_pass(&db, &places, listings, &options, &filter, &runtime, &|| token.is_cancelled());
+            report.fleet_left = fleet_left;
+            report.machines.extend(tried);
+        }
+        if plan.imports {
+            // Old backups are taken in whole: their sessions aren't in usage.db to be told apart.
+            let import_options = PassOptions { max_bytes: IMPORT_MAX_BYTES, max_time: IMPORT_MAX_TIME, sessions: SessionFilter::everything(), ..options };
+            let imported = imports::pending(&db).and_then(|pending| {
+                let here = pending.into_iter().filter(|import| Path::new(&import.path).is_dir()).collect();
+                let list = |import: &imports::PendingImport| runtime.block_on(list_import(&machine, import.roots.clone()));
+                imports::run(&db, &places, here, list, &import_options, &|| token.is_cancelled())
+            });
+            match imported {
+                Ok(left) => report.imports_left = left,
+                Err(error) => {
+                    report.first_failure.get_or_insert(error);
+                }
             }
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
-        let count_options = tokens::CountOptions { bytes_per_second: options.bytes_per_second, max_bytes: COUNT_MAX_BYTES, max_time: COUNT_MAX_TIME, now };
-        // A version that couldn't be counted is tried again later; it doesn't make the archive
-        // itself look like it's failing.
-        let counted = tokens::count_pass(&db, &places, &count_options, &|| token.is_cancelled());
-        let failure = match &counted {
-            Ok(count) => count.first_failure.clone(),
-            Err(error) => Some(error.clone()),
-        };
-        let _ = tokens::note_failure(&db, failure.as_deref());
-        report.counting_left = counted.is_ok_and(|count| !count.complete);
+        if plan.counting {
+            let _work = crate::usage::work::Job::Archive.start();
+            let count_options = tokens::CountOptions { bytes_per_second: options.bytes_per_second, max_bytes: COUNT_MAX_BYTES, max_time: COUNT_MAX_TIME, now };
+            // A version that couldn't be counted is tried again later; it doesn't make the archive
+            // itself look like it's failing.
+            let counted = tokens::count_pass(&db, &places, &count_options, &|| token.is_cancelled());
+            let failure = match &counted {
+                Ok(count) => count.first_failure.clone(),
+                Err(error) => Some(error.clone()),
+            };
+            let _ = tokens::note_failure(&db, failure.as_deref());
+            report.counting_left = counted.is_ok_and(|count| !count.complete);
+        }
         // The tables come last and from the store alone, so they never hold the archive up. Without the engine
         // there's nothing to make them with: turning analytics on fetches it.
         let tables = places.store.root().join(analytics::FOLDER);
-        if let Err(error) = analytics::reset_if_asked(&db, &tables) {
-            report.first_failure.get_or_insert(error);
+        if plan.analytics {
+            if let Err(error) = analytics::reset_if_asked(&db, &tables) {
+                report.first_failure.get_or_insert(error);
+            }
         }
-        if let Some(engine) = Some(()).filter(|()| settings.analytics).and_then(|()| analytics::engine()) {
+        if let Some(engine) = Some(()).filter(|()| plan.analytics && settings.analytics).and_then(|()| analytics::engine()) {
+            let _work = crate::usage::work::Job::Archive.start();
             let extract_options = analytics::ExtractOptions {
                 detail: settings.analytics_detail.detail(),
                 bytes_per_second: options.bytes_per_second,
@@ -1296,60 +1356,50 @@ fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<
     let flushed = journal::flush(&db, &places.store);
     {
         let _writes = index::lock_writes();
-        let _ = db.execute("DELETE FROM runs WHERE started_at < ?1", [index::now_ms() - RUNS_KEPT_MS]);
+        if plan.fleet.is_none() {
+            let _ = db.execute("DELETE FROM runs WHERE started_at < ?1", [index::now_ms() - RUNS_KEPT_MS]);
+        }
         let _ = db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
     }
     flushed?;
     result.map(Some)
 }
 
-async fn run_once(app: &tauri::AppHandle, token: &CancellationToken) -> Result<Option<PassReport>, String> {
-    let machine = {
+async fn run_once(app: &tauri::AppHandle, token: &CancellationToken, plan: PassPlan) -> Result<Option<PassReport>, String> {
+    let ready = {
         let app = app.clone();
-        blocking(move || this_machine(&app, &open_index(&index_dir()?)?)).await?
+        blocking(move || {
+            let db = open_index(&index_dir()?)?;
+            let settings = settings(&db)?;
+            if settings.root.is_none() || settings.paused || index::get_meta(&db, "archiveId")?.is_none() {
+                return Ok(None);
+            }
+            this_machine(&app, &db).map(Some)
+        }).await?
     };
-    let ready = blocking(|| {
-        let db = open_index(&index_dir()?)?;
-        let settings = settings(&db)?;
-        Ok((settings.root.is_some() && !settings.paused && index::get_meta(&db, "archiveId")?.is_some()).then_some(settings))
-    })
-    .await?;
-    let Some(settings) = ready else {
+    let Some(machine) = ready else {
         return Ok(None);
     };
-    let this_mac = agent_homes::this_mac_name(&app.state::<MachineHealthState>().lock());
-    // Until Arbor has looked for this Mac's homes, a pass would miss the ones it's about to find.
-    if !agent_homes::looked_at(&this_mac) {
-        return Ok(None);
-    }
-    let now = index::now_ms();
-    let (waiting_here, waiting): (Option<String>, HashSet<String>) = {
-        let runtime = app.state::<ArchiveState>();
-        let runtime = runtime.runtime();
-        let here = runtime.waiting(&machine, now).map(|retry| retry.error.clone());
-        let others = runtime.retries.keys().filter(|name| runtime.waiting(name, now).is_some()).cloned().collect();
-        (here, others)
+    let listing = if plan.fleet.is_none() {
+        let this_mac = agent_homes::this_mac_name(&app.state::<MachineHealthState>().lock());
+        // Until Arbor has looked for this Mac's homes, a pass would miss the ones it's about to find.
+        if !agent_homes::looked_at(&this_mac) {
+            return Ok(None);
+        }
+        let waiting = app.state::<ArchiveState>().runtime().waiting(&machine, index::now_ms()).map(|retry| retry.error.clone());
+        Some(match waiting {
+            Some(error) => Local::Waiting(error),
+            None => match list_with(&machine, &lister::list_script(&this_mac)).await {
+                Ok(listing) => Local::Listed(listing),
+                Err(error) => Local::Failed(error.replacen("Couldn't list the agent homes", "Couldn't list this Mac's agent homes", 1)),
+            },
+        })
+    } else {
+        None
     };
-    // The other machines are listed all at once, each handed to the pass as it comes in, while this Mac is listed and
-    // kept; one that failed lately waits out its retry.
-    let fleet = if settings.keeps_any() { other_machines_listed(app, &settings, &waiting) } else { tokio::sync::mpsc::unbounded_channel().1 };
-    let listing = match waiting_here {
-        Some(error) => Local::Waiting(error),
-        None => match list_with(&machine, &lister::list_script(&this_mac)).await {
-            Ok(listing) => Local::Listed(listing),
-            Err(error) => Local::Failed(error.replacen("Couldn't list the agent homes", "Couldn't list this Mac's agent homes", 1)),
-        },
-    };
-    // A backup whose drive is unplugged waits for it.
-    let pending = blocking(|| imports::pending(&open_index(&index_dir()?)?)).await?;
-    let mut imported = Vec::new();
-    for import in pending.into_iter().filter(|import| Path::new(&import.path).is_dir()) {
-        let listed = list_import(&machine, import.roots.clone()).await;
-        imported.push((import, listed));
-    }
     let (sender, receiver) = tokio::sync::oneshot::channel();
     let token = token.clone();
-    let input = PassInput { machine, listing, fleet, imported, runtime: tokio::runtime::Handle::current() };
+    let input = PassInput { app: app.clone(), machine, listing, plan, runtime: tokio::runtime::Handle::current() };
     std::thread::Builder::new()
         .name("arbor-session-archive".into())
         .spawn(move || {
@@ -1359,9 +1409,16 @@ async fn run_once(app: &tauri::AppHandle, token: &CancellationToken) -> Result<O
     receiver.await.map_err(|_| "The archive pass stopped unexpectedly".to_string())?
 }
 
-/// The machines on the Machines page other than this Mac that are kept and aren't waiting out a retry, each listed
-/// with the same script as this Mac, all at once, and sent on as each listing comes in.
-fn other_machines_listed(app: &tauri::AppHandle, settings: &Settings, waiting: &HashSet<String>) -> tokio::sync::mpsc::UnboundedReceiver<(Machine, Result<lister::Listing, String>)> {
+/// List only eligible machines, a few at a time. A full queue stops new listings, so a fast
+/// fleet and a slow store can't put the directory trees of every machine in memory at once.
+fn other_machines_listed(app: &tauri::AppHandle, settings: &Settings, only: Option<&[String]>, runtime: &tokio::runtime::Handle) -> tokio::sync::mpsc::Receiver<(Machine, Result<lister::Listing, String>)> {
+    use futures_util::stream::{self, StreamExt};
+    let now = index::now_ms();
+    let waiting: HashSet<String> = {
+        let state = app.state::<ArchiveState>();
+        let pass = state.runtime();
+        pass.retries.keys().filter(|name| pass.waiting(name, now).is_some()).cloned().collect()
+    };
     let machines: Vec<Machine> = {
         let state = app.state::<MachineHealthState>();
         let inner = state.lock();
@@ -1369,19 +1426,22 @@ fn other_machines_listed(app: &tauri::AppHandle, settings: &Settings, waiting: &
             .series
             .values()
             .filter(|series| !series.local && shell::runs_scripts(series) && settings.lists(&series.host.machine))
+            .filter(|series| only.is_none_or(|names| names.contains(&series.host.machine)))
             .filter(|series| agent_homes::looked_at(&series.host.machine) && !waiting.contains(&series.host.machine))
             .map(Machine::listed)
             .collect()
     };
-    let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
-    for machine in machines {
+    let (sender, receiver) = tokio::sync::mpsc::channel(1);
+    runtime.spawn(stream::iter(machines).for_each_concurrent(LISTINGS_AT_ONCE, move |machine| {
         let sender = sender.clone();
-        tauri::async_runtime::spawn(async move {
+        async move {
+            if sender.is_closed() {
+                return;
+            }
             let listing = list_on(&machine, &lister::list_script(machine.name())).await;
-            // A pass that stopped early has let go of its end; the listing goes unused.
-            let _ = sender.send((machine, listing));
-        });
-    }
+            let _ = sender.send((machine, listing)).await;
+        }
+    }));
     receiver
 }
 
@@ -1530,31 +1590,43 @@ async fn apply_trim(app: &tauri::AppHandle) {
     }
 }
 
-/// Keeps the archive current: a pass a minute after the app starts, then every five minutes,
-/// sooner while catching up, and whenever the page asks.
-pub(crate) async fn run_loop(app: tauri::AppHandle, token: CancellationToken) {
-    let mut delay = FIRST_PASS_AFTER;
-    loop {
-        {
-            let state = app.state::<ArchiveState>();
-            state.runtime().next_pass_at = Some(index::now_ms() + delay.as_millis() as i64);
-            tokio::select! {
-                () = token.cancelled() => break,
-                () = tokio::time::sleep(delay) => {}
-                () = state.wake.notified() => {}
-            }
-            state.runtime().running = true;
-        }
-        let outcome = run_once(&app, &token).await;
-        let state = app.state::<ArchiveState>();
-        let catch_up = record_outcome(&mut state.runtime(), outcome, index::now_ms());
-        apply_trim(&app).await;
-        delay = if catch_up && !token.is_cancelled() { CATCH_UP_AFTER } else { PASS_EVERY };
+/// A user request always reconciles all sources. Continuing the readers between discoveries
+/// must not postpone discovery, or turn five-second catch-ups into five-second home scans.
+fn next_pass(pending: Option<PassPlan>, until_discovery: Duration) -> (PassPlan, Duration) {
+    match pending {
+        Some(plan) if CATCH_UP_AFTER < until_discovery => (plan, CATCH_UP_AFTER),
+        _ => (PassPlan::discovery(), until_discovery),
     }
 }
 
-/// Notes how a pass went, and whether the next should come straight away to carry on.
-fn record_outcome(runtime: &mut Runtime, outcome: Result<Option<PassReport>, String>, now: i64) -> bool {
+pub(crate) async fn run_loop(app: tauri::AppHandle, token: CancellationToken) {
+    let mut discovery_at = tokio::time::Instant::now() + FIRST_PASS_AFTER;
+    let mut pending = None;
+    loop {
+        let (mut plan, delay) = next_pass(pending, discovery_at.saturating_duration_since(tokio::time::Instant::now()));
+        let state = app.state::<ArchiveState>();
+        state.runtime().next_pass_at = Some(index::now_ms() + delay.as_millis() as i64);
+        tokio::select! {
+            () = token.cancelled() => break,
+            () = tokio::time::sleep(delay) => {}
+            () = state.wake.notified() => plan = PassPlan::discovery(),
+        }
+        state.runtime().running = true;
+        let discovery = plan.fleet.is_none();
+        let trim = plan.lists_homes();
+        let outcome = run_once(&app, &token, plan).await;
+        pending = record_outcome(&mut state.runtime(), outcome, index::now_ms(), discovery);
+        if trim {
+            apply_trim(&app).await;
+        }
+        if discovery {
+            discovery_at = tokio::time::Instant::now() + PASS_EVERY;
+        }
+    }
+}
+
+/// Notes how a pass went, and any work that can continue before the next discovery.
+fn record_outcome(runtime: &mut Runtime, outcome: Result<Option<PassReport>, String>, now: i64, discovery: bool) -> Option<PassPlan> {
     runtime.running = false;
     let catch_up = match outcome {
         Ok(Some(report)) => {
@@ -1566,18 +1638,25 @@ fn record_outcome(runtime: &mut Runtime, outcome: Result<Option<PassReport>, Str
                 let failures = runtime.retries.get(machine).map_or(0, |retry| retry.failures) + 1;
                 runtime.retries.insert(machine.clone(), Retry { failures, at: now + retry_after(failures), error: error.clone() });
             }
-            runtime.last_pass_at = Some(now);
-            runtime.last_complete = report.complete;
-            runtime.last_error = report.first_failure;
-            !report.complete || report.counting_left || report.analytics_left || report.imports_left || report.fleet_left
+            let next = PassPlan::after(&report);
+            // A reader or another machine finishing says nothing about this Mac's homes, in
+            // particular whether a failed listing has recovered or an incomplete run is safe.
+            if discovery {
+                runtime.last_pass_at = Some(now);
+                runtime.last_complete = report.complete;
+            }
+            if discovery || report.first_failure.is_some() {
+                runtime.last_error = report.first_failure;
+            }
+            next
         }
         Ok(None) => {
             runtime.last_error = None;
-            false
+            None
         }
         Err(error) => {
             runtime.last_error = Some(error);
-            false
+            None
         }
     };
     // The first failure in a row starts the clock; a pass without one stops it.
@@ -1761,7 +1840,7 @@ mod tests {
         // Both "machines" are this Mac's shell reading temp files; one couldn't be listed.
         let fleet = vec![(Machine::this_mac("air"), Err("ssh: connect to host air port 22: Operation timed out".to_string())), (Machine::this_mac("cedar"), Ok(listing))];
         let (left, tried) = fleet_pass(&fixture.db, &fixture.places, fleet, &options, &|_| SessionFilter::everything(), runtime.handle(), &|| false);
-        assert!(!left, "nothing left to keep");
+        assert!(left.is_empty(), "nothing left to keep");
         assert_eq!(tried, [("air".to_string(), Some("ssh: connect to host air port 22: Operation timed out".to_string())), ("cedar".to_string(), None)]);
         journal::flush(&fixture.db, &fixture.places.store).unwrap();
 
@@ -1795,18 +1874,18 @@ mod tests {
             Ok(Some(PassReport { complete: true, machines: machines.into_iter().map(|(name, failure)| (name.to_string(), failure)).collect(), ..PassReport::default() }))
         };
         // ci-01 times out while cedar-02 is kept: the pass isn't failing, and ci-01 is tried at the next pass.
-        assert!(!record_outcome(&mut runtime, pass(vec![("ci-01", timed_out()), ("cedar-02", None)]), 0));
+        assert!(record_outcome(&mut runtime, pass(vec![("ci-01", timed_out()), ("cedar-02", None)]), 0, true).is_none());
         assert_eq!((runtime.last_error.as_deref(), runtime.failing_since), (None, None));
         assert!(runtime.waiting("ci-01", 5 * MINUTE).is_none());
         // A second failure in a row waits a pass more, a third twice that.
-        record_outcome(&mut runtime, pass(vec![("ci-01", timed_out())]), 5 * MINUTE);
+        let _ = record_outcome(&mut runtime, pass(vec![("ci-01", timed_out())]), 5 * MINUTE, true);
         assert!(runtime.waiting("ci-01", 10 * MINUTE - 2 * MINUTE).is_some());
         assert!(runtime.waiting("ci-01", 10 * MINUTE).is_none());
-        record_outcome(&mut runtime, pass(vec![("ci-01", timed_out())]), 10 * MINUTE);
+        let _ = record_outcome(&mut runtime, pass(vec![("ci-01", timed_out())]), 10 * MINUTE, true);
         assert_eq!(runtime.waiting("ci-01", 15 * MINUTE).map(|retry| (retry.failures, retry.at)), Some((3, 20 * MINUTE)));
         assert!(runtime.waiting("cedar-02", 15 * MINUTE).is_none());
         // Once it's kept again, it's let go.
-        record_outcome(&mut runtime, pass(vec![("ci-01", None)]), 20 * MINUTE);
+        let _ = record_outcome(&mut runtime, pass(vec![("ci-01", None)]), 20 * MINUTE, true);
         assert!(runtime.retries.is_empty());
     }
 
@@ -1815,39 +1894,78 @@ mod tests {
         let mut runtime = Runtime::default();
         let error = "Couldn't list this Mac's agent homes: Timed out after 120s".to_string();
         let failed = Ok(Some(PassReport { complete: true, first_failure: Some(error.clone()), machines: vec![("mini".into(), Some(error.clone()))], ..PassReport::default() }));
-        assert!(!record_outcome(&mut runtime, failed, 1_000), "the next pass comes at its usual time");
+        assert!(record_outcome(&mut runtime, failed, 1_000, true).is_none(), "the next pass comes at its usual time");
         assert_eq!((runtime.last_error.as_deref(), runtime.failing_since), (Some(error.as_str()), Some(1_000)));
         assert_eq!(runtime.retries.get("mini").map(|retry| retry.error.as_str()), Some(error.as_str()));
         // Waiting out its retry, the pass still says why.
         let waiting = Ok(Some(PassReport { complete: true, first_failure: Some(error.clone()), ..PassReport::default() }));
-        record_outcome(&mut runtime, waiting, 2_000);
+        let _ = record_outcome(&mut runtime, waiting, 2_000, true);
         assert_eq!((runtime.last_error.as_deref(), runtime.failing_since), (Some(error.as_str()), Some(1_000)));
         assert_eq!(runtime.retries.get("mini").map(|retry| retry.failures), Some(1), "a pass that didn't try isn't another failure");
+    }
+
+    #[test]
+    fn a_short_retry_only_runs_unfinished_work_and_never_defers_discovery() {
+        let complete = PassReport { complete: true, ..PassReport::default() };
+        let counting = PassReport { counting_left: true, ..complete.clone() };
+        let next = PassPlan::after(&counting).unwrap();
+        assert!(!next.lists_homes() && !next.imports && !next.analytics && next.counting);
+        let analytics = PassReport { analytics_left: true, ..complete.clone() };
+        let next = PassPlan::after(&analytics).unwrap();
+        assert!(!next.lists_homes() && !next.imports && !next.counting && next.analytics);
+        let (retry, delay) = next_pass(Some(next), PASS_EVERY);
+        assert_eq!(delay, CATCH_UP_AFTER);
+        assert!(!retry.lists_homes());
+        let left = Duration::from_secs(2);
+        assert_eq!(next_pass(Some(retry), left), (PassPlan::discovery(), left));
+        assert_eq!(next_pass(None, left), (PassPlan::discovery(), left));
+
+        let import = PassReport { imports_left: true, ..complete.clone() };
+        let next = PassPlan::after(&import).unwrap();
+        assert!(next.imports && !next.lists_homes() && next.counting && next.analytics);
+        let fleet = PassReport { fleet_left: vec!["cedar".into()], ..complete };
+        let next = PassPlan::after(&fleet).unwrap();
+        assert!(next.lists_homes() && !next.imports && next.counting && next.analytics);
+        assert_eq!(next.fleet, Some(vec!["cedar".into()]));
+        let spent = PassReport { budget_spent: true, ..PassReport::default() };
+        assert_eq!(PassPlan::after(&spent), Some(PassPlan::discovery()));
+        assert!(PassPlan::after(&PassReport { complete: false, ..PassReport::default() }).is_none(), "a file changing mid-read waits");
+    }
+
+    #[test]
+    fn a_derived_retry_cannot_vouch_for_a_missing_or_incomplete_home() {
+        let mut runtime = Runtime::default();
+        let local = PassReport { complete: false, first_failure: Some("x".into()), counting_left: true, ..PassReport::default() };
+        assert!(record_outcome(&mut runtime, Ok(Some(local)), 1_000, true).is_some());
+        let done = PassReport { complete: true, ..PassReport::default() };
+        assert!(record_outcome(&mut runtime, Ok(Some(done)), 2_000, false).is_none());
+        assert_eq!((runtime.last_pass_at, runtime.last_complete), (Some(1_000), false));
+        assert_eq!((runtime.last_error.as_deref(), runtime.failing_since), (Some("x"), Some(1_000)));
     }
 
     #[test]
     fn failing_is_timed_from_the_first_failure_in_a_row() {
         let mut runtime = Runtime::default();
         let finished = |complete| Ok(Some(PassReport { complete, ..PassReport::default() }));
-        assert!(!record_outcome(&mut runtime, finished(true), 1_000));
+        assert!(record_outcome(&mut runtime, finished(true), 1_000, true).is_none());
         assert_eq!((runtime.last_pass_at, runtime.failing_since), (Some(1_000), None));
-        assert!(!record_outcome(&mut runtime, Err("The archive's drive isn't connected".into()), 2_000));
-        assert!(!record_outcome(&mut runtime, Err("The archive's drive isn't connected".into()), 3_000));
+        assert!(record_outcome(&mut runtime, Err("The archive's drive isn't connected".into()), 2_000, true).is_none());
+        assert!(record_outcome(&mut runtime, Err("The archive's drive isn't connected".into()), 3_000, true).is_none());
         assert_eq!((runtime.last_pass_at, runtime.failing_since), (Some(1_000), Some(2_000)));
         // A pass that kept going but couldn't read a file is still failing.
-        let partial = Ok(Some(PassReport { complete: false, first_failure: Some("x".into()), ..PassReport::default() }));
-        assert!(record_outcome(&mut runtime, partial, 4_000));
+        let partial = Ok(Some(PassReport { complete: false, budget_spent: true, first_failure: Some("x".into()), ..PassReport::default() }));
+        assert!(record_outcome(&mut runtime, partial, 4_000, true).is_some());
         assert_eq!(runtime.failing_since, Some(2_000));
-        assert!(!record_outcome(&mut runtime, finished(true), 5_000));
+        assert!(record_outcome(&mut runtime, finished(true), 5_000, true).is_none());
         assert_eq!((runtime.last_error.as_deref(), runtime.failing_since), (None, None));
         // Tokens still to count bring the next pass forward, without looking like trouble.
-        assert!(record_outcome(&mut runtime, Ok(Some(PassReport { complete: true, counting_left: true, ..PassReport::default() })), 5_500));
+        assert!(record_outcome(&mut runtime, Ok(Some(PassReport { complete: true, counting_left: true, ..PassReport::default() })), 5_500, true).is_some());
         assert_eq!((runtime.last_complete, runtime.failing_since), (true, None));
         // So do transcripts still to read into the analytics tables.
-        assert!(record_outcome(&mut runtime, Ok(Some(PassReport { complete: true, analytics_left: true, ..PassReport::default() })), 5_600));
+        assert!(record_outcome(&mut runtime, Ok(Some(PassReport { complete: true, analytics_left: true, ..PassReport::default() })), 5_600, true).is_some());
         // Paused or not set up: nothing's failing.
-        record_outcome(&mut runtime, Err("x".into()), 6_000);
-        record_outcome(&mut runtime, Ok(None), 7_000);
+        let _ = record_outcome(&mut runtime, Err("x".into()), 6_000, true);
+        let _ = record_outcome(&mut runtime, Ok(None), 7_000, true);
         assert_eq!(runtime.failing_since, None);
     }
 }

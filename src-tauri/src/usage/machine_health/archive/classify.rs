@@ -34,9 +34,18 @@ pub(crate) trait Blobs {
 /// A file's bytes, read by position.
 pub(crate) trait Source {
     fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String>;
+    /// Can we verify the same snapshot before and after a first read? A file fetched over
+    /// several remote calls can't promise that, so it still needs a second whole hash.
+    fn unchanged(&self, _seen: Seen) -> bool {
+        false
+    }
 }
 
 impl Source for &[u8] {
+    fn unchanged(&self, seen: Seen) -> bool {
+        self.len() as u64 == seen.size
+    }
+
     fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         let start = usize::try_from(off).map_err(|_| CHANGED.to_string())?;
         let bytes = start.checked_add(buf.len()).and_then(|end| self.get(start..end)).ok_or_else(|| CHANGED.to_string())?;
@@ -105,7 +114,6 @@ pub(crate) enum Outcome {
 pub(crate) struct Observed {
     pub(crate) outcome: Outcome,
     pub(crate) version_id: i64,
-    pub(crate) bytes_read: u64,
     /// Bytes of chunks the store didn't have.
     pub(crate) bytes_new: u64,
 }
@@ -267,7 +275,7 @@ pub(crate) fn observe(cx: &Cx<'_>, target: &Target<'_>, seen: Seen, source: &mut
     let file = load_file(cx.db, target.file_id)?;
     if let Some(version_id) = file.version_id {
         if file.same_as(seen) {
-            return Ok(Observed { outcome: Outcome::Unchanged, version_id, bytes_read: 0, bytes_new: 0 });
+            return Ok(Observed { outcome: Outcome::Unchanged, version_id, bytes_new: 0 });
         }
     }
     if let Some(done) = append_path(cx, target, &file, seen, source)? {
@@ -304,17 +312,15 @@ fn append_path(cx: &Cx<'_>, target: &Target<'_>, file: &FileRow, seen: Seen, sou
             checks.push((off, len, Some(hash)));
         }
     }
-    let mut read = 0;
     for (off, len, want) in checks {
-        read += len;
         if want.is_none() || range_sha(source, off, len).ok() != want {
             return Ok(None);
         }
     }
-    let grown = grow(cx, &version, None, source, seen.size, target.settle, None)?;
+    let grown = grow(cx, &version, None, source, seen.size, target.settle, Check::Appended)?;
     record(cx, target, grown.version_id, seen.size, grown.sha, "grew", seen)?;
     cx.db.execute("UPDATE files SET sample_rot = sample_rot + 1 WHERE file_id = ?1", [target.file_id]).map_err(db_error)?;
-    Ok(Some(Observed { outcome: Outcome::Grew, version_id: grown.version_id, bytes_read: read + grown.read, bytes_new: grown.new_bytes }))
+    Ok(Some(Observed { outcome: Outcome::Grew, version_id: grown.version_id, bytes_new: grown.new_bytes }))
 }
 
 /// What reading a whole file found, before anything is written.
@@ -425,14 +431,21 @@ fn carries_on(scan: &Scan, version: &Version) -> bool {
 /// Step 2.
 fn full_pass(cx: &Cx<'_>, target: &Target<'_>, file: &FileRow, seen: Seen, source: &mut dyn Source) -> Result<Observed, String> {
     let versions = member_versions(cx.db, target.member_id, target.encoding)?;
+    // No version to compare against: hash, cut and keep in one read. Only a stable file qualifies;
+    // a remote stream or a later version still takes the full comparison and hash check below.
+    if versions.is_empty() && file.version_id.is_none() && source.unchanged(seen) {
+        let fresh = Version::fresh(random_id(), target.encoding, target.has_ordinal);
+        let grown = grow(cx, &fresh, Some(target.member_id), source, seen.size, target.settle, Check::Snapshot(seen))?;
+        record(cx, target, grown.version_id, seen.size, grown.sha, "new", seen)?;
+        return Ok(Observed { outcome: Outcome::New, version_id: grown.version_id, bytes_new: grown.new_bytes });
+    }
     let probes: Vec<Probe> = versions
         .iter()
         .filter(|version| version.size < seen.size && version.tail_len > 0)
         .map(|version| Probe { version_id: version.id, start: version.committed_len, len: version.tail_len, sha: version.tail_sha })
         .collect();
     let scan = scan(cx.limits, source, seen.size, &probes)?;
-    let read = scan.len;
-    let observed = |outcome, version_id, bytes_new| Observed { outcome, version_id, bytes_read: read, bytes_new };
+    let observed = |outcome, version_id, bytes_new| Observed { outcome, version_id, bytes_new };
 
     if let Some(version) = versions.iter().find(|version| version.size == scan.len && version.sha256 == Some(scan.sha)) {
         settle_left_behind(cx, file, version.id)?;
@@ -462,7 +475,7 @@ fn full_pass(cx: &Cx<'_>, target: &Target<'_>, file: &FileRow, seen: Seen, sourc
     };
     if let Some(version) = versions.iter().find(|version| carries_on(&scan, version)) {
         settle_left_behind(cx, file, version.id)?;
-        let grown = grow(cx, version, None, reread, scan.len, target.settle, Some(scan.sha))?;
+        let grown = grow(cx, version, None, reread, scan.len, target.settle, Check::Hash(scan.sha))?;
         record(cx, target, grown.version_id, scan.len, scan.sha, "grew", seen)?;
         return Ok(observed(Outcome::Grew, grown.version_id, grown.new_bytes));
     }
@@ -472,7 +485,7 @@ fn full_pass(cx: &Cx<'_>, target: &Target<'_>, file: &FileRow, seen: Seen, sourc
     let shared = versions.iter().map(|version| shared_start(cx, &scan, version, reread)).collect::<Result<Vec<_>, _>>()?;
     settle_left_behind(cx, file, 0)?;
     let fresh = Version::fresh(random_id(), target.encoding, target.has_ordinal);
-    let grown = grow(cx, &fresh, Some(target.member_id), reread, scan.len, target.settle, Some(scan.sha))?;
+    let grown = grow(cx, &fresh, Some(target.member_id), reread, scan.len, target.settle, Check::Hash(scan.sha))?;
     let nearest = versions.iter().zip(&shared).max_by(|(a, (a_line, _)), (b, (b_line, _))| a_line.cmp(b_line).then(b.id.cmp(&a.id)));
     if let Some((version, (line, _))) = nearest {
         let kind = match (version.has_ordinal, target.has_ordinal) {
@@ -500,13 +513,14 @@ fn shared_start(cx: &Cx<'_>, scan: &Scan, version: &Version, source: &mut dyn So
         count += 1;
     }
     let off: u64 = scan.chunks[..count].iter().map(|chunk| chunk.1).sum();
+    let mut differing = Vec::new();
     let ours = match scan.chunks.get(count) {
         Some((_, len)) => {
-            let mut buf = vec![0u8; *len as usize];
-            source.read_exact_at(off, &mut buf)?;
-            buf
+            differing.resize(*len as usize, 0u8);
+            source.read_exact_at(off, &mut differing)?;
+            &differing
         }
-        None => scan.tail.clone(),
+        None => &scan.tail,
     };
     let theirs = match version.chunks.get(count) {
         Some((_, hash, _)) => cx.blobs.read_chunk(hash)?,
@@ -584,8 +598,13 @@ fn record(cx: &Cx<'_>, target: &Target<'_>, version_id: i64, len: u64, sha: [u8;
 struct Grown {
     version_id: i64,
     sha: [u8; 32],
-    read: u64,
     new_bytes: u64,
+}
+
+enum Check {
+    Appended,
+    Snapshot(Seen),
+    Hash([u8; 32]),
 }
 
 fn put(cx: &Cx<'_>, batch: &[([u8; 32], Vec<u8>, bool)]) -> Result<Vec<ChunkMeta>, String> {
@@ -616,18 +635,21 @@ fn add_chunks(cx: &Cx<'_>, db: &Connection, metas: &[ChunkMeta]) -> Result<u64, 
 /// keeps the rest as its tail, or as its last chunk when `settle`. A settled version that grows
 /// sets its old last chunk aside and carries on from where its whole chunks ended, so its
 /// chunks come out the same as if it had never stopped. `new_member` makes `version` a new one.
-fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dyn Source, to: u64, settle: bool, expect: Option<[u8; 32]>) -> Result<Grown, String> {
+fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dyn Source, to: u64, settle: bool, check: Check) -> Result<Grown, String> {
     let limits = cx.limits;
     let start = version.committed_len;
     let (mut sha, hashed) = match version.committed_mid {
         Some(mid) if mid.len() == start / 64 * 64 => (Sha::resume(mid), mid.len()),
         _ => (Sha::new(), 0),
     };
-    let mut read = start - hashed;
-    if read > 0 {
-        let mut before = vec![0u8; read as usize];
-        source.read_exact_at(hashed, &mut before)?;
-        sha.update(&before);
+    // Usually at most 63 bytes, but an absent midstate means the whole committed prefix.
+    let mut buf = vec![0u8; (limits.piece as u64).min(to.saturating_sub(hashed)).max(1) as usize];
+    let mut pos = hashed;
+    while pos < start {
+        let n = (start - pos).min(buf.len() as u64) as usize;
+        source.read_exact_at(pos, &mut buf[..n])?;
+        sha.update(&buf[..n]);
+        pos += n as u64;
     }
     let mut cutter = LineCut::new(limits.rule);
     let mut out = Vec::new();
@@ -636,12 +658,20 @@ fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dy
     let mut metas = Vec::new();
     let mut rows: Vec<(u64, [u8; 32], u64)> = Vec::new();
     let (mut committed, mut mid, mut committed_sha) = (start, version.committed_mid, version.committed_sha);
-    let mut buf = vec![0u8; (limits.piece as u64).min(to.saturating_sub(start)).max(1) as usize];
-    let mut pos = start;
+    // Pick up the anchors for future spot checks from the same bytes, not two extra reads
+    // (and two round trips for a remote file). An anchor before `start` is read separately.
+    let anchor = limits.anchor.min(to);
+    let mut head = Sha::new();
+    let mut window = Sha::new();
     while pos < to {
         let n = (to - pos).min(buf.len() as u64) as usize;
         source.read_exact_at(pos, &mut buf[..n])?;
-        read += n as u64;
+        if pos < anchor && start == 0 {
+            head.update(&buf[..(anchor - pos).min(n as u64) as usize]);
+        }
+        if start <= to - anchor && pos + n as u64 > to - anchor {
+            window.update(&buf[(to - anchor).saturating_sub(pos) as usize..n]);
+        }
         pos += n as u64;
         cutter.push(&buf[..n], &mut out);
         for chunk in out.drain(..) {
@@ -652,33 +682,52 @@ fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dy
             committed += len;
             mid = Some(sha.midstate());
             committed_sha = Some(sha.finish());
-            batch_bytes += chunk.data.len();
-            batch.push((hash, chunk.data, chunk.mid_line));
-            if batch_bytes >= limits.batch {
+            if !batch.is_empty() && batch_bytes + chunk.data.capacity() > limits.batch {
+                // Don't leave chunks from a moving snapshot behind even if it takes several batches.
+                if matches!(check, Check::Snapshot(seen) if !source.unchanged(seen)) {
+                    return Err(CHANGED.into());
+                }
                 metas.extend(put(cx, &batch)?);
                 batch.clear();
                 batch_bytes = 0;
             }
+            batch_bytes += chunk.data.capacity();
+            batch.push((hash, chunk.data, chunk.mid_line));
         }
     }
-    let tail = cutter.into_tail();
+    let mut tail = cutter.into_tail();
     sha.update(&tail);
     let whole = sha.finish();
-    if expect.is_some_and(|want| want != whole) {
+    let verified = match check {
+        Check::Appended => true,
+        Check::Snapshot(seen) => source.unchanged(seen),
+        Check::Hash(want) => whole == want,
+    };
+    if !verified {
         return Err(CHANGED.into());
     }
+    let tail_len = tail.len();
     let tail_sha = (!tail.is_empty()).then(|| sha256(&tail));
     if let Some(hash) = tail_sha.filter(|_| settle) {
         rows.push((committed, hash, tail.len() as u64));
-        batch.push((hash, tail.clone(), !tail.ends_with(b"\n")));
+        if !batch.is_empty() && batch_bytes + tail.capacity() > limits.batch {
+            metas.extend(put(cx, &batch)?);
+            batch.clear();
+        }
+        let mid_line = !tail.ends_with(b"\n");
+        batch.push((hash, std::mem::take(&mut tail), mid_line));
     }
     if !batch.is_empty() {
         metas.extend(put(cx, &batch)?);
     }
-    let anchor = limits.anchor.min(to);
-    let head = range_sha(source, 0, anchor)?;
-    let window = range_sha(source, to - anchor, anchor)?;
-    read += anchor * 2;
+    drop(batch);
+    let head = match version.head_sha {
+        _ if start == 0 => head.finish(),
+        // append_path already hashed and checked this exact range.
+        Some(hash) if matches!(check, Check::Appended) && version.size >= anchor => hash,
+        _ => range_sha(source, 0, anchor)?,
+    };
+    let window = if start <= to - anchor { window.finish() } else { range_sha(source, to - anchor, anchor)? };
     let gen = version.pending_gen + 1;
     if !settle && !tail.is_empty() {
         cx.blobs.put_pending(&version.vk, gen, &tail)?;
@@ -732,7 +781,7 @@ fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dy
                 committed_sha.map(|sha| sha.to_vec()),
                 head.to_vec(),
                 window.to_vec(),
-                tail.len() as i64,
+                tail_len as i64,
                 tail_sha.map(|sha| sha.to_vec()),
                 gen,
                 to as i64,
@@ -745,11 +794,11 @@ fn grow(cx: &Cx<'_>, version: &Version, new_member: Option<i64>, source: &mut dy
     if settle {
         emit(&transaction, json!({"t": "settle", "v": version_id, "size": to, "sha": hex(&whole)}))?;
     } else {
-        emit(&transaction, json!({"t": "tail", "v": version_id, "off": committed, "len": tail.len(), "sha": tail_sha.map(|sha| hex(&sha)), "gen": gen}))?;
+        emit(&transaction, json!({"t": "tail", "v": version_id, "off": committed, "len": tail_len, "sha": tail_sha.map(|sha| hex(&sha)), "gen": gen}))?;
     }
     transaction.commit().map_err(db_error)?;
     cx.blobs.drop_pending(&version.vk, (!settle && !tail.is_empty()).then_some(gen));
-    Ok(Grown { version_id, sha: whole, read, new_bytes })
+    Ok(Grown { version_id, sha: whole, new_bytes })
 }
 
 /// Stops a version growing: its tail becomes its last chunk. A tail that can't be read back
@@ -765,7 +814,8 @@ pub(crate) fn settle(cx: &Cx<'_>, version: &Version) -> Result<(), String> {
     let transaction;
     match tail {
         Some(bytes) => {
-            let metas = if bytes.is_empty() { Vec::new() } else { put(cx, &[(sha256(&bytes), bytes.clone(), !bytes.ends_with(b"\n"))])? };
+            let mid_line = !bytes.ends_with(b"\n");
+            let metas = if bytes.is_empty() { Vec::new() } else { put(cx, &[(sha256(&bytes), bytes, mid_line)])? };
             transaction = cx.db.unchecked_transaction().map_err(db_error)?;
             add_chunks(cx, &transaction, &metas)?;
             if let Some(meta) = metas.first() {
@@ -1060,6 +1110,52 @@ pub(crate) mod tests {
         assert_eq!(world.relations(), [(first, second.version_id, "diverged".into(), 2)]);
     }
 
+    /// A stable source, a changing one, or a series of remote ranges without a shared snapshot.
+    struct Reader<'a> {
+        bytes: &'a [u8],
+        read: u64,
+        stable_through: Option<u64>,
+    }
+
+    impl Source for Reader<'_> {
+        fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+            self.bytes.read_exact_at(off, buf)?;
+            self.read += buf.len() as u64;
+            Ok(())
+        }
+
+        fn unchanged(&self, _seen: Seen) -> bool {
+            self.stable_through.is_some_and(|limit| self.read <= limit)
+        }
+    }
+
+    #[test]
+    fn one_read_only_for_a_stable_first_version() {
+        let limits = Limits { keep_max: 4, ..SMALL };
+        let data = Rng(12).lines(100, 20);
+        let size = data.len() as u64;
+        for stable_through in [Some(size), Some(0), None] {
+            let world = World::new(limits);
+            let target = Target { file_id: world.file(1), member_id: 1, agent: "codex", encoding: "plain", has_ordinal: None, settle: false };
+            let seen = Seen { dev: 1, ino: 1, size, mtime_ns: 1, ctime_ns: 1 };
+            let mut reader = Reader { bytes: &data, read: 0, stable_through };
+            let observed = observe(&world.cx(), &target, seen, &mut reader);
+            if stable_through == Some(0) {
+                assert_eq!(observed.unwrap_err(), CHANGED);
+                assert!(world.contents().is_empty());
+                assert!(world.blobs.chunks.borrow().is_empty());
+                assert!(world.blobs.pending.borrow().is_empty());
+                continue;
+            }
+            let id = observed.unwrap().version_id;
+            assert_eq!(reader.read, if stable_through.is_some() { size } else { size * 2 });
+            let version = load_version(&world.db, id).unwrap();
+            assert_eq!(version.head_sha, Some(sha256(&data[..8])));
+            assert_eq!(version.win_sha, Some(sha256(&data[data.len() - 8..])));
+            assert_eq!(world.contents()[0].1, data);
+        }
+    }
+
     #[test]
     fn a_big_file_that_grew_is_only_spot_checked_and_a_rewrite_is_read_whole() {
         let limits = Limits { full_check_max: 0, ..SMALL };
@@ -1070,9 +1166,12 @@ pub(crate) mod tests {
         let more = rng.lines(5, 20);
         let mut grown = data.clone();
         grown.extend(&more);
-        let observed = world.see(1, &grown, (1, 2, 2), false, None);
+        let mut reader = Reader { bytes: &grown, read: 0, stable_through: None };
+        let target = Target { file_id: 1, member_id: 1, agent: "codex", encoding: "plain", has_ordinal: None, settle: false };
+        let seen = Seen { dev: 1, ino: 1, size: grown.len() as u64, mtime_ns: 2, ctime_ns: 2 };
+        let observed = observe(&world.cx(), &target, seen, &mut reader).unwrap();
         assert_eq!(observed.outcome, Outcome::Grew);
-        assert!(observed.bytes_read < grown.len() as u64, "only the new end and a few checks are read");
+        assert!(reader.read < grown.len() as u64, "only the new end and a few checks are read");
         assert_eq!(world.contents()[0].1, grown);
         // An edit in the middle that the spot checks see is read whole, and is a new version.
         data = grown.clone();

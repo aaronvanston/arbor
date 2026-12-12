@@ -153,6 +153,15 @@ pub(crate) trait Files {
     fn head(&mut self, path: &Path, size: u64) -> Option<Vec<u8>>;
     /// The file's first `size` bytes, read by position.
     fn open(&mut self, path: &Path, size: u64) -> Result<Box<dyn Source + '_>, String>;
+    /// Count source bytes at the reader, including heads, failed attempts and rereads, not
+    /// bytes copied from a buffer. A source that never opens a file reads nothing.
+    fn bytes_read(&self) -> u64 {
+        0
+    }
+    /// A remote fetch can already have paid for the next file in the same batch.
+    fn prefetched(&self, _path: &Path) -> bool {
+        false
+    }
     /// The machine stopped answering, so every file after would fail the same way.
     fn lost(&self) -> bool {
         false
@@ -194,12 +203,17 @@ impl Files for LocalFiles {
     }
 
     fn head(&mut self, path: &Path, _size: u64) -> Option<Vec<u8>> {
-        head(path, self.open_seen(path).ok()?)
+        let file = self.open_seen(path).ok()?;
+        head(path, LocalFile { file, throttle: &mut self.throttle })
     }
 
     fn open(&mut self, path: &Path, _size: u64) -> Result<Box<dyn Source + '_>, String> {
         let file = self.open_seen(path)?;
         Ok(Box::new(LocalFile { file, throttle: &mut self.throttle }))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.throttle.bytes
     }
 }
 
@@ -208,11 +222,34 @@ struct LocalFile<'a> {
     throttle: &'a mut Throttle,
 }
 
+impl std::io::Read for LocalFile<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = std::io::Read::read(&mut self.file, buf)?;
+        self.throttle.take(read as u64);
+        Ok(read)
+    }
+}
+
 impl Source for LocalFile<'_> {
-    fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+    fn unchanged(&self, seen: Seen) -> bool {
+        self.file.metadata().ok().and_then(file_stat) == Some(seen)
+    }
+
+    fn read_exact_at(&mut self, mut off: u64, mut buf: &mut [u8]) -> Result<(), String> {
         use std::os::unix::fs::FileExt;
-        self.throttle.take(buf.len() as u64);
-        self.file.read_exact_at(buf, off).map_err(|error| if error.kind() == std::io::ErrorKind::UnexpectedEof { CHANGED.to_string() } else { format!("Couldn't read a session file: {error}") })
+        while !buf.is_empty() {
+            match self.file.read_at(buf, off) {
+                Ok(0) => return Err(CHANGED.into()),
+                Ok(read) => {
+                    self.throttle.take(read as u64);
+                    off += read as u64;
+                    buf = &mut buf[read..];
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(format!("Couldn't read a session file: {error}")),
+            }
+        }
+        Ok(())
     }
 }
 
@@ -249,8 +286,11 @@ pub(crate) struct PassReport {
     pub(crate) analytics_left: bool,
     /// An old backup's import stopped at its share, with more of it to keep.
     pub(crate) imports_left: bool,
-    /// Another machine's pass stopped at its share, with more of that machine to keep.
-    pub(crate) fleet_left: bool,
+    /// Other machines whose pass stopped at its share, to retry just those machines.
+    pub(crate) fleet_left: Vec<String>,
+    /// Running out of time or bytes justifies a quick follow-up; a file changing during
+    /// a read also leaves a pass incomplete, but it can wait for the next discovery.
+    pub(crate) budget_spent: bool,
     /// The machine stopped answering partway, and the rest was left for another pass.
     pub(crate) lost: bool,
     /// Each machine this pass tried, this Mac included, and why it failed when it couldn't be listed or stopped
@@ -415,8 +455,11 @@ struct Work {
 }
 
 fn stat(path: &Path) -> Option<Seen> {
+    file_stat(std::fs::metadata(path).ok()?)
+}
+
+fn file_stat(meta: std::fs::Metadata) -> Option<Seen> {
     use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::metadata(path).ok()?;
     meta.is_file().then(|| Seen {
         dev: meta.dev(),
         ino: meta.ino(),
@@ -427,13 +470,15 @@ fn stat(path: &Path) -> Option<Seen> {
 }
 
 /// The start of a file, decompressed for a .zst, for reading the ids at its top.
-fn head(path: &Path, file: File) -> Option<Vec<u8>> {
-    use std::io::Read;
+fn head(path: &Path, file: impl std::io::Read) -> Option<Vec<u8>> {
+    use std::io::{BufRead, BufReader};
     if path.extension().is_some_and(|ext| ext == "zst") {
         return codec::decode_head(file, identity::HEAD_LIMIT).ok();
     }
+    // Codex and Pi both put the id on the first line. Don't read the rest of a large
+    // transcript's header allowance when that line was already in the first buffer.
     let mut out = Vec::new();
-    file.take(identity::HEAD_LIMIT as u64).read_to_end(&mut out).ok()?;
+    BufReader::new(file.take(identity::HEAD_LIMIT as u64)).read_until(b'\n', &mut out).ok()?;
     Some(out)
 }
 
@@ -461,6 +506,7 @@ struct ExistingFile {
 
 /// Runs one pass of a machine's listing, reading its files from `files`.
 pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing, options: &PassOptions, files: &mut dyn Files, stop: &dyn Fn() -> bool) -> Result<PassReport, String> {
+    let _work = crate::usage::work::Job::Archive.start();
     let started = Instant::now();
     let now = super::index::now_ms();
     let now_s = now / 1_000;
@@ -611,15 +657,18 @@ pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing,
     // Files about to be cleaned up first, then ones never kept (oldest first), then the rest.
     work.sort_by(|a, b| b.at_risk.cmp(&a.at_risk).then(b.never.cmp(&a.never)).then(a.seen.mtime_ns.cmp(&b.seen.mtime_ns)));
     files.plan(&work.iter().map(|item| (item.path.clone(), item.seen.size)).collect::<Vec<_>>());
+    let before = files.bytes_read();
     for item in work {
-        if stop() || report.bytes_read >= options.max_bytes || started.elapsed() >= options.max_time {
+        if stop() || (report.bytes_read >= options.max_bytes && !files.prefetched(&item.path)) || started.elapsed() >= options.max_time {
             report.complete = false;
+            report.budget_spent = true;
             break;
         }
         report.files_changed += 1;
-        match take_file(db, places, options, &item, files, now) {
+        let result = take_file(db, places, options, &item, files, now);
+        report.bytes_read = files.bytes_read().saturating_sub(before);
+        match result {
             Ok(observed) => {
-                report.bytes_read += observed.bytes_read;
                 report.bytes_new += observed.bytes_new;
             }
             // Read again next pass.
@@ -637,6 +686,7 @@ pub(crate) fn run_pass_from(db: &Connection, places: &Places, listing: &Listing,
         }
     }
 
+    _work.bytes(report.bytes_read);
     for (source_id, missing) in complete_sources {
         mark_gone(db, places, source_id, &missing, now, options.limits)?;
     }
@@ -1103,6 +1153,91 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_source_budget_counts_headers_partial_reads_and_second_reads() {
+        let fixture = Fixture::new("source-budget");
+        let path = fixture.home.join("short");
+        fs::write(&path, b"abc").unwrap();
+        let mut files = LocalFiles::new(1 << 40);
+        assert_eq!(files.head(&path, 3).unwrap(), b"abc");
+        let mut source = files.open(&path, 3).unwrap();
+        let before = stat(&path).unwrap();
+        assert!(source.unchanged(before));
+        fs::write(&path, b"ab").unwrap();
+        assert!(!source.unchanged(before));
+        assert_eq!(source.read_exact_at(0, &mut [0; 3]).unwrap_err(), CHANGED);
+        drop(source);
+        assert_eq!(files.bytes_read(), 3 + 2);
+        fs::write(&path, format!("id\n{}", "x".repeat(identity::HEAD_LIMIT))).unwrap();
+        assert_eq!(files.head(&path, stat(&path).unwrap().size).unwrap(), b"id\n");
+        assert!(files.bytes_read() < identity::HEAD_LIMIT as u64);
+
+        let main = format!(".claude/projects/-a/{SID}.jsonl");
+        let original = claude_lines(20);
+        fixture.write(&main, &original);
+        let opts = PassOptions {
+            machine: "mac".into(), user_home: None, limits: Limits { keep_max: 4, ..SMALL },
+            bytes_per_second: 1 << 40, max_bytes: 1 << 40, max_time: Duration::from_secs(600),
+            import: false, sessions: SessionFilter::everything(),
+        };
+        let pass = || run_pass(&fixture.db, &fixture.places, &fixture.list().1, &opts, &|| false).unwrap();
+        assert_eq!(pass().bytes_read, original.len() as u64);
+        let rewrite = format!("other\n{original}");
+        fixture.write(&main, &rewrite);
+        let report = pass();
+        assert!(report.complete && report.failures == 0);
+        // The comparison, the first differing chunk, then the verified second whole read.
+        assert!(report.bytes_read > 2 * rewrite.len() as u64);
+        assert_eq!(pass().bytes_read, 0);
+        let _ = fs::remove_dir_all(&fixture.base);
+    }
+
+    #[test]
+    #[ignore = "benchmark: run in release with --ignored --nocapture"]
+    fn archive_ingest_at_volume() {
+        // Exercise the real script and store, not a precomputed, all-unchanged listing.
+        use std::io::Write;
+        let fixture = Fixture::new("ingest-volume");
+        let name = format!(".claude/projects/-a/{SID}.jsonl");
+        let path = fixture.home.join(&name);
+        // Distinct chunks: a repeated line would deduplicate the entire file to a single chunk.
+        let mut rng = super::super::chunker::tests::Rng(17);
+        let mut line = String::with_capacity(1024);
+        fixture.write(&name, "");
+        let mut writer = std::io::BufWriter::new(File::create(&path).unwrap());
+        for _ in 0..16 * 1024 {
+            line.clear();
+            line.push_str(r#"{"text":""#);
+            while line.len() < 1021 {
+                line.push((b'a' + rng.below(26) as u8) as char);
+            }
+            line.push_str("\"}\n");
+            writer.write_all(line.as_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        let options = PassOptions {
+            machine: "mac".into(), user_home: None, limits: classify::LIMITS,
+            bytes_per_second: 1 << 40, max_bytes: 1 << 40, max_time: Duration::from_secs(600),
+            import: false, sessions: SessionFilter::everything(),
+        };
+        let measure = |name: &str| {
+            let start = Instant::now();
+            let (_, listing) = fixture.list();
+            let listed = start.elapsed();
+            let report = run_pass(&fixture.db, &fixture.places, &listing, &options, &|| false).unwrap();
+            journal::flush(&fixture.db, &fixture.places.store).unwrap();
+            assert!(report.complete && report.failures == 0);
+            println!("{name}: listing {listed:?}, total {:?}, {} bytes read, {} new", start.elapsed(), report.bytes_read, report.bytes_new);
+            report.bytes_read
+        };
+        assert_eq!(measure("fresh 16 MiB"), 16 << 20);
+        assert_eq!(measure("unchanged"), 0);
+        fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(line.as_bytes()).unwrap();
+        assert!(measure("1 KiB append, full integrity check") >= (16 << 20) + 1024);
+        let _ = fs::remove_dir_all(&fixture.base);
+    }
+
+    #[test]
     fn a_pass_stops_at_its_share_and_the_next_carries_on() {
         let fixture = Fixture::new("budget");
         for n in 0..4 {
@@ -1120,7 +1255,8 @@ pub(crate) mod tests {
             sessions: SessionFilter::everything(),
         };
         let first = run_pass(&fixture.db, &fixture.places, &listing, &options, &|| false).unwrap();
-        assert!(!first.complete);
+        assert!(!first.complete && first.budget_spent);
+        assert_eq!(first.bytes_read, claude_lines(20).len() as u64);
         assert_eq!(first.files_changed, 1);
         let mut passes = 1;
         loop {

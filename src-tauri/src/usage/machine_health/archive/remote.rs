@@ -87,7 +87,8 @@ impl Piece {
 /// Gets ranges of files from a machine.
 pub(crate) trait Fetch {
     /// A piece for each range, in order; an error when the machine couldn't be asked.
-    fn fetch(&mut self, ranges: &[Range]) -> Result<Vec<Piece>, String>;
+    /// Count body bytes as they arrive, even when the reply ends early or fails verification.
+    fn fetch(&mut self, ranges: &[Range], received: &mut u64) -> Result<Vec<Piece>, String>;
 }
 
 /// The script that prints `ranges`, compressed with the first of `codecs` the machine has.
@@ -117,7 +118,8 @@ fn garbled() -> std::io::Error {
 }
 
 /// Sorts what the script prints, once decompressed, into its pieces.
-struct Frames {
+struct Frames<'a> {
+    received: &'a mut u64,
     lens: Vec<u64>,
     pieces: Vec<Option<Piece>>,
     line: Vec<u8>,
@@ -128,10 +130,10 @@ struct Frames {
     ended: bool,
 }
 
-impl Frames {
-    fn new(lens: Vec<u64>) -> Self {
+impl<'a> Frames<'a> {
+    fn new(lens: Vec<u64>, received: &'a mut u64) -> Self {
         let pieces = vec![None; lens.len()];
-        Frames { lens, pieces, line: Vec::new(), body: None, done: None, ended: false }
+        Frames { received, lens, pieces, line: Vec::new(), body: None, done: None, ended: false }
     }
 
     fn header(&mut self, line: &[u8]) -> std::io::Result<()> {
@@ -179,7 +181,7 @@ impl Frames {
     }
 }
 
-impl Write for Frames {
+impl Write for Frames<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let mut rest = bytes;
         while !rest.is_empty() {
@@ -187,6 +189,7 @@ impl Write for Frames {
                 let want = self.lens[*index] as usize - body.len();
                 let take = want.min(rest.len());
                 body.extend_from_slice(&rest[..take]);
+                *self.received += take as u64;
                 rest = &rest[take..];
                 if body.len() as u64 == self.lens[*index] {
                     self.done = self.body.take();
@@ -218,21 +221,21 @@ impl Write for Frames {
 }
 
 /// How a reply is coming in: its first line, then decompressed as that line says.
-enum Wire {
-    Start(Vec<u8>, Frames),
-    Plain(Frames),
-    Zstd(zstd::stream::write::Decoder<'static, Frames>),
-    Gzip(flate2::write::GzDecoder<Frames>),
+enum Wire<'a> {
+    Start(Vec<u8>, Frames<'a>),
+    Plain(Frames<'a>),
+    Zstd(zstd::stream::write::Decoder<'static, Frames<'a>>),
+    Gzip(flate2::write::GzDecoder<Frames<'a>>),
 }
 
 /// A fetch's reply, taken in as it arrives.
-pub(crate) struct Reply {
-    wire: Option<Wire>,
+pub(crate) struct Reply<'a> {
+    wire: Option<Wire<'a>>,
 }
 
-impl Reply {
-    pub(crate) fn new(lens: Vec<u64>) -> Self {
-        Reply { wire: Some(Wire::Start(Vec::new(), Frames::new(lens))) }
+impl<'a> Reply<'a> {
+    pub(crate) fn new(lens: Vec<u64>, received: &'a mut u64) -> Self {
+        Reply { wire: Some(Wire::Start(Vec::new(), Frames::new(lens, received))) }
     }
 
     pub(crate) fn push(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -300,9 +303,9 @@ impl ShellFetch {
 }
 
 impl Fetch for ShellFetch {
-    fn fetch(&mut self, ranges: &[Range]) -> Result<Vec<Piece>, String> {
+    fn fetch(&mut self, ranges: &[Range], received: &mut u64) -> Result<Vec<Piece>, String> {
         let script = fetch_script(ranges, &self.codecs);
-        let mut reply = Reply::new(ranges.iter().map(|range| range.len).collect());
+        let mut reply = Reply::new(ranges.iter().map(|range| range.len).collect(), received);
         self.runtime.block_on(run_streaming((self.command)(), MachineOp::ArchiveRead, &script, IDLE, &mut |bytes| reply.push(bytes)))?;
         reply.finish()
     }
@@ -370,13 +373,12 @@ impl<'f> RemoteFiles<'f> {
         if let Some(lost) = &self.lost {
             return Err(lost.clone());
         }
-        let wanted: u64 = ranges.iter().map(|range| range.len).sum();
-        match self.fetch.fetch(ranges) {
-            Ok(pieces) if pieces.len() == ranges.len() => {
-                self.bytes += wanted;
-                self.throttle.take(wanted);
-                Ok(pieces)
-            }
+        let mut received = 0;
+        let result = self.fetch.fetch(ranges, &mut received);
+        self.bytes += received;
+        self.throttle.take(received);
+        match result {
+            Ok(pieces) if pieces.len() == ranges.len() => Ok(pieces),
             Ok(_) => Err(self.lose("The copy came back garbled".into())),
             Err(error) => Err(self.lose(error)),
         }
@@ -488,6 +490,14 @@ impl Files for RemoteFiles<'_> {
         }
     }
 
+    fn bytes_read(&self) -> u64 {
+        self.bytes
+    }
+
+    fn prefetched(&self, path: &Path) -> bool {
+        self.fetched.contains_key(path)
+    }
+
     fn lost(&self) -> bool {
         self.lost.is_some()
     }
@@ -497,6 +507,10 @@ impl Files for RemoteFiles<'_> {
 struct Held(Vec<u8>);
 
 impl Source for Held {
+    fn unchanged(&self, seen: Seen) -> bool {
+        self.0.len() as u64 == seen.size
+    }
+
     fn read_exact_at(&mut self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         let mut bytes: &[u8] = &self.0;
         bytes.read_exact_at(off, buf)
@@ -560,7 +574,7 @@ pub(crate) mod tests {
     }
 
     impl Fetch for Table {
-        fn fetch(&mut self, ranges: &[Range]) -> Result<Vec<Piece>, String> {
+        fn fetch(&mut self, ranges: &[Range], received: &mut u64) -> Result<Vec<Piece>, String> {
             self.asked.push(ranges.to_vec());
             if self.down {
                 return Err("ssh: connect to host cedar port 22: Operation timed out".into());
@@ -570,7 +584,10 @@ pub(crate) mod tests {
                 .map(|range| match self.files.get(&range.path) {
                     None => Piece::Gone,
                     Some(bytes) if (bytes.len() as u64) < range.off + range.len => Piece::Changed,
-                    Some(bytes) => Piece::Bytes(bytes[range.off as usize..(range.off + range.len) as usize].to_vec()),
+                    Some(bytes) => {
+                        *received += range.len;
+                        Piece::Bytes(bytes[range.off as usize..(range.off + range.len) as usize].to_vec())
+                    }
                 })
                 .collect())
         }
@@ -623,7 +640,9 @@ pub(crate) mod tests {
         for shell in shells() {
             for codec in &codecs {
                 let mut fetch = shell_fetch(shell, codec, runtime.handle().clone());
-                assert_eq!(fetch.fetch(&ranges).unwrap(), expected, "{shell} with {codec:?}");
+                let mut received = 0;
+                assert_eq!(fetch.fetch(&ranges, &mut received).unwrap(), expected, "{shell} with {codec:?}");
+                assert_eq!(received, text.len() as u64 + 700_000 + 3 + if locked_reads { 3 } else { 0 });
             }
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o600)).unwrap();
@@ -633,7 +652,8 @@ pub(crate) mod tests {
     #[test]
     fn a_reply_that_stops_short_or_says_something_else_is_refused() {
         let reply = |lens: Vec<u64>, parts: &[&[u8]]| {
-            let mut reply = Reply::new(lens);
+            let mut received = 0;
+            let mut reply = Reply::new(lens, &mut received);
             for part in parts {
                 reply.push(part)?;
             }
@@ -654,6 +674,15 @@ pub(crate) mod tests {
         assert!(reply(vec![5], &[b"bzip2\n"]).is_err());
         assert!(reply(vec![5], &[b""]).is_err());
         assert_eq!(reply(vec![5], &[b"none\nB\t1\n\0\0\0\0\0X\t1\nE\n"]).unwrap(), [Piece::Changed]);
+    }
+
+    #[test]
+    fn only_the_body_counts_even_when_a_reply_is_interrupted() {
+        let mut received = 0;
+        let mut reply = Reply::new(vec![10, 5, 8], &mut received);
+        reply.push(b"none\nC\t1\nB\t2\nabc\0\0X\t2\nB\t3\nab").unwrap();
+        assert!(reply.finish().is_err());
+        assert_eq!(received, 5 + 2, "the padded frame and the start of the interrupted frame");
     }
 
     fn listed(size: u64) -> ListedFile {
@@ -721,7 +750,7 @@ pub(crate) mod tests {
                 vec![("/c", 0, 60), ("/d", 0, 10)],
             ]
         );
-        assert_eq!(fetched, 40 + 60 + 5 + 32 + 64 * 6 + 20 + 16 + 60 + 10);
+        assert_eq!(fetched, 40 + 60 + 32 + 64 * 6 + 20 + 16 + 60 + 10);
     }
 
     fn version_bytes(fixture: &Fixture, rel: &str) -> Vec<u8> {
@@ -781,6 +810,29 @@ pub(crate) mod tests {
         for (rel, text) in [(main.as_str(), lines(45)), (small, lines(2))] {
             assert_eq!(version_bytes(&fixture, rel.trim_start_matches(".claude/")), text.as_bytes(), "{rel}");
         }
+        let _ = fs::remove_dir_all(&fixture.base);
+    }
+
+    #[test]
+    fn a_remote_budget_counts_a_prefetched_batch_once_and_keeps_it_all() {
+        let fixture = Fixture::new("remote-batch");
+        for n in 0..3 {
+            fixture.write(&format!(".claude/projects/-a/0f8b5c2e-1111-4222-8333-44445555666{n}.jsonl"), "{}\n");
+        }
+        let listing = parse(&run_list("sh", &fixture.home, &list_script("")));
+        let runtime = runtime();
+        let options = PassOptions {
+            machine: "cedar".into(), user_home: listing.home.clone(), limits: SMALL, bytes_per_second: 1 << 40,
+            max_bytes: 1, max_time: Duration::from_secs(600), import: false, sessions: SessionFilter::everything(),
+        };
+        for (file_count, complete) in [(2, false), (1, true)] {
+            let mut fetch = shell_fetch("sh", &[], runtime.handle().clone());
+            let mut files = RemoteFiles::new(&mut fetch, Sizes { batch_files: 2, ..SIZES }, 1 << 40);
+            let report = run_pass_from(&fixture.db, &fixture.places, &listing, &options, &mut files, &|| false).unwrap();
+            assert_eq!((report.complete, report.budget_spent), (complete, !complete));
+            assert_eq!((report.files_changed, report.bytes_read), (file_count, file_count * 3));
+        }
+        assert_eq!(fixture.count("SELECT COUNT(*) FROM versions"), 3);
         let _ = fs::remove_dir_all(&fixture.base);
     }
 

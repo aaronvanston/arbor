@@ -29,38 +29,28 @@ pub(crate) struct Chunk {
 pub(crate) struct LineCut {
     rule: Rule,
     buf: Vec<u8>,
-    /// How far into `buf` has been looked through for a newline, so each byte is looked at once.
-    looked: usize,
 }
 
 impl LineCut {
     pub(crate) fn new(rule: Rule) -> Self {
-        Self { rule, buf: Vec::new(), looked: 0 }
+        Self { rule, buf: Vec::new() }
     }
 
     pub(crate) fn push(&mut self, mut bytes: &[u8], out: &mut Vec<Chunk>) {
+        // Look for the cut in the incoming slice before copying. Splitting an already filled buffer
+        // copied the rest once per cut and left each chunk holding the whole buffer's capacity.
         while !bytes.is_empty() {
             let room = self.rule.max - self.buf.len();
-            let take = room.min(bytes.len());
+            let end = room.min(bytes.len());
+            let from = self.rule.target.saturating_sub(1).saturating_sub(self.buf.len());
+            let newline = bytes.get(from..end).and_then(|part| memchr::memchr(b'\n', part)).map(|at| from + at + 1);
+            let take = newline.unwrap_or(end);
             self.buf.extend_from_slice(&bytes[..take]);
             bytes = &bytes[take..];
-            self.cut(out);
-        }
-    }
-
-    fn cut(&mut self, out: &mut Vec<Chunk>) {
-        loop {
-            let from = self.looked.max(self.rule.target.saturating_sub(1));
-            let end = self.buf.len().min(self.rule.max);
-            let found = if from < end { memchr::memchr(b'\n', &self.buf[from..end]).map(|at| (from + at + 1, false)) } else { None };
-            let cut = found.or_else(|| (self.buf.len() >= self.rule.max).then_some((self.rule.max, true)));
-            let Some((at, mid_line)) = cut else {
-                self.looked = end;
-                return;
-            };
-            let rest = self.buf.split_off(at);
-            out.push(Chunk { data: std::mem::replace(&mut self.buf, rest), mid_line });
-            self.looked = 0;
+            if newline.is_some() || self.buf.len() == self.rule.max {
+                let data = std::mem::take(&mut self.buf).into_boxed_slice().into_vec();
+                out.push(Chunk { data, mid_line: newline.is_none() });
+            }
         }
     }
 
@@ -135,6 +125,19 @@ pub(crate) mod tests {
         let (chunks, tail) = split(b"\n\n\n\n\n\n\n\n\n", SMALL);
         assert_eq!(lens(&chunks), [(8, false)]);
         assert_eq!(tail, b"\n");
+    }
+
+    #[test]
+    fn multiple_cuts_in_one_read_only_keep_the_bytes_in_each_chunk() {
+        let data = b"1234567\n".repeat(64);
+        let mut cutter = LineCut::new(SMALL);
+        let mut chunks = Vec::new();
+        for piece in data.chunks(37) {
+            cutter.push(piece, &mut chunks);
+        }
+        assert_eq!(chunks.len(), 64);
+        assert!(chunks.iter().all(|chunk| chunk.data == b"1234567\n" && !chunk.mid_line));
+        assert_eq!(chunks.iter().map(|chunk| chunk.data.capacity()).sum::<usize>(), data.len());
     }
 
     #[test]

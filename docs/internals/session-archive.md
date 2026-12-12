@@ -12,8 +12,9 @@ Code lives in `src-tauri/src/usage/machine_health/archive.rs` and `archive/`. Se
 - **Index.** `archive.db`, kept in the app's `session-archive/` folder, plus the store's `journal/`, hold ids, paths,
   sizes, hashes and times only.
 - **Collection.** This Mac's agent homes are read from disk; each other machine's over SSH by `archive/remote.rs`,
-  after this Mac's. Every machine is listed at once and each is kept as its listing comes in, so a machine that is slow
-  or fails holds up and fails only itself: it's noted in its own run and tried again less often (the pass interval,
+  after this Mac's. A bounded group lists machines concurrently; the writer consumes listings as they arrive, not in
+  machine order. Catch-up retries only unfinished sources or derived work, without rediscovering the whole fleet.
+  A machine that fails is noted in its own run and tried again less often (the pass interval,
   doubling, up to an hour). This Mac failing to list still puts the archive in error, since nothing else watches it,
   but the other machines go on. `archive/imports.rs` takes in old backups of agent homes the user picks, and `archive/layouts.rs`
   finds backups in other shapes (OpenClaw, Claude's desktop app).

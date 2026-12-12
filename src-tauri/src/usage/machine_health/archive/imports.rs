@@ -434,33 +434,39 @@ pub(crate) fn pending(db: &Connection) -> Result<Vec<PendingImport>, String> {
     Ok(imports)
 }
 
-/// Keeps what's in the listed imports, one after another, within `options`' share. Returns
+/// Lists and keeps each pending import in turn, within `options`' share. Returns
 /// whether one stopped at its share with more to read. An import whose pass kept everything
 /// while its folder was still there is finished.
-pub(crate) fn run(db: &Connection, places: &Places, listed: &[(PendingImport, Result<Listing, String>)], options: &PassOptions, stop: &dyn Fn() -> bool) -> Result<bool, String> {
-    let started = Instant::now();
+pub(crate) fn run(db: &Connection, places: &Places, pending: Vec<PendingImport>, mut list: impl FnMut(&PendingImport) -> Result<Listing, String>, options: &PassOptions, stop: &dyn Fn() -> bool) -> Result<bool, String> {
+    let mut remaining = options.max_time;
     let mut bytes_read = 0;
-    for (import, listing) in listed {
-        if options.max_bytes <= bytes_read || options.max_time <= started.elapsed() || stop() {
+    for import in pending {
+        if options.max_bytes <= bytes_read || remaining.is_zero() || stop() {
             return Ok(true);
         }
-        let listing = match listing {
+        // Don't keep every backup's directory tree in memory or list one we won't reach.
+        let listing = match list(&import) {
             Ok(listing) => listing,
             Err(error) => {
-                note(db, import.id, None, 0, Some(error))?;
+                note(db, import.id, None, 0, Some(&error))?;
                 continue;
             }
         };
+        // The listing has its own timeout. Only charge the reads here, or a slow listing can
+        // exhaust the entire share before any of its files can be kept, every time.
+        let started = Instant::now();
+        let unlisted = import.roots.iter().any(|root| !listing.roots.iter().any(|listed| listed.home == root.root && listed.complete));
         // Each machine's roots are a pass of their own, filed under that machine.
         let mut by_machine: BTreeMap<&str, Listing> = BTreeMap::new();
-        for listed in &listing.roots {
+        for listed in listing.roots {
             let machine = import.roots.iter().find(|root| root.root == listed.home).and_then(|root| root.machine.as_deref()).unwrap_or(&import.machine);
-            by_machine.entry(machine).or_insert_with(|| Listing { ended: listing.ended, ..Listing::default() }).roots.push(listed.clone());
+            by_machine.entry(machine).or_insert_with(|| Listing { ended: listing.ended, ..Listing::default() }).roots.push(listed);
         }
         let (mut complete, mut failures, mut first_failure) = (true, 0, None);
+        let mut spent = false;
         for (machine, part) in by_machine {
-            let (Some(max_bytes), Some(max_time)) = (options.max_bytes.checked_sub(bytes_read).filter(|left| *left > 0), options.max_time.checked_sub(started.elapsed())) else {
-                complete = false;
+            let (Some(max_bytes), Some(max_time)) = (options.max_bytes.checked_sub(bytes_read).filter(|left| *left > 0), remaining.checked_sub(started.elapsed())) else {
+                spent = true;
                 break;
             };
             let import_options = PassOptions {
@@ -477,16 +483,17 @@ pub(crate) fn run(db: &Connection, places: &Places, listed: &[(PendingImport, Re
             bytes_read += report.bytes_read;
             failures += report.failures;
             first_failure = first_failure.or(report.first_failure);
-            if !report.complete {
-                complete = false;
+            complete &= report.complete;
+            if report.budget_spent {
+                spent = true;
                 break;
             }
         }
-        let whole = complete && listing.ended && Path::new(&import.path).is_dir();
-        let unlisted = import.roots.iter().any(|root| !listing.roots.iter().any(|listed| listed.home == root.root && listed.complete));
+        remaining = remaining.saturating_sub(started.elapsed());
+        let whole = !spent && complete && listing.ended && Path::new(&import.path).is_dir();
         let error = first_failure.or_else(|| (whole && unlisted).then(|| "Some of its folders couldn’t be read.".to_string()));
         note(db, import.id, whole.then(now_ms), failures, error.as_deref())?;
-        if !complete {
+        if spent {
             return Ok(true);
         }
     }
@@ -666,16 +673,8 @@ mod tests {
 
     /// Lists the pending imports and runs them, as a pass does. Returns whether one stopped at its share.
     fn run_imports(fixture: &Fixture, max_bytes: u64) -> bool {
-        let listed: Vec<(PendingImport, Result<Listing, String>)> = pending(&fixture.db)
-            .unwrap()
-            .into_iter()
-            .filter(|import| Path::new(&import.path).is_dir())
-            .map(|import| {
-                let listed = listing(&import.roots);
-                (import, Ok(listed))
-            })
-            .collect();
-        let left = run(&fixture.db, &fixture.places, &listed, &options(max_bytes), &|| false).unwrap();
+        let here = pending(&fixture.db).unwrap().into_iter().filter(|import| Path::new(&import.path).is_dir()).collect();
+        let left = run(&fixture.db, &fixture.places, here, |import| Ok(listing(&import.roots)), &options(max_bytes), &|| false).unwrap();
         journal::flush(&fixture.db, &fixture.places.store).unwrap();
         left
     }
@@ -688,6 +687,27 @@ mod tests {
         write(&backup.join("dot-claude/settings.json"), &format!("{{\"env\":{{\"TOKEN\":\"{SECRET_TEXT}\"}}}}"));
         write(&backup.join(format!("codex/sessions/2026/01/02/rollout-2026-01-02T00-00-00-{THREAD}.jsonl")), &rollout(THREAD));
         backup
+    }
+
+    #[test]
+    fn a_spent_share_does_not_list_the_next_backup() {
+        let fixture = Fixture::new("import-share");
+        let first = backup(&fixture);
+        let second = first.with_file_name("another");
+        write(&second.join(format!("projects/-Users-me-app/{SID}.jsonl")), &claude_lines(SID, 2));
+        for root in [&first, &second] {
+            add(&fixture.db, &plan(&fixture.db, root, &[], "mac").unwrap(), "mac").unwrap();
+        }
+        let imports = pending(&fixture.db).unwrap();
+        assert_eq!(imports.len(), 2);
+        let mut listed = Vec::new();
+        let list = |import: &PendingImport| {
+            listed.push(PathBuf::from(&import.path));
+            Ok(listing(&import.roots))
+        };
+        assert!(run(&fixture.db, &fixture.places, imports, list, &options(1), &|| false).unwrap());
+        assert_eq!(listed, [first]);
+        let _ = fs::remove_dir_all(&fixture.base);
     }
 
     #[test]
@@ -740,12 +760,13 @@ mod tests {
         assert_eq!((status.connected, status.finished_at, status.files), (false, None, 0));
         // Unplugged partway through a pass: what was listed can't be read, so it isn't finished.
         fs::rename(&unplugged, &backup).unwrap();
-        let listed: Vec<_> = pending(&fixture.db).unwrap().into_iter().map(|import| {
+        let imports = pending(&fixture.db).unwrap();
+        let list = |import: &PendingImport| {
             let listed = listing(&import.roots);
-            (import, Ok(listed))
-        }).collect();
-        fs::rename(&backup, &unplugged).unwrap();
-        run(&fixture.db, &fixture.places, &listed, &options(1 << 40), &|| false).unwrap();
+            fs::rename(&backup, &unplugged).unwrap();
+            Ok(listed)
+        };
+        run(&fixture.db, &fixture.places, imports, list, &options(1 << 40), &|| false).unwrap();
         assert!(statuses(&fixture.db).unwrap()[0].finished_at.is_none());
         fs::rename(&unplugged, &backup).unwrap();
 

@@ -83,9 +83,16 @@ impl Sha {
         }
         let whole = data.len() / 64 * 64;
         if whole > 0 {
-            let blocks: Vec<GenericArray<u8, U64>> = data[..whole].chunks_exact(64).map(|block| GenericArray::clone_from_slice(block)).collect();
-            sha2::compress256(&mut self.mid.state, &blocks);
-            self.mid.blocks += blocks.len() as u64;
+            // Keep the conversion to digest's block type bounded even for multi-megabyte chunks.
+            let mut blocks = [GenericArray::<u8, U64>::default(); 64];
+            for piece in data[..whole].chunks(64 * blocks.len()) {
+                let used = &mut blocks[..piece.len() / 64];
+                for (block, bytes) in used.iter_mut().zip(piece.chunks_exact(64)) {
+                    block.copy_from_slice(bytes);
+                }
+                sha2::compress256(&mut self.mid.state, used);
+            }
+            self.mid.blocks += (whole / 64) as u64;
         }
         let rest = &data[whole..];
         self.buf[..rest.len()].copy_from_slice(rest);
@@ -155,6 +162,16 @@ mod tests {
             assert_eq!(sha.finish(), sha256(&data), "{len}");
             assert_eq!(sha.len(), len as u64);
         }
+    }
+
+    #[test]
+    fn a_single_update_can_span_many_block_batches() {
+        let data = vec![42; 64 * 257 + 19];
+        let mut sha = Sha::new();
+        sha.update(&data[..17]);
+        sha.update(&data[17..]);
+        assert_eq!(sha.finish(), sha256(&data));
+        assert_eq!(sha.midstate().len(), 64 * 257);
     }
 
     #[test]
