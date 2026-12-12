@@ -1,6 +1,6 @@
 use super::*;
 use crate::compute::{push_point, SPARK_POINTS};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 #[derive(Deserialize)]
 struct Member {
@@ -44,6 +44,21 @@ pub(in crate::compute) async fn check_identity(
     };
     let members = serde_json::from_str::<PveEnvelope<Vec<Member>>>(&body).map_err(|_| ComputeFailure::Unexpected)?.data;
     Ok(identity(&members).and_then(|m| m.cluster_id.clone()).filter(|s| identifier(s)).map(|id| (id, partial)))
+}
+
+// Empty pools have their own resource row. A limited list may only name pools on guests.
+fn available_pools(rows: &[WireResource], sandbox_pool: &str) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| match row.kind.as_deref()? {
+            "pool" => row.pool.as_deref().or_else(|| row.id.as_deref()?.strip_prefix("pool/")).or(row.name.as_deref()),
+            "lxc" | "qemu" => row.pool.as_deref(),
+            _ => None,
+        })
+        .filter(|&p| p != sandbox_pool && p != "templates" && valid_pool(p))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
 }
 
 fn classify(
@@ -253,6 +268,11 @@ impl Observer {
         Self { policy, dc_id: dc.dc_id.clone(), cluster_id: dc.cluster_id.clone(), ..Default::default() }
     }
 
+    // Alternate endpoints can use tokens with different visibility.
+    pub(in crate::compute) fn reset_backup_access(&mut self) {
+        self.backups = backups::Coverage::default();
+    }
+
     pub(crate) async fn read(&mut self, api: &dyn ComputeGet, now: i64) -> Result<ListedSandboxes, ComputeFailure> {
         self.limited = None;
         let pool = api.scope().unwrap_or(DEFAULT_POOL);
@@ -350,6 +370,7 @@ impl Observer {
                 mapping_at_ms: self.storage.mapping_at(),
                 backups_at_ms,
                 restricted,
+                available_pools: available_pools(&rows, pool),
                 nodes,
                 storage,
                 guests: infrastructure,

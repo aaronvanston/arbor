@@ -40,6 +40,7 @@ impl Live {
             dc_id: dc.dc_id.clone(),
             name: dc.name.clone(),
             endpoint_ids: dc.endpoints.iter().map(|e| e.id.clone()).collect(),
+            endpoint_labels: dc.endpoints.iter().filter_map(|e| Some((e.id.clone(), e.label.clone()?))).collect(),
             active_endpoint: dc.endpoints.iter().find(|e| e.key == self.key)?.id.clone(),
             conflict: observer.conflict,
             identity_confirmed: dc.cluster_id.is_some(),
@@ -72,6 +73,11 @@ pub(super) async fn read_connection(
     // alternates cannot hold the next scheduler tick hostage.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     for (i, key) in keys.iter().enumerate() {
+        if i > 0 {
+            if let Some(observer) = &mut cache.proxmox {
+                observer.reset_backup_access();
+            }
+        }
         let api = ProviderApi::new(provider, key, http);
         let read = if provider.id() == ComputeProviderId::Boat {
             read_provider(provider, &api, read_at, cache).await
@@ -204,6 +210,14 @@ pub(super) async fn pin(dc_id: String, cluster: String) -> Result<(), String> {
     .await
 }
 
+fn display_name(input: &str) -> Result<String, CommandError> {
+    let name = input.trim();
+    if !files::valid_display_name(name) {
+        return Err(CommandError::failed("Use a short name with letters, numbers, spaces, dashes or underscores."));
+    }
+    Ok(name.to_owned())
+}
+
 pub(super) async fn configure(
     app: tauri::AppHandle,
     change: ProxmoxChange,
@@ -214,7 +228,8 @@ pub(super) async fn configure(
     let dcs: Vec<_> = state.lock().providers.values().filter_map(|l| l.dc.clone()).collect();
     let old = match &change {
         ProxmoxChange::Add { .. } => None,
-        ProxmoxChange::Alternate { dc_id }
+        ProxmoxChange::Alternate { dc_id, .. }
+        | ProxmoxChange::Rename { dc_id, .. }
         | ProxmoxChange::Replace { dc_id, .. }
         | ProxmoxChange::Check { dc_id, .. }
         | ProxmoxChange::Disconnect { dc_id, .. } => Some(dcs.iter().find(|d| d.dc_id == *dc_id).ok_or_else(missing)?),
@@ -223,14 +238,12 @@ pub(super) async fn configure(
         old.clone()
     } else {
         let ProxmoxChange::Add { name } = &change else { return Err(missing()) };
-        let name = name.trim();
-        if !files::valid_display_name(name) {
-            return Err(CommandError::failed("Use a short datacenter name with letters, numbers, spaces, dashes or underscores."));
-        }
-        Datacenter { dc_id: files::opaque_id()?, name: name.into(), cluster_id: None, endpoints: vec![], migrated: false }
+        Datacenter { dc_id: files::opaque_id()?, name: display_name(name)?, cluster_id: None, endpoints: vec![], migrated: false }
     };
     let id = Connection::Dc(dc.dc_id.clone());
-    if let ProxmoxChange::Disconnect { endpoint_id, .. } = &change {
+    if let ProxmoxChange::Rename { name, .. } = &change {
+        dc.name = display_name(name)?;
+    } else if let ProxmoxChange::Disconnect { endpoint_id, .. } = &change {
         let count = dc.endpoints.len();
         dc.endpoints.retain(|e| endpoint_id.as_ref().is_some_and(|id| e.id != *id));
         if dc.endpoints.len() == count {
@@ -240,10 +253,21 @@ pub(super) async fn configure(
         if state.lock().providers.get(&id).is_some_and(|l| l.rate_limited_until_ms > now_ms()) {
             return Err(connect_error("Proxmox", ComputeFailure::RateLimited { retry_after_secs: None }));
         }
-        let key = if let ProxmoxChange::Check { endpoint_id, .. } = &change {
-            dc.endpoints.iter().find(|e| e.id == *endpoint_id).ok_or_else(missing)?.key.clone()
-        } else {
-            ComputeKey::new(&key.ok_or_else(missing)?)
+        let label = match &change {
+            ProxmoxChange::Alternate { label, .. } => {
+                if dc.cluster_id.is_none() {
+                    return Err(CommandError::changed("Wait for the datacenter to confirm its cluster ID first."));
+                }
+                label.as_deref().map(display_name).transpose()?
+            }
+            _ => None,
+        };
+        let key = match &change {
+            ProxmoxChange::Check { endpoint_id, .. } =>
+                dc.endpoints.iter().find(|e| e.id == *endpoint_id).ok_or_else(missing)?.key.clone(),
+            ProxmoxChange::Alternate { reuse_token: true, .. } =>
+                proxmox::reuse_token(&key.ok_or_else(missing)?, &dc.endpoints[0].key)?,
+            _ => ComputeKey::new(&key.ok_or_else(missing)?),
         };
         let source = &proxmox::Proxmox;
         check_key_shape(&key)?;
@@ -292,13 +316,13 @@ pub(super) async fn configure(
             return Err(CommandError::failed("Use the same sandbox pool for every endpoint in this datacenter."));
         }
         dc.cluster_id = Some(cluster);
-        if let ProxmoxChange::Replace { endpoint_id, .. } = change {
-            dc.endpoints.iter_mut().find(|e| e.id == endpoint_id).ok_or_else(missing)?.key = key;
+        if let ProxmoxChange::Replace { endpoint_id, .. } = &change {
+            dc.endpoints.iter_mut().find(|e| e.id == *endpoint_id).ok_or_else(missing)?.key = key;
         } else {
             if dc.endpoints.len() >= 8 {
                 return Err(CommandError::failed("Use up to eight endpoints per datacenter."));
             }
-            dc.endpoints.push(Endpoint { id: files::opaque_id()?, key });
+            dc.endpoints.push(Endpoint { id: files::opaque_id()?, label, key });
         }
         for (i, endpoint) in dc.endpoints.iter().enumerate() {
             if dc.endpoints[..i].iter().any(|e| source.api_base_for_key(&e.key) == source.api_base_for_key(&endpoint.key)) {
@@ -317,6 +341,12 @@ pub(super) async fn configure(
         })
     })
     .await?;
+    if matches!(change, ProxmoxChange::Rename { .. }) {
+        // Local edits must not clear an identity conflict or wake the scheduler.
+        state.lock().providers.get_mut(&id).and_then(|live| live.dc.as_mut()).ok_or_else(missing)?.name = dc.name;
+        emit_snapshot(&app);
+        return Ok(state.snapshot(now_ms()));
+    }
     if dc.endpoints.is_empty() {
         state.lock().providers.remove(&id);
         emit_snapshot(&app);
@@ -326,6 +356,9 @@ pub(super) async fn configure(
         if let Some(live) = inner.providers.get_mut(&id) {
             if !dc.endpoints.iter().any(|e| e.key == live.key) {
                 live.key = dc.endpoints[0].key.clone();
+                if let Some(o) = &mut live.cache.proxmox {
+                    o.reset_backup_access();
+                }
             }
             if let Some(o) = &mut live.cache.proxmox {
                 o.cluster_id.clone_from(&dc.cluster_id);

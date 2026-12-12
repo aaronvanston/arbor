@@ -44,6 +44,8 @@ impl std::fmt::Debug for ComputeKey {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Endpoint {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub key: ComputeKey,
 }
 
@@ -117,7 +119,7 @@ fn load(path: &Path) -> Result<(ComputeSecrets, bool), String> {
             dc_id: opaque_id()?,
             name: "Proxmox".into(),
             cluster_id: None,
-            endpoints: vec![Endpoint { id: opaque_id()?, key }],
+            endpoints: vec![Endpoint { id: opaque_id()?, label: None, key }],
             migrated: true,
         });
     }
@@ -125,7 +127,9 @@ fn load(path: &Path) -> Result<(ComputeSecrets, bool), String> {
         if dc.endpoints.is_empty()
             || dc.endpoints.len() > 8
             || dc.endpoints.iter().enumerate().any(|(j, endpoint)| {
-                !super::proxmox::valid_pool(&endpoint.id) || dc.endpoints[..j].iter().any(|e| e.id == endpoint.id)
+                !super::proxmox::valid_pool(&endpoint.id)
+                    || endpoint.label.as_deref().is_some_and(|s| !valid_display_name(s))
+                    || dc.endpoints[..j].iter().any(|e| e.id == endpoint.id)
             })
             || (dc.migrated && file.datacenters[..i].iter().any(|d| d.migrated))
             || (dc.cluster_id.is_none() && (!dc.migrated || file.datacenters.len() != 1 || dc.endpoints.len() != 1))
@@ -303,6 +307,23 @@ mod tests {
             assert!(save_key(&path, ComputeProviderId::Boat, None).is_err());
             fs::remove_dir_all(dir).unwrap();
         }
+    }
+
+    #[test]
+    fn v2_endpoint_labels_are_optional_and_validated_on_load() {
+        let dir = temp_dir("labels");
+        let path = dir.join(SECRETS_FILE);
+        fs::write(&path, r#"{"version":2,"datacenters":[{"dc_id":"lab","name":"Lab","cluster_id":"abc","endpoints":[{"id":"one","key":"SECRET"}]}]}"#).unwrap();
+        let label = |s: &str| update_secrets(&path, |file| {
+            file.datacenters[0].endpoints[0].label = Some(s.into());
+            Ok(())
+        }).unwrap();
+        assert!(read_secrets(&path).unwrap().datacenters[0].endpoints[0].label.is_none());
+        label("West");
+        assert_eq!(read_secrets(&path).unwrap().datacenters[0].endpoints[0].label.as_deref(), Some("West"));
+        label("https://SECRET.example.com");
+        assert!(!read_secrets(&path).unwrap_err().contains("SECRET"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

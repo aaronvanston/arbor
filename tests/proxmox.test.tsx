@@ -13,7 +13,9 @@ import { alertDestination, infrastructureFocus } from '../src/services/alertHist
 import { providerTone } from '../src/services/computeGlance';
 import { findSandbox, runningCount } from '../src/services/compute';
 import { computeAlertNotification, nextComputeAlerts } from '../src/services/computeAlerts';
-import { monitoringDraft, serviceId, staleBackup, storageId, templateParity, warmCapacity } from '../src/services/proxmox';
+import { formatDateTime } from '../src/lib/format';
+import { matchRunning, monitoringKey, monitoringOptions, setTarget, toggleItem, validMonitoring } from '../src/services/proxmoxSettings';
+import { serviceId, staleBackup, storageId, templateParity, warmCapacity } from '../src/services/proxmox';
 import { nextInfrastructure, type InfrastructureHistory } from '../src/services/proxmoxAlerts';
 import { currentView, pushView, startHistory, stepHistory } from '../src/services/viewHistory';
 import { itemAt, present } from './support/items';
@@ -51,7 +53,7 @@ describe('Proxmox monitoring', () => {
     const settings = (enabled: boolean) =>
       renderToStaticMarkup(
         <I18nProvider>
-          <MonitoringSettings dcId="dc-a" policy={{ ...policy, enabled }} restricted={false} />
+          <MonitoringSettings dcId="dc-a" policy={{ ...policy, enabled }} inventory={null} />
         </I18nProvider>,
       );
     expect(settings(false)).toContain('Monitor infrastructure');
@@ -59,16 +61,68 @@ describe('Proxmox monitoring', () => {
     for (const id of ['monitor', 'service-pools', 'warm-targets', 'backup-exemptions'])
       expect(settings(true)).toContain(`data-setting-id="compute.${id}"`);
     const target = { environment: 'base', count: 2 };
-    expect(monitoringDraft(' core, core, web ', [target], '200, 201')).toEqual({
-      enabled: true,
-      servicePools: ['core', 'web'],
-      warmTargets: [target],
-      backupExemptions: [200, 201],
-    });
-    expect(monitoringDraft('bad/pool', [], '')).toBeNull();
-    expect(monitoringDraft('', [target, target], '')).toBeNull();
-    expect(monitoringDraft('', [{ ...target, count: 0 }], '')).toBeNull();
-    expect(monitoringDraft('', [], '-2')).toBeNull();
+    expect(validMonitoring({ ...policy, servicePools: ['core', 'web'], warmTargets: [target], backupExemptions: [201] })).toBe(true);
+    expect(validMonitoring({ ...policy, servicePools: ['bad/pool'] })).toBe(false);
+    expect(validMonitoring({ ...policy, warmTargets: [target, target] })).toBe(false);
+    expect(validMonitoring({ ...policy, warmTargets: [{ ...target, count: 0 }] })).toBe(false);
+    expect(validMonitoring({ ...policy, backupExemptions: [-2] })).toBe(false);
+  });
+
+  it('merges discovery with saved choices, excludes expired standbys and omits zero targets', () => {
+    const { inventory, monitoring } = itemAt(mockDatacenter('dc-auditor', NOW).datacenters, 0);
+    const dc = present(inventory);
+    monitoring.servicePools.push('remote');
+    monitoring.warmTargets.push({ environment: 'undeployed', count: 2 });
+    itemAt(dc.guests, 2).expiresAtMs = dc.resourcesAtMs;
+    itemAt(dc.guests, 3).power = 'stopped';
+    const draft = { ...monitoring, servicePools: ['web'], warmTargets: setTarget(monitoring.warmTargets, 'base', 0) };
+    const options = monitoringOptions(dc, monitoring, draft);
+    expect(options.pools).toEqual(['core', 'remote', 'web']);
+    expect(options.services.map((g) => g.name)).toEqual(['core-ops', 'cache']);
+    expect(options.missing).toEqual([205]);
+    expect(options.environments).toEqual([
+      { environment: 'base', count: 0, running: 2 },
+      { environment: 'undeployed', count: 2, running: 0 },
+      { environment: 'web', count: 0, running: 0 },
+    ]);
+    expect(draft.warmTargets).toEqual([{ environment: 'undeployed', count: 2 }]);
+    expect(matchRunning(options.environments)).toEqual([{ environment: 'base', count: 2 }, { environment: 'undeployed', count: 2 }]);
+    expect(monitoringKey(draft)).not.toBe(monitoringKey(monitoring));
+    expect(monitoringKey({
+      ...monitoring,
+      warmTargets: setTarget(draft.warmTargets, 'base', 4),
+      backupExemptions: toggleItem(toggleItem(monitoring.backupExemptions, 202), 202),
+    })).toBe(monitoringKey(monitoring));
+    expect(monitoringOptions(null, monitoring, monitoring).missing).toEqual([202, 205]);
+  });
+
+  it('shows verified task time without a size and never judges archive age from auditor task scans', () => {
+    const { inventory, monitoring } = itemAt(mockDatacenter('dc-auditor', NOW).datacenters, 0);
+    const dc = present(inventory);
+    const service = guest(dc);
+    const evidence = present(service.backup);
+    expect(evidence.archivesAtMs).toBeNull();
+    expect(evidence.size).toBeNull();
+    const html = renderToStaticMarkup(<I18nProvider>
+      <Datacenter dc={dc} policy={monitoring} nowMs={NOW} stale={false} />
+    </I18nProvider>);
+    expect(html).toContain(`<div>${formatDateTime(present(evidence.lastAtMs))}</div></td>`);
+    expect(html).not.toContain('Backup overdue');
+    expect(staleBackup(service)).toBeNull();
+    for (const lastAtMs of [null, NOW - 72 * 60 * minute]) {
+      const engine = monitor('dc-auditor', (d) => {
+        const backup = present(guest(d).backup);
+        backup.lastAtMs = lastAtMs;
+        backup.expectedAtMs = NOW - 24 * 60 * minute;
+      });
+      expect(engine.read(0)).toEqual([]);
+      expect(engine.read(10)).toEqual([]);
+      expect(engine.read(20)).toEqual([]);
+      expect(engine.open()).toEqual([]);
+    }
+    const failed = monitor('dc-auditor', (d) => { present(guest(d).backup).failedAtMs = NOW - minute; });
+    failed.read(0);
+    expect(failed.read(10)).toEqual(['backupFailed:warning']);
   });
 
   it('shows the DC without sandbox columns or actions and never counts guests as sandboxes', () => {

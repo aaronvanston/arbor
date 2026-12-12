@@ -4552,12 +4552,13 @@ export type ProxmoxBackup = {
   daily: boolean,
 };
 
-export type ProxmoxChange = { "kind": "add", name: string, } | { "kind": "alternate", dcId: string, } | { "kind": "replace", dcId: string, endpointId: string, } | { "kind": "check", dcId: string, endpointId: string, } | { "kind": "disconnect", dcId: string, endpointId: string | null, };
+export type ProxmoxChange = { "kind": "add", name: string, } | { "kind": "alternate", dcId: string, label: string | null, reuseToken: boolean, } | { "kind": "rename", dcId: string, name: string, } | { "kind": "replace", dcId: string, endpointId: string, } | { "kind": "check", dcId: string, endpointId: string, } | { "kind": "disconnect", dcId: string, endpointId: string | null, };
 
 export type ProxmoxDatacenter = {
   dcId: string,
   name: string,
   endpointIds: Array<string>,
+  endpointLabels: { [key in string]: string },
   activeEndpoint: string,
   conflict: boolean,
   identityConfirmed: boolean,
@@ -4614,6 +4615,7 @@ export type ProxmoxInventory = {
   mappingAtMs: number | null,
   backupsAtMs: number | null,
   restricted: boolean,
+  availablePools: Array<string>,
   nodes: Array<ProxmoxNode>,
   storage: Array<ProxmoxStorage>,
   /**

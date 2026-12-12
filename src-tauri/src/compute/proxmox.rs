@@ -180,6 +180,19 @@ fn parse_key(raw: &str) -> Option<ParsedKey<'_>> {
     Some(ParsedKey { origin, token, pool, tls_mode })
 }
 
+/// The caller supplies only the new origin. Neither the saved token nor its scope leaves Rust.
+pub(super) fn reuse_token(host: &str, primary: &ComputeKey) -> Result<ComputeKey, CommandError> {
+    let invalid = || CommandError::failed("Enter an HTTPS host URL without credentials, a path or a query.");
+    let host = host.trim();
+    if !host.starts_with("https://") || host.contains(['|', '\\', '@']) || !host.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(invalid());
+    }
+    let saved = parse_key(primary.expose()).ok_or_else(|| CommandError::failed("Replace the primary endpoint’s token first."))?;
+    let key = ComputeKey::new(&format!("{host}|{}|{}", saved.token, saved.pool));
+    parse_key(key.expose()).ok_or_else(invalid)?;
+    Ok(key)
+}
+
 pub(super) fn locator(id: &str) -> Option<(Option<&str>, u32)> {
     let tail = id.strip_prefix("pve:")?;
     let (dc, number) = match tail.split_once(':') {
@@ -201,7 +214,12 @@ pub(crate) fn is_sandbox_id(id: &str) -> bool {
 pub(crate) fn allows(path: &str) -> bool {
     if matches!(
         path,
-        "/cluster/status" | "/cluster/resources" | "/cluster/resources?type=vm" | "/storage?type=lvmthin" | "/cluster/backup"
+        "/access/permissions"
+            | "/cluster/status"
+            | "/cluster/resources"
+            | "/cluster/resources?type=vm"
+            | "/storage?type=lvmthin"
+            | "/cluster/backup"
     ) {
         return true;
     }
@@ -302,6 +320,7 @@ struct PveEnvelope<T> {
 
 #[derive(Deserialize)]
 struct WireResource {
+    id: Option<String>,
     #[serde(default)]
     vmid: Option<u32>,
     #[serde(default, rename = "type")]
@@ -468,7 +487,7 @@ impl ComputeProvider for Proxmox {
         if parse_key(key.expose()).is_some() {
             Ok(())
         } else {
-            Err(CommandError::failed("Use https://<host>:8006|<user>@<realm>!<token>=<secret> (and optional |<pool>)."))
+            Err(CommandError::failed("Check the HTTPS host URL, API token ID, secret and sandbox pool."))
         }
     }
 
@@ -605,6 +624,7 @@ mod tests {
             "/cluster/status",
             "/cluster/resources",
             "/storage?type=lvmthin",
+            "/access/permissions",
             "/cluster/backup",
             "/cluster/backup/job-1/included_volumes",
             "/nodes/node-a/tasks?typefilter=vzdump&since=1723321000&limit=200",
@@ -633,6 +653,8 @@ mod tests {
             "/storage/fast",
             "/nodes/node-a/disks/lvmthin/",
             "/access/users",
+            "/access/permissions?userid=other",
+            "/access/permissions/",
             "/pools/infra",
             "/nodes/pve-01/lxc/500/status/stop",
             "/nodes/pve-01/lxc/500/config?x=1",

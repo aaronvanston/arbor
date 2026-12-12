@@ -8,6 +8,7 @@ import { I18nProvider, translate } from '../src/i18n';
 import type { CommandError } from '../src/native/types';
 import {
   ComputeSettingsPage,
+  ProxmoxConnectionForm,
   LINK_LABELS,
   LOAD_KEY_COMMANDS,
   linkCommand,
@@ -52,11 +53,48 @@ describe('Settings › Compute', () => {
     const html = show('dc-multi');
     const words = text(html);
     expect(html.match(/data-provider="proxmox"/g)).toHaveLength(1);
-    for (const label of ['Orchard', 'Meadow', 'Add datacenter', 'Add alternate endpoint', 'Replace credentials', 'Check connection']) {
+    for (const label of ['Orchard', 'Meadow', 'Add datacenter', 'Add failover endpoint', 'Replace', 'Check']) {
       expect(words).toContain(label);
     }
     expect(html.match(/data-setting-id="compute.endpoints"/g)).toHaveLength(2);
     expect(html).not.toContain('type="password"');
+  });
+
+  it('shows named services, discovered targets, removable exemptions and a quiet saved state', () => {
+    const html = show('dc-auditor');
+    const words = text(html);
+    for (const label of ['node-a', 'CLI ID', 'Connection &amp; failover', 'Primary endpoint', 'Active', 'core', 'web',
+      'Match running', '4 running', '0 running', 'core-ops', 'CT 201', 'VM 202', 'Exempt', 'ID 205', 'Add pool', 'Add environment', 'Exempt ID']) {
+      expect(words).toContain(label);
+    }
+    expect(html).toContain('aria-label="Rename datacenter"');
+    expect(html).toContain('aria-label="Standby target for base"');
+    expect(html).toContain('aria-label="Backup alerts for cache · VM 202"');
+    expect(html).toContain('aria-pressed="true"');
+    expect(words).not.toContain('Unsaved changes');
+    expect(html).not.toContain('>Save</button>');
+    expect(words).not.toContain('separated by commas');
+    const failover = text(show('dc-failover'));
+    expect(failover).toContain('Primary endpoint Standby');
+    expect(failover).toContain('West Active');
+    expect(failover).toContain('2 nodes');
+  });
+
+  it('uses just a host and label for token reuse and offers a read-only command for separate credentials', () => {
+    const form = (reuseToken: boolean) => renderToStaticMarkup(<I18nProvider>
+      <ProxmoxConnectionForm change={{ kind: 'alternate', dcId: 'lab', reuseToken, label: null }}
+        title="Failover" description="" done="" submit="Connect" />
+    </I18nProvider>);
+    const reuse = form(true);
+    expect(reuse).toContain('Host URL');
+    expect(reuse).toContain('Label (optional)');
+    expect(reuse).not.toContain('type="password"');
+    expect(reuse).not.toContain('API token ID');
+    expect(reuse).not.toContain('pveum');
+    const own = form(false);
+    expect(own).toContain('type="password"');
+    expect(own).toContain('API token ID');
+    expect(own).toMatch(/pveum user token add .*PVEAuditor/);
   });
 
   it('renders each provider in its own card with setup commands and structured Proxmox fields before anything is connected', () => {
@@ -97,7 +135,7 @@ describe('Settings › Compute', () => {
     expect(words).toContain('Host URL');
     expect(words).toContain('API token ID');
     expect(words).toContain('Token secret');
-    expect(words).toContain('Pool');
+    expect(words).toContain('Sandbox pool');
     expect(html).toMatch(/<input[^>]*type="password"[^>]*aria-label="Proxmox token secret"/);
     // What linking is for is said from the start; its commands wait for a provider that lists sandboxes.
     expect(words).toContain('Tell Arbor when an agent creates one');
@@ -345,6 +383,36 @@ describe('the pasted key (SECRET)', () => {
     }
   });
 
+  it('sends only the failover host for reuse and rejects invalid fields before invoking Rust', async () => {
+    const { restore, stored, logged } = watch();
+    try {
+      const calls = mockCommands({ configure_proxmox: () => computeScenarioSnapshot('dc', Date.now()) });
+      const fields = () => ({
+        host: { value: 'https://secondary.example.com:8006' }, tokenId: { value: 'reader@lab!audit' },
+        secret: { value: PVE_SECRET }, pool: { value: 'jobs' },
+      });
+      const change = { kind: 'alternate' as const, dcId: 'lab', reuseToken: true, label: 'West' };
+      for (const [field, value] of [['host', 'http://wrong.example.com'], ['host', 'https://host.example.com?query'],
+        ['tokenId', 'invalid'], ['secret', 'a|b'], ['pool', 'bad/pool']] as const) {
+        const bad = fields();
+        bad[field].value = value;
+        expect(await submitProxmoxConnection(bad, { ...change, reuseToken: false })).toEqual({ ok: false, kind: 'invalid', field });
+        expect(bad.secret.value).toBe('');
+      }
+      expect(await submitProxmoxConnection(fields(), { ...change, label: 'https://wrong.example.com' })).toMatchObject({ field: 'label' });
+      expect(calls).toHaveLength(0);
+      const good = fields();
+      const saving = submitProxmoxConnection(good, change);
+      expect(good.secret.value).toBe('');
+      expect(await saving).toEqual({ ok: true });
+      expect(calls.find((c) => c.command === 'configure_proxmox')?.args).toEqual({ change, key: 'https://secondary.example.com:8006' });
+      expect(JSON.stringify([calls, currentCompute(), [...stored], logged])).not.toContain(PVE_SECRET);
+      expect(JSON.stringify([currentCompute(), [...stored], logged])).not.toContain('secondary.example.com');
+    } finally {
+      restore();
+    }
+  });
+
   it('assembles structured Proxmox fields and clears the secret immediately on success or failure', async () => {
     const { stored, win, logged, restore } = watch();
     try {
@@ -376,7 +444,7 @@ describe('the pasted key (SECRET)', () => {
       expect(JSON.stringify(win.__mockLog ?? [])).not.toContain(PVE_SECRET);
 
       const edits = mockCommands({ configure_proxmox: () => computeScenarioSnapshot('dc-multi', Date.now()) });
-      const alternate = { kind: 'alternate' as const, dcId: 'dc-b' };
+      const alternate = { kind: 'alternate' as const, dcId: 'dc-b', label: null, reuseToken: false };
       const extra = { host: { value: `https://lab.example.com|reader@lab!audit=${PVE_SECRET}` },
         tokenId: { value: '' }, secret: { value: '' }, pool: { value: '' },
       };

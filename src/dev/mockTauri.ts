@@ -40,6 +40,7 @@
  * `?page=compute` starts on Compute, `?page=compute:boat` or `?page=compute:proxmox` on one provider's sandboxes and
  * `?page=compute:boat:bx_4k2m9xqa` or `?page=compute:proxmox:pve:dc-a:500` on one sandbox's page (with a `?compute=` scenario that has a provider connected);
  * `?dcerror=save|open` fails a monitoring save or opening a guest. `dc-restricted` also leaves sandbox auto-stop unknown.
+ * `?compute=dc-auditor` shows task-only backups, a migrated name and saved exemptions. `dc-failover` has a labeled endpoint.
  * `?compute=dc-multi` has two standalone datacenters with VMID 500. `dc-failed-backup`, `dc-stale-backup`, `dc-no-archives`, `dc-parity`,
  * `dc-offline`, `dc-failover` and `dc-conflict` exercise evidence, rollout and endpoint states. `?computeconnect=duplicate`
  * or `?computeconnect=partial` exercises connection errors.

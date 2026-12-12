@@ -71,7 +71,7 @@ function ServiceRow({ dc, guest, policy, onOpen }: Pick<Props, 'dc' | 'policy' |
   const label = t('compute.openIn', { provider: computeProviderName('proxmox') });
   const open = () => void openGuest(target).catch(() => toast({ kind: 'error', title: t('compute.dc.openFailed') }));
   const exempt = backupExempt(guest, policy);
-  const overdue = staleBackup(guest);
+  const overdue = !exempt && staleBackup(guest);
   return (
     <TableRow id={focusId(dc, 'service', serviceId(guest))} tabIndex={-1} className="focus:bg-accent">
       <TableCell>
@@ -133,12 +133,12 @@ function ServiceRow({ dc, guest, policy, onOpen }: Pick<Props, 'dc' | 'policy' |
         {guest.backup?.lastAtMs ? (
           <>
             <div>{formatDateTime(guest.backup.lastAtMs)}</div>
-            <span className="text-xs text-muted-foreground">{bytes(guest.backup.size)}</span>
+            {guest.backup.size !== null && <span className="text-xs text-muted-foreground">{bytes(guest.backup.size)}</span>}
           </>
         ) : (
           unknown
         )}
-        {guest.backup?.failedAtMs && <div className="text-xs text-error-foreground">{t('compute.dc.failed')}</div>}
+        {!exempt && guest.backup?.failedAtMs && <div className="text-xs text-error-foreground">{t('compute.dc.failed')}</div>}
         {overdue && (
           <div className={cn('text-xs', overdue === 'critical' ? 'text-error-foreground' : 'text-warning-foreground')}>
             {t('compute.dc.overdue')}

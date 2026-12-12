@@ -205,6 +205,7 @@ pub(crate) struct ProxmoxInventory {
     #[ts(type = "number | null")]
     pub backups_at_ms: Option<i64>,
     pub restricted: bool,
+    pub available_pools: Vec<String>,
     pub nodes: Vec<ProxmoxNode>,
     pub storage: Vec<ProxmoxStorage>,
     /// Sandboxes have a single projection: the existing Compute list.
@@ -217,6 +218,7 @@ pub(crate) struct ProxmoxDatacenter {
     pub dc_id: String,
     pub name: String,
     pub endpoint_ids: Vec<String>,
+    pub endpoint_labels: std::collections::BTreeMap<String, String>,
     pub active_endpoint: String,
     pub conflict: bool,
     pub identity_confirmed: bool,
@@ -234,7 +236,13 @@ pub(crate) struct ProxmoxDatacenter {
 #[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
 pub(crate) enum ProxmoxChange {
     Add { name: String },
-    Alternate { dc_id: String },
+    Alternate {
+        dc_id: String,
+        label: Option<String>,
+        #[serde(default)]
+        reuse_token: bool,
+    },
+    Rename { dc_id: String, name: String },
     Replace { dc_id: String, endpoint_id: String },
     Check { dc_id: String, endpoint_id: String },
     Disconnect { dc_id: String, endpoint_id: Option<String> },

@@ -54,6 +54,8 @@ volume is evidence of coverage, not of a successful backup. An incomplete scan c
 One sidebar provider can have several datacenters. Each has its own scheduler state, observation clocks, claims and
 monitoring policy in config.toml. The old origin fingerprint applies only to the migrated connection. Sandbox-only
 reads check cluster identity but don’t collect infrastructure. An alternate must match the pinned cluster ID and pool.
+Reusing a token sends only the new HTTPS host from the window. Rust uses the primary credential and pool to check
+that host, so it must be trusted before the identity check. Endpoint labels are user input, never derived from an origin.
 A changed identity pauses the connection until the user removes or replaces the endpoint; never guess continuity from
 names or VMIDs. Only one endpoint supplies a list; a rate limit applies across all of them. With monitoring on, one resource list supplies
 both projections. Only the sandbox pool can supply sandboxes, never templates, warm standbys or ambiguous guests. The
@@ -65,9 +67,12 @@ can activate a store, so known outages aren't probed. Reused readings and link e
 clear it. The background monitor measures sustained conditions between distinct successes from the relevant source,
 suppresses descendant failures during a parent outage and requires two good readings for recovery. Missing backup
 coverage and template parity are history-only. A task with no single guest ID can invalidate cached archive evidence
-but cannot identify a failed service. Storage content reads require positive availability and use only archives from
-the current registration. A complete scan with no matching archive counts from registration for daily jobs; an
-incomplete scan says nothing about lateness.
+but cannot identify a service outcome. Proxmox silently filters archives from successful content reads, even for
+PVEAuditor. Each coverage scan reduces `/access/permissions` to readable guest and store pairs. A store needs
+`Datastore.Allocate` or both `Datastore.AllocateSpace` on the store and `VM.Backup` on the guest. Changing credentials
+invalidates that evidence. Only an available, readable store is queried. Without access, the latest successful
+single-guest task started in the current registration can supply the last backup time, with no size or archive clock.
+Only complete archive scans establish lateness. An empty one counts from registration for daily jobs.
 
 ## What's kept
 

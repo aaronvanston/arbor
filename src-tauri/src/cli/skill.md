@@ -168,7 +168,9 @@ arbor call link-compute-sandbox provider=proxmox sandboxId=pve:<dc-id>:500 machi
 status and read time. `inventory` requires **Monitor infrastructure** in Settings › Compute. Use the
 exact `pve:<dc-id>:<vmid>` ID from the provider’s `sandboxes` for links, unlinking and history. Only link and unlink
 accept `pve:<vmid>` when unambiguous. With multiple datacenters, disconnect one in Settings, not via the CLI.
-`backup.lastAtMs` is the last retained archive observed for this registration, not proof of recoverability.
+`inventory.availablePools` lists discovered service pool choices. `endpointLabels` contains only user-supplied labels.
+`backup.lastAtMs` can come from a retained archive or, without archive access, a successful single-guest task.
+Only `archivesAtMs` indicates a complete listing. A missing value leaves backup freshness unknown.
 This inventory is read-only. Only link sandboxes, never services, warm standbys or templates.
 Check the observation times: a missing value means unknown, `ttlUnknown` is not disabled auto-stop, available RAM
 isn't a placement guarantee, and `covered` means inclusion in an enabled backup job, not a successful restore.

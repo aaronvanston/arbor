@@ -66,14 +66,16 @@ function monitoredInventory(provider: ProxmoxDatacenter, policy: ProxmoxMonitori
   const inventory = provider.inventory ?? mockDatacenter('dc', observedAt).datacenters[0]?.inventory ?? null;
   if (inventory) {
     inventory.dcId = provider.dcId;
-    for (const guest of inventory.guests) guest.target.dcId = provider.dcId;
-  }
-  if (inventory && !policy.servicePools.includes('core')) {
     for (const guest of inventory.guests) {
-      if (guest.role === 'service') {
+      guest.target.dcId = provider.dcId;
+      if (guest.role === 'service' && !policy.servicePools.includes('core')) {
         guest.role = 'otherPersistent';
         guest.points = [];
         guest.covered = null;
+        guest.backup = null;
+      } else if (guest.role === 'otherPersistent' && policy.servicePools.includes('web')) {
+        guest.role = 'service';
+        guest.covered = false;
       }
     }
   }
@@ -158,21 +160,30 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
     return snapshot();
   },
   configure_proxmox: ({ change }) => {
-    if (connectFlag === 'refused' || connectFlag === 'unreachable') throw { kind: connectFlag, message: 'Connection failed.' };
-    if (connectFlag === 'duplicate') throw { kind: 'changed', message: 'This cluster is already connected.' };
-    if (connectFlag === 'partial') throw { kind: 'failed', message: 'Partial visibility. Check token permissions.' };
-    edited ??= snapshot().providers.find((p) => p.id === 'proxmox')?.datacenters ?? [];
+    if (change.kind !== 'rename' && change.kind !== 'disconnect') {
+      if (connectFlag === 'refused' || connectFlag === 'unreachable') throw { kind: connectFlag, message: 'Connection failed.' };
+      if (connectFlag === 'duplicate') throw { kind: 'changed', message: 'This cluster is already connected.' };
+      if (connectFlag === 'partial') throw { kind: 'failed', message: 'Partial visibility. Check token permissions.' };
+    }
+    // Start from the unfiltered inventory so a later pool selection can restore its services.
+    edited ??= activeProviders(observedAt).find((p) => p.id === 'proxmox')?.datacenters ?? [];
     if (change.kind === 'add') {
       const dc = mockProxmoxProvider(observedAt).datacenters[0];
       if (dc) edited.push({ ...dc, name: change.name, dcId: edited.length ? `new-${++sequence}` : dc.dcId });
     } else {
       const dc = edited.find((d) => d.dcId === change.dcId);
       if (!dc) throw { kind: 'changed', message: 'Datacenter disconnected.' };
-      if (change.kind === 'alternate') dc.endpointIds.push(`endpoint-${++sequence}`);
+      if (change.kind === 'rename') dc.name = change.name;
+      if (change.kind === 'alternate') {
+        const id = `endpoint-${++sequence}`;
+        dc.endpointIds.push(id);
+        if (change.label) dc.endpointLabels[id] = change.label;
+      }
       if (change.kind === 'replace') { dc.conflict = false; dc.status = 'ok'; }
       if (change.kind === 'check' && dc.inventory?.restricted) throw { kind: 'failed', message: 'Partial visibility. Check token permissions.' };
       if (change.kind === 'check' && dc.conflict) throw { kind: 'changed', message: 'Cluster ID changed.' };
       if (change.kind === 'disconnect') {
+        if (change.endpointId) delete dc.endpointLabels[change.endpointId];
         dc.endpointIds = dc.endpointIds.filter((id) => change.endpointId && id !== change.endpointId);
         if (!dc.endpointIds.length) edited = edited.filter((d) => d !== dc);
         else dc.activeEndpoint = dc.endpointIds[0] ?? dc.activeEndpoint;

@@ -44,7 +44,7 @@ export const COMPUTE_PROVIDERS: Readonly<Record<ComputeProviderId, ComputeProvid
     name: 'Proxmox',
     kind: 'selfHosted',
     keyPlaceholder: 'https://pve.lan:8006|root@pam!arbor=secret',
-    readOnlyKeyCommand: 'pveum user token add root@pam arbor --privsep 1 \\\n  && pveum acl modify / -token "root@pam!arbor" -role PVEAuditor',
+    readOnlyKeyCommand: "pveum user token add root@pam arbor --privsep 1 && pveum acl modify / -token 'root@pam!arbor' -role PVEAuditor",
     limitsScope: null,
   },
 };

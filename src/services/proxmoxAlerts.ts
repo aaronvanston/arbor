@@ -149,7 +149,7 @@ function readings(provider: ProxmoxDatacenter, now: number): Reading[] {
     }
     if (guest.covered !== null && dc.backupsAtMs !== null && !backupExempt(guest, policy)) {
       const evidence = guest.backup;
-      if (guest.covered && evidence?.tasksAtMs) {
+      if (guest.covered && evidence?.tasksAtMs != null) {
         result.push({
           ...base,
           condition: 'backupFailed',
@@ -165,8 +165,7 @@ function readings(provider: ProxmoxDatacenter, now: number): Reading[] {
       const stale = staleBackup(guest);
       if (
         stale !== null &&
-        evidence?.archivesAtMs &&
-        evidence.stores.length &&
+        evidence?.archivesAtMs != null &&
         evidence.stores.every((name) =>
           dc.storage.some((s) => s.name === name && s.enabled && s.active && (s.shared || s.nodes.includes(guest.node ?? ''))),
         )

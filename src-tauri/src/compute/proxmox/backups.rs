@@ -31,6 +31,33 @@ struct Volume {
     included: Option<bool>,
 }
 
+// PVE silently removes inaccessible volumes from a successful listing. Only these
+// three privileges affect backup visibility. Discard the path map after reducing it
+// to allowed (guest, store) pairs for the current coverage scan.
+#[derive(Deserialize)]
+struct Privileges {
+    #[serde(default, rename = "Datastore.Allocate", deserialize_with = "flag")]
+    allocate: Option<bool>,
+    #[serde(default, rename = "Datastore.AllocateSpace", deserialize_with = "flag")]
+    space: Option<bool>,
+    #[serde(default, rename = "VM.Backup", deserialize_with = "flag")]
+    backup: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct Permissions(HashMap<String, Privileges>);
+
+impl Permissions {
+    fn can_list(&self, id: u32, store: &str) -> bool {
+        let granted = |parent: &str, path: String, privilege: fn(&Privileges) -> Option<bool>| {
+            [path.as_str(), parent, "/"].into_iter().find_map(|p| self.0.get(p).and_then(privilege)) == Some(true)
+        };
+        granted("/storage", format!("/storage/{store}"), |p| p.allocate)
+            || (granted("/storage", format!("/storage/{store}"), |p| p.space)
+                && granted("/vms", format!("/vms/{id}"), |p| p.backup))
+    }
+}
+
 #[derive(Default, Clone)]
 pub(super) struct Coverage {
     services: Vec<ProxmoxGuestRef>,
@@ -38,6 +65,7 @@ pub(super) struct Coverage {
     pending: VecDeque<Job>,
     policies: HashMap<u32, Vec<Job>>,
     tasks: BTreeMap<String, TaskRead>,
+    allowed: HashSet<(u32, String)>,
     archives: HashMap<(u32, String), ArchiveRead>,
     expected: HashMap<(u32, String), (Option<i64>, Option<i64>)>,
     covered: HashSet<u32>,
@@ -61,6 +89,7 @@ impl Coverage {
             self.complete = None;
             self.covered.clear();
             self.policies.clear();
+            self.allowed.clear();
             let jobs = api.optional::<Vec<Job>>("/cluster/backup").await?;
             if jobs
                 .iter()
@@ -105,6 +134,7 @@ impl Coverage {
             if self.pending.is_empty() {
                 self.complete = Some(now);
                 self.attempted = Some(now);
+                self.refresh_access(api).await;
             }
         }
         let at = self.complete?;
@@ -189,6 +219,20 @@ struct ArchiveRead {
 }
 
 impl Coverage {
+    async fn refresh_access(&mut self, api: &Reads<'_>) {
+        if self.policies.is_empty() {
+            return;
+        }
+        let Some(permissions) = api.optional::<Permissions>("/access/permissions").await else { return };
+        for (&id, jobs) in &self.policies {
+            for store in jobs.iter().filter_map(|job| job.storage.as_ref()) {
+                if permissions.can_list(id, store) {
+                    self.allowed.insert((id, store.clone()));
+                }
+            }
+        }
+    }
+
     async fn refresh_tasks(&mut self, api: &Reads<'_>, nodes: &[ProxmoxNode], now: i64) {
         self.tasks.retain(|name, _| nodes.iter().any(|n| n.name == *name && n.online == Some(true)));
         let mut due = Vec::new();
@@ -261,10 +305,17 @@ impl Coverage {
                 evidence.tasks_at_ms = Some(at);
                 let latest = tasks.iter().filter(|t| t.guest == Some(id) && t.start >= registered).max_by_key(|t| (t.end, t.ok));
                 evidence.failed_at_ms = latest.filter(|o| !o.ok).map(|o| o.end);
+                if jobs.iter().any(|job| job.storage.as_ref().is_none_or(|s| !self.allowed.contains(&(id, s.clone())))) {
+                    evidence.last_at_ms = latest.filter(|o| o.ok).map(|o| o.end);
+                }
             }
             // A bulk completion invalidates content caches, but cannot establish a guest outcome.
             let completed = tasks.iter().filter(|t| t.guest.is_none() || t.guest == Some(id)).map(|t| t.end).max().unwrap_or_default();
             for name in &evidence.stores {
+                let key = (id, name.clone());
+                if !self.allowed.contains(&key) {
+                    continue;
+                }
                 let Some(store) = stores
                     .iter()
                     .find(|s| s.name == *name && (s.shared == Some(true) || guest.node.as_ref().is_some_and(|n| s.nodes.contains(n))))
@@ -275,7 +326,6 @@ impl Coverage {
                     continue;
                 }
                 let Some(node) = store.read_node.as_ref() else { continue };
-                let key = (id, name.clone());
                 active.insert(key.clone());
                 let previous = self.archives.entry(key.clone()).or_default();
                 let at = previous.attempted;
@@ -329,8 +379,10 @@ impl Coverage {
                 e.archives_at_ms = reads.iter().map(|r| r.attempted).min();
             }
             if let Some((at, size)) = reads.iter().filter_map(|r| r.last).max_by_key(|(at, _)| *at) {
-                e.last_at_ms = Some(at);
-                e.size = size;
+                if e.last_at_ms.is_none_or(|last| at >= last) {
+                    e.last_at_ms = Some(at);
+                    e.size = size;
+                }
                 if e.failed_at_ms.is_some_and(|failure| at > failure) {
                     e.failed_at_ms = None;
                 }

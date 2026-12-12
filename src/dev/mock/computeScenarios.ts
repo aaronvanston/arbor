@@ -14,7 +14,7 @@ import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbo
 export const COMPUTE_SCENARIOS = [
   'none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
   'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working',
-  'dc-multi', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
+  'dc-multi', 'dc-auditor', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
   'dc', 'dc-warm', 'dc-stopped', 'dc-thin', 'dc-restricted', 'dc-empty', 'dc-stale', 'dc-quorum', 'dc-backup', 'dc-memory', 'dc-nas', 'dc-pending',
 ] as const;
 export type ComputeScenario = typeof COMPUTE_SCENARIOS[number];
@@ -336,7 +336,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
     runOutAtMs: null,
     periodEndMs: null,
     datacenters: [{ dcId: 'dc-a', name: 'Orchard', inventory: null, status: 'ok', listPartial: false,
-      attemptedAtMs: now - 15_000, checkedAtMs: now - 15_000, conflict: false, identityConfirmed: true, endpointIds: ['primary'], activeEndpoint: 'primary',
+      attemptedAtMs: now - 15_000, checkedAtMs: now - 15_000, conflict: false, identityConfirmed: true, endpointIds: ['primary'], endpointLabels: {}, activeEndpoint: 'primary',
       monitoring: { enabled: false, servicePools: [], warmTargets: [], backupExemptions: [] } }],
     listPartial: false,
     sandboxes,
@@ -347,7 +347,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
 export function computeScenarioSnapshot(scenario: ComputeScenario, now: number): ComputeSnapshot {
   const typical = () => typicalSeeds(now).map((seed) => sandbox(seed, now));
   switch (scenario) {
-    case 'dc-multi': case 'dc-failed-backup': case 'dc-stale-backup': case 'dc-no-archives': case 'dc-parity': case 'dc-failover': case 'dc-conflict': case 'dc-offline':
+    case 'dc-multi': case 'dc-auditor': case 'dc-failed-backup': case 'dc-stale-backup': case 'dc-no-archives': case 'dc-parity': case 'dc-failover': case 'dc-conflict': case 'dc-offline':
     case 'dc-pending': case 'dc': case 'dc-warm': case 'dc-stopped': case 'dc-thin': case 'dc-restricted': case 'dc-empty': case 'dc-stale': case 'dc-quorum': case 'dc-backup': case 'dc-memory': case 'dc-nas':
       return { providers: [mockDatacenter(scenario, now)] };
     case 'none': return { providers: [] };
@@ -448,8 +448,8 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
       power: scenario === 'dc-stopped' ? 'stopped' : 'running', covered: scenario !== 'dc-backup',
       backup: scenario === 'dc-backup' || scenario === 'dc-nas' ? null : {
         stores: ['nas-backup'], lastAtMs: scenario === 'dc-no-archives' ? null : at - (scenario === 'dc-stale-backup' ? 63 : 12) * HOUR,
-        size: scenario === 'dc-no-archives' ? null : 3 * gib,
-        archivesAtMs: at, tasksAtMs: at, failedAtMs: scenario === 'dc-failed-backup' ? Math.floor(at / HOUR) * HOUR - 2 * HOUR : null,
+        size: scenario === 'dc-no-archives' || scenario === 'dc-auditor' ? null : 3 * gib,
+        archivesAtMs: scenario === 'dc-auditor' ? null : at, tasksAtMs: at, failedAtMs: scenario === 'dc-failed-backup' ? Math.floor(at / HOUR) * HOUR - 2 * HOUR : null,
         daily: true, expectedAtMs: null,
       },
       usedRam: scenario === 'dc-memory' ? 3.9 * gib : 2.2 * gib,
@@ -457,13 +457,14 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     guest(202, 'service', 'cache', { target: { dcId, vmid: 202, kind: 'qemu', uid: 'guest-202', rtime: 1_710_000_000_000 }, rootUsed: null }),
     ...[0, 1, 2, 3].map((i) => guest(600 + i, 'warmStandby', `standby-${i}`, { environment: 'base', power: scenario === 'dc-warm' && i ? 'stopped' : 'running' })),
     guest(9100, 'template', 'image-a', { power: 'stopped', environment: 'base', builtAtMs: at - 2 * DAY, commit: 'eda711f' }),
-    guest(9101, 'template', 'image-b', { power: 'stopped' }),
+    guest(9101, 'template', 'image-b', { power: 'stopped', environment: scenario === 'dc-auditor' ? 'web' : null }),
     guest(301, 'otherPersistent', 'metrics'),
   ];
   const inventory: ProxmoxInventory = {
     dcId, name: clustered ? 'Lab' : 'node-a', clustered: restricted ? null : clustered,
     quorate: clustered ? scenario !== 'dc-quorum' : null, resourcesAtMs: at, statusAtMs: restricted ? null : at,
     mappingAtMs: restricted ? null : at, backupsAtMs: restricted ? null : at, restricted,
+    availablePools: restricted || empty ? [] : ['core', 'web'],
     nodes: restricted ? [] : [{ name: 'node-a', online: true, cpu: 0.22, usedRam: 23 * gib, availableRam: 41 * gib, allocatedRam: 56 * gib, runningGuests: 9 }],
     storage: restricted || empty ? [] : [
       { name: 'fast', backend: 'lvmthin', nodes: ['node-a'], shared: false, enabled: true, active: true, used: 500 * gib,
@@ -479,12 +480,13 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
     node: 'node-b', power: 'stopped', environment: 'base', builtAtMs: at - 4 * DAY, commit: 'cafedeed',
   }));
   const dc: ProxmoxDatacenter = {
-    dcId, name: 'Orchard', attemptedAtMs: now - 15_000, inventory: scenario === 'dc-pending' ? null : inventory, checkedAtMs: at,
+    dcId, name: scenario === 'dc-auditor' ? 'Proxmox' : 'Orchard', attemptedAtMs: now - 15_000, inventory: scenario === 'dc-pending' ? null : inventory, checkedAtMs: at,
     status: scenario === 'dc-stale' || scenario === 'dc-conflict' ? 'unreachable' : 'ok', listPartial: false,
     conflict: scenario === 'dc-conflict', identityConfirmed: true,
     endpointIds: scenario === 'dc-failover' ? ['primary', 'alternate'] : ['primary'],
+    endpointLabels: scenario === 'dc-failover' ? { alternate: 'West' } : {},
     activeEndpoint: scenario === 'dc-failover' ? 'alternate' : 'primary',
-    monitoring: { enabled: true, servicePools: ['core'], warmTargets: empty ? [] : [{ environment: 'base', count: 4 }], backupExemptions: [] },
+    monitoring: { enabled: true, servicePools: ['core'], warmTargets: empty ? [] : [{ environment: 'base', count: 4 }], backupExemptions: scenario === 'dc-auditor' ? [202, 205] : [] },
   };
   const datacenters = [dc];
   if (scenario === 'dc-multi') {

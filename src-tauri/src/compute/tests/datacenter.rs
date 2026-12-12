@@ -16,7 +16,7 @@ fn setup() -> (ProxmoxFakeHttp, Live) {
             name: "Lab".into(),
             cluster_id: None,
             migrated: true,
-            endpoints: vec![files::Endpoint { id: "primary".into(), key }],
+            endpoints: vec![files::Endpoint { id: "primary".into(), label: None, key }],
         },
         policy,
     );
@@ -615,7 +615,7 @@ fn endpoint_failover_never_sums_lists_or_merges_changed_clusters() {
         ProxmoxFakeHttp::new("https://second.example.com/api2/json", "PVEAPIToken=read@lab!local=SECRET", ComputeTlsMode::Strict);
     let alternate = ComputeKey::new("https://second.example.com|read@lab!local=SECRET|jobs");
     let dc = live.dc.as_mut().unwrap();
-    dc.endpoints.push(files::Endpoint { id: "alt".into(), key: alternate.clone() });
+    dc.endpoints.push(files::Endpoint { id: "alt".into(), label: Some("Secondary".into()), key: alternate.clone() });
     dc.cluster_id = Some("lab-cluster".into());
     assert!(connections::validate_identity(std::slice::from_ref(dc), None, "lab-cluster").is_err());
     assert!(connections::validate_identity(&[], Some(dc), "other").is_err());
@@ -652,8 +652,106 @@ fn endpoint_failover_never_sums_lists_or_merges_changed_clusters() {
 }
 
 #[test]
+fn discovery_lists_only_service_pool_candidates_and_user_supplied_labels() {
+    let (http, mut live) = setup();
+    resources(
+        &http,
+        vec![
+            guest(201, "core"),
+            guest(202, "jobs"),
+            guest(203, "web"),
+            json!({"type":"pool","pool":"core"}),
+            json!({"type":"pool","id":"pool/empty"}),
+            json!({"type":"pool","pool":"templates"}),
+            json!({"type":"pool","pool":"jobs"}),
+            json!({"type":"pool","pool":"SECRET/path"}),
+            json!({"type":"storage","pool":"SECRET"}),
+        ],
+    );
+    let snap = round(&http, &mut live, 0);
+    let dc = &snap.datacenters[0];
+    assert_eq!(dc.inventory.as_ref().unwrap().available_pools, ["core", "empty", "web"]);
+    assert!(dc.endpoint_labels.is_empty());
+    let alt = proxmox::reuse_token("https://secondary.example.com:8006", &live.key).unwrap();
+    assert_eq!(alt.expose(), "https://secondary.example.com:8006|read@pve!local=SECRET_TOKEN|jobs");
+    for invalid in
+        ["http://secondary.example.com", "https://a.example.com|a@b!c=d", "https://a.example.com?x", "https://user@a.example.com"]
+    {
+        assert!(proxmox::reuse_token(invalid, &live.key).is_err());
+    }
+    live.dc.as_mut().unwrap().endpoints.push(files::Endpoint { id: "alt".into(), label: Some("West".into()), key: alt });
+    let summary = live.summary().unwrap();
+    assert_eq!(summary.endpoint_labels["alt"], "West");
+    let output = serde_json::to_string(&summary).unwrap();
+    for private in ["SECRET", "example.com", "read@pve"] {
+        assert!(!output.contains(private));
+    }
+}
+
+#[test]
+fn auditor_uses_single_guest_tasks_and_never_treats_filtered_archives_as_empty() {
+    let (http, mut live) = setup();
+    resources(&http, vec![guest(201, "core")]);
+    http.answer("/nodes/node-a/storage", 200, r#"{"data":[{"storage":"vault","shared":1,"active":1,"enabled":1}]}"#);
+    http.answer("/cluster/backup", 200, r#"{"data":[{"id":"day","storage":"vault","schedule":"daily","enabled":1}]}"#);
+    http.answer(
+        "/cluster/backup/day/included_volumes",
+        200,
+        r#"{"data":{"children":[{"id":201,"type":"lxc","children":[{"included":1}]}]}}"#,
+    );
+    let content = "/nodes/node-a/storage/vault/content?content=backup&vmid=201";
+    http.answer(content, 200, r#"{"data":[]}"#);
+    let permissions = "/access/permissions";
+    http.answer(
+        permissions,
+        200,
+        r#"{"data":{"/":{"Datastore.Audit":1,"VM.Audit":true,"notes":"SECRET"},"/storage/other":{"Datastore.Allocate":1}}}"#,
+    );
+    let read = |live: &mut Live, minute, tasks| {
+        http.answer(
+            &format!("/nodes/node-a/tasks?typefilter=vzdump&since={}&limit=200", (NOW + minute * MINUTE) / 1000 - 259200),
+            200,
+            json!({"data":tasks}).to_string(),
+        );
+        let snap = round(&http, live, minute);
+        assert!(!serde_json::to_string(&snap).unwrap().contains("SECRET"));
+        snap.datacenters[0].inventory.as_ref().unwrap().guests[0].backup.clone().unwrap()
+    };
+    let ok = json!([
+        {"id":201,"starttime":1799998000,"endtime":1799998500,"status":"SECRET"},
+        {"id":"201","starttime":1799999000,"endtime":1799999100,"status":"OK"},
+        {"id":201,"starttime":1600000000,"endtime":1799999200,"status":"SECRET"},
+        {"id":202,"starttime":1799999300,"endtime":1799999400,"status":"SECRET"},
+        {"id":"","starttime":1799999500,"endtime":1799999600,"status":"SECRET"}
+    ]);
+    let first = read(&mut live, 0, ok.clone());
+    assert_eq!(first.tasks_at_ms, Some(NOW));
+    assert_eq!(first.last_at_ms, Some(1_799_999_100_000));
+    assert_eq!((first.size, first.archives_at_ms, first.failed_at_ms), (None, None, None));
+    let failure = read(&mut live, 10, json!([{"id":"201","starttime":1800000100,"endtime":1800000200,"status":"SECRET"}]));
+    assert_eq!(failure.failed_at_ms, Some(1_800_000_200_000));
+    assert_eq!((failure.last_at_ms, failure.archives_at_ms), (None, None));
+    assert_eq!(http.asked().iter().filter(|s| *s == permissions).count(), 1);
+    http.answer(permissions, 403, "SECRET");
+    assert_eq!(read(&mut live, 20, json!([])).archives_at_ms, None);
+    http.answer(permissions, 200, r#"{"data":{"/":{"Datastore.AllocateSpace":1},"/vms/202":{"VM.Backup":1}}}"#);
+    assert_eq!(read(&mut live, 40, ok.clone()).archives_at_ms, None);
+    assert!(!http.asked().iter().any(|s| s.contains("/content?")));
+    http.answer(permissions, 200, r#"{"data":{"/storage/vault":{"Datastore.AllocateSpace":1},"/vms/201":{"VM.Backup":true}}}"#);
+    let visible = read(&mut live, 60, ok.clone());
+    assert_eq!(visible.archives_at_ms, Some(NOW + 60 * MINUTE));
+    assert_eq!(visible.last_at_ms, None);
+    http.answer(permissions, 200, r#"{"data":{"/":{"Datastore.Audit":1}}}"#);
+    let revoked = read(&mut live, 80, ok);
+    assert_eq!(revoked.archives_at_ms, None);
+    assert_eq!(revoked.last_at_ms, first.last_at_ms);
+    assert_eq!(http.asked().iter().filter(|s| *s == content).count(), 1);
+}
+
+#[test]
 fn a_backup_format_must_match_the_guest_even_without_a_subtype() {
     let (http, mut live) = setup();
+    http.answer("/access/permissions", 200, r#"{"data":{"/storage/vault":{"Datastore.Allocate":true}}}"#);
     let mut vm = guest(202, "core");
     vm["type"] = json!("qemu");
     resources(&http, vec![guest(201, "core"), vm]);
@@ -693,6 +791,7 @@ fn a_backup_format_must_match_the_guest_even_without_a_subtype() {
 #[test]
 fn retained_backups_are_scoped_to_registration_and_bulk_tasks_do_not_accuse_a_guest() {
     let (http, mut live) = setup();
+    http.answer("/access/permissions", 200, r#"{"data":{"/":{"Datastore.Allocate":1}}}"#);
     let store = |status| json!({"type":"storage","node":"node-a","storage":"vault","status":status,"shared":1});
     resources(&http, vec![guest(201, "core"), store("available")]);
     http.answer("/nodes/node-a/storage", 200, r#"{"data":[{"storage":"vault","shared":1,"active":1,"enabled":1}]}"#);
@@ -784,6 +883,7 @@ fn a_lost_identity_read_keeps_the_last_list_and_checks_only_the_chosen_scope() {
 fn a_shared_backup_store_is_read_once_and_another_dc_never_supplies_evidence() {
     for (index, time) in [1799999000, 1799999500].into_iter().enumerate() {
         let (http, mut live) = setup();
+        http.answer("/access/permissions", 200, r#"{"data":{"/storage":{"Datastore.AllocateSpace":1},"/vms":{"VM.Backup":true}}}"#);
         let id = format!("dc-{index}");
         live.dc.as_mut().unwrap().dc_id.clone_from(&id);
         live.cache.proxmox.as_mut().unwrap().dc_id.clone_from(&id);
