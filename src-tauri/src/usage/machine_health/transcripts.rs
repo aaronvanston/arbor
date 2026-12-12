@@ -704,6 +704,8 @@ fn read_folder_place(places: &mut HashMap<String, FolderPlace>, fields: &str) {
 }
 
 fn parse_scan(stdout: &str) -> ScanOutput {
+    let _work = crate::usage::work::Job::Transcripts.start();
+    _work.bytes(stdout.len() as u64);
     let mut scan = ScanOutput::default();
     // Codex's index gains a line each time a thread is named, so the last one counts, and an
     // empty name clears it. The state database has the names from Codex 0.145 on, so it wins.
@@ -1323,6 +1325,7 @@ pub(in crate::usage) fn load_linked_transcripts(
 /// tool calls, or the skills they used, haven't been counted, as if they'd never
 /// been read.
 pub(in crate::usage) fn wanted_sessions(connection: &Connection, machine: &str, scanned: &[String], now_ms: i64) -> Result<Vec<(String, u64)>, String> {
+    let _work = crate::usage::work::Job::Transcripts.start();
     let scanned_list = (0..scanned.len()).map(|index| format!("?{}", index + 4)).collect::<Vec<_>>().join(", ");
     let mut statement = connection
         .prepare(&format!(

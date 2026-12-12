@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { onWindowActivity, trackWindowVisibility, whenWindowInFront } from '../src/lib/windowVisibility';
+import { frontPoll, onWindowActivity, trackWindowVisibility, whenWindowInFront } from '../src/lib/windowVisibility';
 
 function stubPage(visibilityState: DocumentVisibilityState) {
   const attributes = new Set<string>();
@@ -95,4 +95,30 @@ test('an unfocused visible window rests, then wakes once even if visibility and 
   events.dispatchEvent(new Event('blur'));
   unsubscribe();
   expect(changes).toEqual([false, true]);
+});
+
+test('a focused poll coalesces wakes during a slow read and never restarts after cleanup', async () => {
+  const { page, show } = stubPage('hidden');
+  const untrack = trackWindowVisibility(page);
+  const calls: boolean[] = [];
+  let finish = () => {};
+  const stop = frontPoll((wake) => new Promise((resolve) => {
+    calls.push(wake);
+    finish = () => resolve(60_000);
+  }), page);
+  expect(calls).toEqual([]);
+  show('visible');
+  show('hidden');
+  show('visible');
+  expect(calls).toEqual([true]);
+  finish();
+  await Promise.resolve();
+  expect(calls).toEqual([true, true]);
+  show('hidden');
+  show('visible');
+  stop();
+  finish();
+  await Promise.resolve();
+  untrack();
+  expect(calls).toEqual([true, true]);
 });

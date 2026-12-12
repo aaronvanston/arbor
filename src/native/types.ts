@@ -392,6 +392,18 @@ export type ArchiveExportRequest = {
 };
 
 /**
+ * Status for alerts and progress checks. No totals, per-file standings or analytics scans.
+ */
+export type ArchiveHealth = {
+  state: ArchiveCondition,
+  lastSeenAt: number | null,
+  lastError: string | null,
+  failingSince: number | null,
+  running: boolean,
+  nextPassAt: number | null,
+};
+
+/**
  * Where a Claude Code home stands with trimming on.
  */
 export type ArchiveHomeTrim = { "kind": "trimmed", days: number, } | { "kind": "waiting", unkept: number, } | { "kind": "unconfirmed" } | { "kind": "byHand", days: number, } | { "kind": "trimming", days: number, } | { "kind": "notManaged", policy: boolean, };
@@ -2867,7 +2879,7 @@ export type ItemDrift = "add" | "update" | "remove";
 
 export type ItemKind = "instructions" | "import" | "rule" | "skill" | "subagent" | "command" | "hook" | "mcp" | "plugin" | "marketplace" | "setting" | "env" | "profile";
 
-export type Job = "overview" | "analysis" | "sessions" | "fleet" | "tray" | "live" | "idleCheck" | "collector" | "archive" | "threads" | "health";
+export type Job = "process" | "overview" | "requests" | "machineSessions" | "collectorCheck" | "archivePass" | "archiveListing" | "archiveHealth" | "archiveStatus" | "remoteThreads" | "attention" | "transcripts" | "healthRead" | "analysis" | "sessions" | "fleet" | "tray" | "live" | "idleCheck" | "collector" | "archive" | "threads" | "health";
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 

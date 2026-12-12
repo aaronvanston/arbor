@@ -207,7 +207,7 @@ fn project_sessions() -> Result<Vec<(String, String, String)>, String> {
     Ok(sessions)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Runtime {
     running: bool,
     last_pass_at: Option<i64>,
@@ -544,6 +544,56 @@ fn saw_main(db: &Connection, store: &Store, at: i64) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
+/// Status for alerts and progress checks. No totals, per-file standings or analytics scans.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ArchiveHealth {
+    state: ArchiveCondition,
+    last_seen_at: Option<i64>,
+    last_error: Option<String>,
+    failing_since: Option<i64>,
+    running: bool,
+    next_pass_at: Option<i64>,
+}
+
+fn condition(settings: &Settings, archive_id: Option<&str>, runtime: &Runtime, index_dev: Option<u64>) -> ArchiveCondition {
+    let away = match (&settings.root, archive_id) {
+        (Some(_), Some(id)) => open_main_check(settings, id, index_dev),
+        _ => None,
+    };
+    match (&settings.root, away, settings.paused) {
+        (None, _, _) => ArchiveCondition::Off,
+        (Some(_), _, true) => ArchiveCondition::Paused,
+        (Some(_), Some(Away::Missing), _) => ArchiveCondition::MainMissing,
+        (Some(_), Some(Away::Foreign), _) => ArchiveCondition::Foreign,
+        _ if runtime.last_error.is_some() => ArchiveCondition::Error,
+        _ if !runtime.last_complete => ArchiveCondition::CatchingUp,
+        _ => ArchiveCondition::Ok,
+    }
+}
+
+fn health_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>) -> Result<ArchiveHealth, String> {
+    Ok(ArchiveHealth {
+        state: condition(&settings(db)?, index::get_meta(db, "archiveId")?.as_deref(), runtime, index_dev),
+        last_seen_at: main_last_seen(db)?,
+        last_error: runtime.last_error.clone(),
+        failing_since: runtime.failing_since,
+        running: runtime.running,
+        next_pass_at: runtime.next_pass_at,
+    })
+}
+
+/// The archive's condition and pass times, without recounting the archive.
+#[tauri::command]
+pub(crate) async fn get_session_archive_health(app: tauri::AppHandle) -> Result<ArchiveHealth, String> {
+    let runtime = app.state::<ArchiveState>().runtime().clone();
+    blocking(move || {
+        let _work = crate::usage::work::Job::ArchiveHealth.start();
+        let dir = index_dir()?;
+        health_from(&open_index(&dir)?, &runtime, device(&dir))
+    }).await
+}
+
 /// `writable` is the Claude Code homes Arbor may trim (`trim_writable`), for their standings.
 fn status_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>, writable: &trim::Writable) -> Result<ArchiveStatus, String> {
     let settings = settings(db)?;
@@ -561,19 +611,7 @@ fn status_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>, writa
             last_seen_at,
         }
     });
-    let away = match (&settings.root, &archive_id) {
-        (Some(_), Some(id)) => open_main_check(&settings, id, index_dev),
-        _ => None,
-    };
-    let state = match (&main, away, settings.paused) {
-        (None, _, _) => ArchiveCondition::Off,
-        (Some(_), _, true) => ArchiveCondition::Paused,
-        (Some(_), Some(Away::Missing), _) => ArchiveCondition::MainMissing,
-        (Some(_), Some(Away::Foreign), _) => ArchiveCondition::Foreign,
-        _ if runtime.last_error.is_some() => ArchiveCondition::Error,
-        _ if !runtime.last_complete => ArchiveCondition::CatchingUp,
-        _ => ArchiveCondition::Ok,
-    };
+    let state = condition(&settings, archive_id.as_deref(), runtime, index_dev);
     let mut warnings = Vec::new();
     if main.as_ref().is_some_and(|main| main.noowners) {
         warnings.push("noowners");
@@ -644,16 +682,12 @@ async fn blocking<T: Send + 'static>(task: impl FnOnce() -> Result<T, String> + 
 }
 
 async fn current_status(app: &tauri::AppHandle) -> Result<ArchiveStatus, String> {
-    let state = app.state::<ArchiveState>();
-    let (running, last_pass_at, next_pass_at, last_complete, last_error, failing_since, retries) = {
-        let runtime = state.runtime();
-        (runtime.running, runtime.last_pass_at, runtime.next_pass_at, runtime.last_complete, runtime.last_error.clone(), runtime.failing_since, runtime.retries.clone())
-    };
+    let runtime = app.state::<ArchiveState>().runtime().clone();
     let app = app.clone();
     blocking(move || {
+        let _work = crate::usage::work::Job::ArchiveStatus.start();
         let dir = index_dir()?;
         let db = open_index(&dir)?;
-        let runtime = Runtime { running, last_pass_at, next_pass_at, last_complete, last_error, failing_since, retries };
         let writable = trim_writable(&app, trim::machines(&db)?);
         status_from(&db, &runtime, device(&dir), &writable)
     })
@@ -664,7 +698,7 @@ async fn current_status(app: &tauri::AppHandle) -> Result<ArchiveStatus, String>
 /// the machine's homes are kept at all, and for each home (by its whole path) how many of its session files it has
 /// safely. Counts and times only.
 pub(crate) async fn home_standings(app: &tauri::AppHandle, machine: &str, local: bool, roots: Vec<String>) -> Result<(ArchiveCondition, bool, Vec<standing::HomeCounts>), String> {
-    let condition = current_status(app).await.map(|status| status.state)?;
+    let condition = get_session_archive_health(app.clone()).await?.state;
     let machine = machine.to_string();
     blocking(move || {
         let db = open_index(&index_dir()?)?;
@@ -1072,6 +1106,8 @@ async fn list_on(machine: &Machine, script: &str) -> Result<lister::Listing, Str
     let stdout = run_checked(machine, MachineOp::ArchiveList, script, LIST_TIMEOUT)
         .await
         .map_err(|error| format!("Couldn't list the agent homes: {error}"))?;
+    let _work = crate::usage::work::Job::ArchiveListing.start();
+    _work.bytes(stdout.len() as u64);
     let listing = lister::parse(&stdout);
     if !listing.ended {
         return Err("The list of agent homes stopped short".into());
@@ -1206,6 +1242,7 @@ fn fleet_pass(db: &Connection, places: &Places, fleet: impl IntoIterator<Item = 
 /// Runs the pass on a thread of its own at utility priority, so it gives way to everything
 /// the user is doing.
 fn run_pass_thread(input: PassInput, token: CancellationToken) -> Result<Option<PassReport>, String> {
+    let _work = crate::usage::work::Job::ArchivePass.start();
     let PassInput { app, machine, listing, plan, runtime } = input;
     #[cfg(target_os = "macos")]
     unsafe {
@@ -1854,6 +1891,11 @@ mod tests {
         let secret = SECRET_TEXT.as_bytes();
         let contains = |bytes: &[u8]| bytes.windows(secret.len()).any(|window| window == secret);
         assert!(!serde_json::to_string(&status).unwrap().contains(SECRET_TEXT));
+        let health = health_from(&fixture.db, &Runtime::default(), None).unwrap();
+        assert_eq!(health.state, status.state);
+        let payload = serde_json::to_string(&health).unwrap();
+        assert!(!payload.contains(SECRET_TEXT) && !payload.contains(SID));
+        assert!(!payload.contains("sources") && !payload.contains("totals"));
         fixture.db.execute_batch("PRAGMA wal_checkpoint(PASSIVE);").unwrap();
         for path in [fixture.db_path.clone(), fixture.db_path.with_extension("db-wal")] {
             assert!(!fs::read(&path).is_ok_and(|bytes| contains(&bytes)), "{}", path.display());

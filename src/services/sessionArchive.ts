@@ -8,6 +8,7 @@ import type {
   ArchiveAnalyticsDetail,
   ArchiveAnalyticsStatus,
   ArchiveCondition,
+  ArchiveHealth,
   ArchiveHomeTrim,
   ArchiveImport,
   ArchiveMachineRun,
@@ -25,6 +26,16 @@ import type {
  */
 
 export const getSessionArchiveStatus = () => invokeCommand('get_session_archive_status');
+
+let checking: Promise<ArchiveHealth> | null = null;
+export const getSessionArchiveHealth = () => checking ??= invokeCommand('get_session_archive_health').finally(() => { checking = null; });
+
+/** A disconnected import can wait indefinitely. Only a running pass needs frequent progress
+ * checks, and even then the settings page needs a full recount only on transitions or periodically. */
+export function needsArchiveStatus(status: ArchiveStatus, health: ArchiveHealth, elapsed: number) {
+  return status.running !== health.running || status.state !== health.state || status.lastError !== health.lastError
+    || status.nextPassAt !== health.nextPassAt || elapsed >= (health.running ? 30_000 : 60_000);
+}
 
 /** Every machine the archive files sessions under: its homes', the other machines' passes and its imports'. */
 export function archiveMachines(status: Pick<ArchiveStatus, 'sources' | 'machines' | 'imports'>): string[] {
@@ -251,10 +262,11 @@ export function importHomeName(root: string, folder: string): string {
  */
 export type ArchiveTrouble = { kind: 'away' | 'foreign' | 'failing'; since: number | null };
 
-export function archiveTrouble(status: ArchiveStatus): ArchiveTrouble | null {
+export function archiveTrouble(status: ArchiveStatus | ArchiveHealth): ArchiveTrouble | null {
+  const lastSeen = 'lastSeenAt' in status ? status.lastSeenAt : status.main?.lastSeenAt ?? null;
   switch (status.state) {
-    case 'main-missing': return { kind: 'away', since: status.main?.lastSeenAt ?? null };
-    case 'foreign': return { kind: 'foreign', since: status.main?.lastSeenAt ?? null };
+    case 'main-missing': return { kind: 'away', since: lastSeen };
+    case 'foreign': return { kind: 'foreign', since: lastSeen };
     case 'error': return { kind: 'failing', since: status.failingSince };
     default: return null;
   }
@@ -287,7 +299,7 @@ export function nextArchiveAlert(state: ArchiveAlertState, trouble: ArchiveTroub
 type Translate = (key: MessageKey, variables?: MessageVariables) => string;
 
 /** The alert for an archive that's been away or failing a while. What failed stays on the Mac: it can name paths. */
-export function archiveNotification(alert: ArchiveAlert, status: ArchiveStatus, nowMs: number, t: Translate): SystemNotification {
+export function archiveNotification(alert: ArchiveAlert, status: Pick<ArchiveStatus, 'lastError'>, nowMs: number, t: Translate): SystemNotification {
   const time = formatWhen(alert.since, { now: nowMs });
   switch (alert.kind) {
     case 'away':

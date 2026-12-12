@@ -1107,6 +1107,8 @@ fn is_word(value: &str, extra: &[char]) -> bool {
 }
 
 fn parse_poll(stdout: &str) -> Result<PollOutput, String> {
+    let _work = crate::usage::work::Job::Attention.start();
+    _work.bytes(stdout.len() as u64);
     let mut output = PollOutput::default();
     for line in stdout.lines() {
         let words: Vec<&str> = line.split(' ').collect();

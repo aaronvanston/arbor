@@ -219,6 +219,7 @@ mod tests {
         types.visit::<crate::usage::machine_health::starting_context::StartingContext>();
         // Archive
         types.visit::<crate::usage::machine_health::archive::ArchiveStatus>();
+        types.visit::<crate::usage::machine_health::archive::ArchiveHealth>();
         types.visit::<crate::usage::machine_health::archive::store::FolderCheck>();
         types.visit::<crate::usage::machine_health::archive::imports::ImportPreview>();
         types.visit::<crate::usage::machine_health::archive::tokens::LifetimeTokens>();

@@ -1323,6 +1323,7 @@ fn load_usage_events(
     query: &UsageQuery,
     config: &GuiConfigFile,
 ) -> Result<UsageEventPage, String> {
+    let _work = crate::usage::work::Job::Requests.start();
     let assignments = machines::load_assignments(connection, config)?;
     let filter = build_usage_filter(query);
     let total_sql = format!("SELECT COUNT(*) FROM usage_events{}", filter.clause);

@@ -503,6 +503,8 @@ struct RawSample {
 
 impl RawSample {
     fn parse(stdout: &str) -> Result<Self, String> {
+        let _work = crate::usage::work::Job::Health.start();
+        _work.bytes(stdout.len() as u64);
         let mut fields = HashMap::new();
         for line in stdout.lines() {
             if let Some((key, value)) = line.split_once('=') {
@@ -1833,6 +1835,7 @@ pub(crate) async fn get_machine_health(
     passive: Option<bool>,
     machine: Option<String>,
 ) -> Result<MachineHealthSnapshot, String> {
+    let _work = crate::usage::work::Job::HealthRead.start();
     // Only a visible page asks for an active read. Background and CLI reads
     // stay passive so they cannot extend the five-second burst.
     if passive == Some(false) {

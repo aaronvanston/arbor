@@ -57,6 +57,7 @@ pub(super) fn load_machine_sessions(
     config: &GuiConfigFile,
     now_ms: i64,
 ) -> Result<Vec<MachineSessions>, String> {
+    let _work = crate::usage::work::Job::MachineSessions.start();
     // The page's machine filter, as the Sessions page applies it. A session's transcript can say where it ran.
     let sessions = session_read::select_sessions(
         connection,

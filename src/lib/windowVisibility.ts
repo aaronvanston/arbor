@@ -72,3 +72,40 @@ export function frontInterval(run: () => void, ms: number) {
     window.clearInterval(timer);
   };
 }
+
+/** Poll immediately on focus and then after each completed read. Callers handle errors and
+ * return the next delay. If focus comes back mid-read, queue one fresh read, not a second worker. */
+export function frontPoll(read: (wake: boolean) => Promise<number>, page: FrontDocument = document) {
+  let active = isWindowInFront(page);
+  let pending = false;
+  let busy = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const poll = async (wake: boolean) => {
+    if (busy) {
+      pending = true;
+      return;
+    }
+    busy = true;
+    const delay = await read(wake);
+    busy = false;
+    if (!active) return;
+    if (pending) {
+      pending = false;
+      void poll(true);
+    } else {
+      timer = setTimeout(() => void poll(false), delay);
+    }
+  };
+  const stop = onWindowActivity((front) => {
+    active = front;
+    pending = false;
+    clearTimeout(timer);
+    if (front) void poll(true);
+  });
+  if (active) void poll(true);
+  return () => {
+    active = false;
+    stop();
+    clearTimeout(timer);
+  };
+}

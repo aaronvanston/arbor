@@ -716,8 +716,8 @@ async function unfocusedJourney(browser: Browser, url: string) {
     document.hasFocus = () => front;
     window.dispatchEvent(new Event(front ? 'focus' : 'blur'));
   }, front);
-  const history = ['get_usage_overview', 'get_usage_analysis', 'get_usage_sessions', 'get_machine_sessions', 'get_usage_events', 'get_machine_history'];
-  for (const view of ['home', 'usage', 'sessions', 'machines']) {
+  const history = ['get_usage_overview', 'get_usage_analysis', 'get_usage_sessions', 'get_machine_sessions', 'get_usage_events', 'get_machine_history', 'get_session_archive_status', 'get_lifetime_tokens'];
+  for (const view of ['home', 'usage', 'sessions', 'machines', 'settings:session-archive']) {
     await focus(true);
     await openPage(page, { page: view });
     await quiet(page, network);
@@ -747,7 +747,7 @@ async function unfocusedJourney(browser: Browser, url: string) {
     await focus(true);
     await advance(page, network, 1_000, STEP_MS);
     const resumed = (await snapshot(page)).commands;
-    const expected = view === 'sessions' ? 'get_usage_sessions' : 'get_usage_overview';
+    const expected = view === 'settings:session-archive' ? 'get_session_archive_status' : view === 'sessions' ? 'get_usage_sessions' : 'get_usage_overview';
     if (resumed[expected]?.calls !== 1) pageErrors.push(`${view}: expected one ${expected} on focus, got ${resumed[expected]?.calls ?? 0}`);
     console.log(`[real] ${view}: busy unfocused minute, ${history.reduce((n, name) => n + (commands[name]?.calls ?? 0), 0)} history reads`);
   }

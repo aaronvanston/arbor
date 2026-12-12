@@ -237,6 +237,7 @@ pub(super) async fn usage_collector_loop(app: tauri::AppHandle, token: Cancellat
             }
         }
         if tokio::time::Instant::now() >= next_core_check_at {
+            let _work = work::Job::CollectorCheck.start();
             let process_state = app.state::<CoreProcessState>();
             core_ready = current_core_status(Some(process_state.inner()), Some(config.port))
                 .map(|status| status.ready)

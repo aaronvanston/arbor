@@ -1,7 +1,8 @@
-import type { AnalyticsAnswer, AnalyticsQuery, AnalyticsTable, ArchiveAnalyticsDetail, ArchiveExport, ArchiveExportRequest, ArchiveStatus, FolderCheck, ImportPreview, LifetimeTokens } from './types';
+import type { AnalyticsAnswer, AnalyticsQuery, AnalyticsTable, ArchiveAnalyticsDetail, ArchiveExport, ArchiveExportRequest, ArchiveHealth, ArchiveStatus, FolderCheck, ImportPreview, LifetimeTokens } from './types';
 
 /** The session archive: its store, collecting into it, old backups brought in, exporting sessions out of it, and the all-time token count it keeps. */
 export type ArchiveCommands = {
+  get_session_archive_health: { result: ArchiveHealth };
   get_session_archive_status: { result: ArchiveStatus };
   check_session_archive_folder: { args: { path: string }; result: FolderCheck };
   create_session_archive: { args: { path: string }; result: ArchiveStatus };

@@ -2,10 +2,11 @@ import { useEffect, useState } from 'react';
 import { ArchiveX, HardDrive } from './ui/icons';
 import { useI18n } from '../i18n';
 import { formatWhen } from '../lib/format';
-import { archiveStateKey, archiveTrouble, getSessionArchiveStatus } from '../services/sessionArchive';
+import { archiveStateKey, archiveTrouble, getSessionArchiveHealth } from '../services/sessionArchive';
 import { Alert, AlertDescription, AlertTitle } from './ui/alert';
 import { Button } from './ui/button';
-import type { ArchiveStatus } from '../native/types';
+import { frontPoll } from '../lib/windowVisibility';
+import type { ArchiveHealth, ArchiveStatus } from '../native/types';
 
 const REFRESH_MS = 30_000;
 
@@ -14,30 +15,27 @@ const REFRESH_MS = 30_000;
  * was, or it's failing. Shown only then, since sessions deleted meanwhile are gone for good.
  */
 export function ArchiveBanner({ onOpen }: { onOpen?: () => void }) {
-  const [status, setStatus] = useState<ArchiveStatus | null>(null);
+  const [status, setStatus] = useState<ArchiveHealth | null>(null);
 
   useEffect(() => {
     let canceled = false;
-    const refresh = () => {
-      getSessionArchiveStatus().then(
+    const stop = frontPoll(async () => {
+      await getSessionArchiveHealth().then(
         (next) => !canceled && setStatus(next),
         (error) => console.warn('Failed to read the session archive’s status', error),
       );
-    };
-    refresh();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) refresh();
-    }, REFRESH_MS);
+      return REFRESH_MS;
+    });
     return () => {
       canceled = true;
-      window.clearInterval(timer);
+      stop();
     };
   }, []);
 
   return status ? <ArchiveBannerView status={status} onOpen={onOpen} /> : null;
 }
 
-export function ArchiveBannerView({ status, onOpen }: { status: ArchiveStatus; onOpen?: () => void }) {
+export function ArchiveBannerView({ status, onOpen }: { status: ArchiveStatus | ArchiveHealth; onOpen?: () => void }) {
   const { t } = useI18n();
   const trouble = archiveTrouble(status);
   if (!trouble) return null;

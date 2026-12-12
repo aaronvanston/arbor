@@ -19,7 +19,8 @@ import {
 } from '../services/lifetimeTokens';
 import { formatBytes } from '../services/machineHealth';
 import { errorWords, plainError, plainErrorReason } from '../services/plainError';
-import { archiveTrouble, getSessionArchiveStatus, type ArchiveTrouble } from '../services/sessionArchive';
+import { frontPoll } from '../lib/windowVisibility';
+import { archiveTrouble, getSessionArchiveHealth, type ArchiveTrouble } from '../services/sessionArchive';
 import { SettingsSection } from '../components/layout/settings';
 import { StatBlock, StatsGrid } from '../components/layout/stats';
 import { Alert, AlertDescription } from '../components/ui/alert';
@@ -53,37 +54,21 @@ export function UsageLifetimeView({ refreshKey, machine = '', onOpenArchive }: {
 
   useEffect(() => {
     let disposed = false;
-    let timer: number | undefined;
-    const load = () => {
-      // The counts stop where the archive does, so a drive that's away or passes that fail are said beside them.
-      void getSessionArchiveStatus().then(
-        (status) => { if (!disposed) setTrouble(archiveTrouble(status)); },
-        () => { if (!disposed) setTrouble(null); },
-      );
-      return getLifetimeTokens(machine).then(
-        (next) => {
-          if (disposed) return;
-          setData(next);
-          setError('');
-          schedule(countingState(next) === 'counting' ? COUNTING_REFRESH_MS : REFRESH_MS);
-        },
-        (loadError) => {
-          if (disposed) return;
-          setError(plainError(loadError, t));
-          schedule(REFRESH_MS);
-        },
-      );
-    };
-    const schedule = (ms: number) => {
-      timer = window.setTimeout(function next() {
-        if (document.hidden) timer = window.setTimeout(next, ms);
-        else void load();
-      }, ms);
-    };
-    void load();
+    const stop = frontPoll(async () => {
+      const [health, counts] = await Promise.allSettled([getSessionArchiveHealth(), getLifetimeTokens(machine)]);
+      if (disposed) return REFRESH_MS;
+      setTrouble(health.status === 'fulfilled' ? archiveTrouble(health.value) : null);
+      if (counts.status === 'rejected') {
+        setError(plainError(counts.reason, t));
+        return REFRESH_MS;
+      }
+      setData(counts.value);
+      setError('');
+      return countingState(counts.value) === 'counting' ? COUNTING_REFRESH_MS : REFRESH_MS;
+    });
     return () => {
       disposed = true;
-      window.clearTimeout(timer);
+      stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `t` changes only with the language, which reloads anyway.
   }, [refreshKey, machine]);

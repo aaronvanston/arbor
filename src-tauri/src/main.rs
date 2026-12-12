@@ -1974,6 +1974,7 @@ fn main() {
             usage::machine_health::starting_context::get_starting_context,
             usage::machine_health::client_versions::get_client_versions,
             usage::machine_health::archive::get_session_archive_status,
+            usage::machine_health::archive::get_session_archive_health,
             usage::machine_health::archive::get_lifetime_tokens,
             usage::machine_health::archive::preview_session_import,
             usage::machine_health::archive::add_session_import,

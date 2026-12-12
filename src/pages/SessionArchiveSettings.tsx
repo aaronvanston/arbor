@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import { Archive, FolderOpen, FolderSearch } from '../components/ui/icons';
 import { useI18n } from '../i18n';
@@ -22,6 +22,7 @@ import { StatusPill } from '../components/ui/status-dot';
 import { Switch } from '../components/ui/switch';
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from '../components/ui/select';
 import { toast } from '../components/ui/toast';
+import { frontPoll } from '../lib/windowVisibility';
 import { formatAgo, formatNumber, formatWhen } from '../lib/format';
 import { formatBytes } from '../services/machineHealth';
 import { useQuotaClock } from '../services/quotaTime';
@@ -39,7 +40,9 @@ import {
   createSessionArchive,
   deletesAfterDays,
   folderVerdict,
+  getSessionArchiveHealth,
   getSessionArchiveStatus,
+  needsArchiveStatus,
   revealSessionArchive,
   runSessionArchiveNow,
   setSessionArchiveMachine,
@@ -52,10 +55,6 @@ import {
 } from '../services/sessionArchive';
 import type { ArchiveStatus, FolderCheck } from '../native/types';
 
-/**
- * Each status read counts the whole index and looks at the drive, so the page follows closely only while a pass or
- * an import is going, and not at all while the window is hidden.
- */
 const BUSY_REFRESH_MS = 5_000;
 const IDLE_REFRESH_MS = 15_000;
 
@@ -76,30 +75,38 @@ export function SessionArchiveSettingsPage() {
   const [status, setStatus] = useState<ArchiveStatus | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
 
-  const refresh = useCallback(async () => {
-    try {
-      setStatus(await getSessionArchiveStatus());
-      setLoadError(null);
-    } catch (error) {
-      setLoadError(String(error));
-    }
+  const latest = useRef<ArchiveStatus | null>(null);
+  const receive = useCallback((next: ArchiveStatus) => {
+    latest.current = next;
+    setStatus(next);
+    setLoadError(null);
   }, []);
-
-  const busy = Boolean(status && (status.running || status.imports.some((item) => item.finishedAt === null)));
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
-  useEffect(() => {
-    const refreshShown = () => {
-      if (!document.hidden) void refresh();
-    };
-    const timer = window.setInterval(refreshShown, busy ? BUSY_REFRESH_MS : IDLE_REFRESH_MS);
-    document.addEventListener('visibilitychange', refreshShown);
+    let disposed = false;
+    let countedAt = 0;
+    const stop = frontPoll(async (wake) => {
+      const before = latest.current;
+      try {
+        if (wake || !before || needsArchiveStatus(before, await getSessionArchiveHealth(), Date.now() - countedAt)) {
+          if (disposed || latest.current !== before) return IDLE_REFRESH_MS;
+          const next = await getSessionArchiveStatus();
+          // A save can finish while the count is out. Never roll it back with an older read.
+          if (!disposed && latest.current === before) {
+            countedAt = Date.now();
+            receive(next);
+          }
+        }
+      } catch (error) {
+        if (!disposed && latest.current === before) setLoadError(String(error));
+        return IDLE_REFRESH_MS;
+      }
+      return latest.current?.running ? BUSY_REFRESH_MS : IDLE_REFRESH_MS;
+    });
     return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', refreshShown);
+      disposed = true;
+      stop();
     };
-  }, [refresh, busy]);
+  }, [receive]);
 
   return (
     <Page>
@@ -109,7 +116,7 @@ export function SessionArchiveSettingsPage() {
       <PageBody>
         {status && status.state !== 'off' ? <SettingsScopeSentence className="-mb-2" projects /> : null}
         {status ? (
-          status.state === 'off' ? <ArchiveSetup status={status} onStatus={setStatus} /> : <ArchiveOverview status={status} onStatus={setStatus} />
+          status.state === 'off' ? <ArchiveSetup status={status} onStatus={receive} /> : <ArchiveOverview status={status} onStatus={receive} />
         ) : loadError ? (
           <p className="px-4 text-sm text-error-foreground">{loadError}</p>
         ) : (

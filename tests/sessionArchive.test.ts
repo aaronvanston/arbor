@@ -12,6 +12,7 @@ import {
   deletesAfterDays,
   trimLine,
   folderVerdict,
+  needsArchiveStatus,
   nextArchiveAlert,
   sourcesByMachine,
   type ArchiveAlertState,
@@ -52,6 +53,20 @@ const status = (fields: Partial<ArchiveStatus> = {}): ArchiveStatus => ({
 });
 
 describe('the session archive', () => {
+  it('reports the same trouble without the index and recounts only on changes or bounded progress', () => {
+    const health = { state: 'main-missing' as const, lastSeenAt: 1_000, running: false, nextPassAt: null, lastError: null, failingSince: null };
+    const away = status({ state: health.state });
+    expect(archiveTrouble(health)).toEqual(archiveTrouble(away));
+    expect(needsArchiveStatus(away, health, 45_000)).toBe(false);
+    expect(needsArchiveStatus(away, health, 60_000)).toBe(true);
+    expect(needsArchiveStatus(away, { ...health, state: 'ok' }, 5_000)).toBe(true);
+    const running = status({ running: true });
+    const pass = { ...health, state: running.state, running: true };
+    expect(needsArchiveStatus(running, pass, 5_000)).toBe(false);
+    expect(needsArchiveStatus(running, pass, 30_000)).toBe(true);
+    expect(needsArchiveStatus(running, { ...pass, running: false }, 5_000)).toBe(true);
+  });
+
   it('lists every machine it files sessions under once, for All time’s picker', () => {
     const imports = [{ machine: 'old-mbp', machines: ['old-mbp', 'lab-box'] }] as unknown as ArchiveStatus['imports'];
     const machines = [{ machine: 'cedar' }, { machine: '' }] as unknown as ArchiveStatus['machines'];

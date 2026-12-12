@@ -1279,6 +1279,8 @@ fn json_values(fields: &[&str]) -> Option<Vec<SqlValue>> {
 
 /// Reads the script's lines. A line it doesn't know, or that comes before a state folder's, is dropped.
 fn parse_remote(stdout: &str) -> Result<RemoteRead, String> {
+    let _work = crate::usage::work::Job::RemoteThreads.start();
+    _work.bytes(stdout.len() as u64);
     let mut read = RemoteRead::default();
     let mut channels: Vec<(ChannelRead, ProcessLine, Option<ReadMode>, Option<i32>)> = Vec::new();
     let mut current = false;
@@ -1415,6 +1417,7 @@ async fn read_remote(machine: &Machine) -> Result<RemoteRead, String> {
 /// Stores a look's result, unless reading was turned off or the machine pointed somewhere else meanwhile. A machine
 /// that doesn't answer keeps its last snapshot, which its read time dates.
 fn record_remote(state: &MachineHealthState, machine: &str, host: &MachineHost, result: Result<RemoteRead, String>, at_ms: i64) -> bool {
+    let _work = crate::usage::work::Job::RemoteThreads.start();
     let mut inner = state.lock();
     let Some(series) = inner.series.get_mut(machine) else {
         return false;

@@ -349,6 +349,10 @@ const openArchive = (command: 'create_session_archive' | 'use_session_archive', 
 
 /** The session archive, its imports and the tokens it counts. */
 export const archiveAnswers: CommandAnswers<ArchiveCommands> = {
+  get_session_archive_health: () => {
+    const { state, main, lastError, failingSince, running, nextPassAt } = archiveStatus;
+    return { state, lastSeenAt: main?.lastSeenAt ?? null, lastError, failingSince, running, nextPassAt };
+  },
   get_session_archive_status: () => archiveStatus,
   get_lifetime_tokens: (args) => mockLifetimeTokens(args.machine ?? ''),
   check_session_archive_folder: (args) => later(200, () => mockFolderCheck(args.path)),
