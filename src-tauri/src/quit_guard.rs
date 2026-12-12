@@ -272,7 +272,7 @@ pub(crate) fn press_quit(app: &tauri::AppHandle) {
         return;
     }
     // Hidden or minimized, the window would warn where no one sees it.
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(crate::window_rest::active(app)) {
         if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
             show_main_window(app);
         }

@@ -17,12 +17,14 @@ export const bootedInBackground = () => background;
  * reloaded into takes what the page before it carried over, its views first, and drops the mark from its address so
  * a later reload starts as usual.
  */
-export function beginBoot(): boolean {
+export function beginBoot(transfer?: string): boolean {
   const href = window.location.href;
   if (!reloadedPage(href)) return false;
   background = startsInBackground(href, document.visibilityState === 'hidden');
   bootedAtMs = Date.now();
-  window.history.replaceState(window.history.state, '', withoutBootMark(href));
+  const address = new URL(withoutBootMark(href));
+  address.searchParams.delete('standby');
+  window.history.replaceState(window.history.state, '', address.href);
   let raw: string | null = null;
   try {
     raw = window.sessionStorage.getItem(CARRY_KEY);
@@ -30,7 +32,7 @@ export function beginBoot(): boolean {
   } catch {
     /* nothing carried: it starts on Home */
   }
-  const values = readCarry(raw, Date.now());
+  const values = readCarry(transfer ?? raw, Date.now());
   receiveCarry(values);
   const history = carriedHistory(values.history);
   if (history) resetViewHistory(history);

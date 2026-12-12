@@ -23,7 +23,6 @@ import { ComputeMonitor } from './components/ComputeMonitor';
 import { QuitGuard } from './components/QuitGuard';
 import { MonitorBoundary } from './components/ErrorBoundaries';
 import { AfterLaunch } from './components/AfterLaunch';
-import { useBackgroundReload } from './hooks/useBackgroundReload';
 import type { AppView } from './navigation';
 import type { ShellProps } from './App';
 import { whenShown } from './services/bootMode';
@@ -71,7 +70,7 @@ export function AppRoot() {
     <AppUpdateProvider>
       <CoreRuntimeProvider>
         <CoreUpdateProvider>
-          <AppMonitors shell={Shell !== null} onNavigate={navigate} />
+          <AppMonitors onNavigate={navigate} />
           {Shell ? <Shell navigateRef={navigateRef} /> : null}
         </CoreUpdateProvider>
       </CoreRuntimeProvider>
@@ -79,11 +78,10 @@ export function AppRoot() {
   );
 }
 
-function AppMonitors({ shell, onNavigate }: { shell: boolean; onNavigate: (view: AppView) => void }) {
+function AppMonitors({ onNavigate }: { onNavigate: (view: AppView) => void }) {
   const { status } = useCoreRuntime();
   // Pages and background work that call the core wait until it answers, not just until its process is up.
   const coreReady = Boolean(status?.ready);
-  useBackgroundReload(shell);
   return (
     <>
       {/* What feeds Home, the sidebar and the menu bar starts with the window; machine alerts share its health read. */}

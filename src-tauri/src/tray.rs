@@ -614,7 +614,7 @@ pub(crate) fn set_macos_dock_visible(app_handle: &tauri::AppHandle, visible: boo
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_main_window_on_main_thread(app_handle: &tauri::AppHandle) {
-    let Some(window) = app_handle.get_webview_window("main") else {
+    let Some(window) = app_handle.get_webview_window(crate::window_rest::active(app_handle)) else {
         return;
     };
     settle_launch_show(app_handle);

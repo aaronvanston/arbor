@@ -113,7 +113,7 @@ pub(crate) fn auto_install_bundled_core_if_needed(app: &tauri::AppHandle) -> Res
         return Ok(false);
     }
     let window = app
-        .get_webview_window("main")
+        .get_webview_window(crate::window_rest::active(app))
         .map(|webview| webview.as_ref().window())
         .ok_or_else(|| "Cannot access the main window to automatically install the offline core".to_string())?;
     let state = app.state::<CoreDownloadState>();

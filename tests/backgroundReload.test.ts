@@ -13,6 +13,7 @@ import {
   readCarry,
   RELOAD_AFTER_MS,
   RELOAD_CHECK_MS,
+  REST_WINDOW_MS,
   reloadBlock,
   SHOWN_TRACK,
   startsInBackground,
@@ -41,9 +42,23 @@ function lookedAtEach(places: Parameters<typeof lookedAt>[1][]): { track: AwayTr
   return { track, nowMs };
 }
 
-const due = (inputs: Partial<ReloadInputs> & Pick<ReloadInputs, 'track' | 'nowMs'>) => reloadBlock({ shell: true, page: FREE, holds: [], ...inputs });
+const due = (inputs: Partial<ReloadInputs> & Pick<ReloadInputs, 'track' | 'nowMs'>) => reloadBlock({ page: FREE, holds: [], ...inputs });
 
 describe('when the hidden window reloads into a fresh page', () => {
+  it('rechecks the short handoff deadline and all holds after the replacement loads', () => {
+    const nowMs = T0 + 2 * MINUTE;
+    const track = lookedAt(hiddenAt(SHOWN_TRACK, T0), 'away', nowMs);
+    const ready = { track, nowMs, afterMs: REST_WINDOW_MS };
+    expect(due({ ...ready, nowMs: nowMs - 1 })).toBe('too-soon');
+    expect(due(ready)).toBeNull();
+    expect(due({ track, nowMs })).toBe('too-soon'); // no early navigation fallback
+    expect(due({ ...ready, track: lookedAt(track, 'shown', nowMs) })).toBe('not-away');
+    expect(due({ ...ready, track: hiddenAt(SHOWN_TRACK, nowMs) })).toBe('not-away');
+    expect(due({ ...ready, track: lookedAt(track, 'covered', nowMs) })).toBe('not-away');
+    expect(due({ ...ready, page: { ...FREE, unsaved: true } })).toBe('unsaved');
+    for (const hold of ['alert', 'cli', 'caps', 'update', 'confirmation'] as const) expect(due({ ...ready, holds: [hold] })).toBe(hold);
+  });
+
   it('reloads once it has been closed or minimized for half an hour, counted from when it hid', () => {
     const fiveLooks = lookedAtEach(Array(5).fill('away'));
     expect(fiveLooks.nowMs - T0).toBe(25 * MINUTE);
@@ -68,10 +83,6 @@ describe('when the hidden window reloads into a fresh page', () => {
     const { track } = lookedAtEach(Array(7).fill('away'));
     expect(lookedAt(track, 'shown', T0 + 40 * MINUTE)).toEqual(SHOWN_TRACK);
     expect(hiddenAt(track, T0 + 40 * MINUTE)).toBe(track);
-  });
-
-  it('leaves a page that started in the background and was never shown alone: it has nothing to let go of', () => {
-    expect(due({ ...lookedAtEach(Array(12).fill('away')), shell: false })).toBe('no-page');
   });
 
   it('waits while the page has unsaved edits, a dialog (a sign-in or a confirmation) or work going on', () => {

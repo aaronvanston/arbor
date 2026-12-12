@@ -1,10 +1,13 @@
-import { useEffect, useRef } from 'react';
+import { useEffect } from 'react';
+import { IN_REAL_SHELL } from '../services/realShell';
+import { invokeCommand } from '../native/commands';
 import {
   backgroundBootUrl,
   CARRY_KEY,
   hiddenAt,
   lookedAt,
   RELOAD_CHECK_MS,
+  REST_WINDOW_MS,
   reloadBlock,
   SHOWN_TRACK,
   writeCarry,
@@ -15,29 +18,35 @@ import { savesSettled } from '../services/savedStore';
 import { readPageHolds, readWindowPlace } from './usePageRest';
 
 /**
- * Reloads the window into a fresh page once it's been closed to the tray or minimized for half an hour
- * (services/backgroundReload.ts), so its memory goes back to launch size. `shell` says whether this page has shown the
- * app; one that started in the background and hasn't been shown since has nothing to let go of. It looks every five
- * minutes while hidden, and not at all while shown.
+ * Offer a closed Mac window a fresh webview after two minutes. Minimized windows, and browsers
+ * without a native replacement, still use the half-hour navigation fallback. A monitor-only
+ * page has nothing to release until the window has actually been shown.
  */
-export function useBackgroundReload(shell: boolean) {
-  const shellRef = useRef(shell);
-  shellRef.current = shell;
-
+export function useBackgroundReload() {
   useEffect(() => {
     let disposed = false;
     let timer: number | undefined;
     let track: AwayTrack = SHOWN_TRACK;
     const hidden = () => document.visibilityState === 'hidden';
-    const due = () => !disposed && hidden() && reloadBlock({ track, nowMs: Date.now(), shell: shellRef.current, page: readPageHolds(), holds: reloadHolds() }) === null;
-    const look = () => {
-      timer = window.setTimeout(() => void check(), RELOAD_CHECK_MS);
+    const due = (afterMs?: number) => !disposed && hidden() && reloadBlock({ track, nowMs: Date.now(), afterMs, page: readPageHolds(), holds: reloadHolds() }) === null;
+    const look = (ms = RELOAD_CHECK_MS) => {
+      timer = window.setTimeout(() => void check(), ms);
     };
     const check = async () => {
       timer = undefined;
       const place = await readWindowPlace();
       if (disposed || !hidden()) return;
       track = lookedAt(track, place, Date.now());
+      if (IN_REAL_SHELL && due(REST_WINDOW_MS)) {
+        const id = await invokeCommand('prepare_window_rest').catch(() => null);
+        if (id !== null) {
+          // The old window stays fully functional while the new one loads. Check the holds
+          // again, including a CLI request or a save started in the meantime.
+          await savesSettled();
+          const carry = due(REST_WINDOW_MS) ? writeCarry(packCarry(), Date.now()) : null;
+          if (await invokeCommand('finish_window_rest', { id, carry }).catch(() => false)) return;
+        }
+      }
       if (due()) {
         // What the app is still saving lands first; then it's asked again, as the wait may have let something start.
         await savesSettled();
@@ -52,7 +61,7 @@ export function useBackgroundReload(shell: boolean) {
           return;
         }
       }
-      if (!disposed && hidden()) look();
+      if (!disposed && hidden() && timer === undefined) look();
     };
     const follow = () => {
       if (timer !== undefined) window.clearTimeout(timer);
@@ -62,7 +71,7 @@ export function useBackgroundReload(shell: boolean) {
         return;
       }
       track = hiddenAt(track, Date.now());
-      if (shellRef.current) look();
+      look(IN_REAL_SHELL ? REST_WINDOW_MS : RELOAD_CHECK_MS);
     };
     follow();
     document.addEventListener('visibilitychange', follow);

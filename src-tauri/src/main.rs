@@ -21,6 +21,7 @@ mod dev_builds;
 mod digest_export;
 mod instance_lock;
 mod main_window;
+mod window_rest;
 mod management_api;
 mod oauth_browser;
 mod oauth_callback;
@@ -1558,6 +1559,12 @@ fn main() {
     let initial_window_size = configured_window_size(&gui_config);
     let start_hidden = should_start_hidden(&gui_config);
 
+    let mut context = tauri::generate_context!();
+    if start_hidden {
+        if let Some(window) = context.config_mut().app.windows.first_mut() {
+            window.url = tauri::WebviewUrl::App("index.html?boot=background".into());
+        }
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -1576,6 +1583,7 @@ fn main() {
         .manage(compute::ComputeState::default())
         .manage(GuiConfigState::new(gui_config))
         .manage(MainWindowSizeState::new(initial_window_size))
+        .manage(window_rest::RestState::default())
         .manage(LaunchShowState::default())
         .manage(quit_guard::QuitGuardState::default())
         .manage(saved_store::SavedStoreState::default())
@@ -1597,7 +1605,7 @@ fn main() {
         });
 
     let app = app.on_page_load(on_page_load).on_window_event(|window, event| {
-        if window.label() != "main" {
+        if window.label() != window_rest::active(window) {
             return;
         }
 
@@ -1628,7 +1636,7 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     let app = app.on_window_event(|window, event| {
-        if window.label() == "main" {
+        if window.label() == window_rest::active(window) {
             // The menu bar can turn light or dark with the system; a status dot's mark is inked to match it.
             if let tauri::WindowEvent::ThemeChanged(_) = event {
                 refresh_tray_status(window.app_handle());
@@ -1776,6 +1784,9 @@ fn main() {
             get_core_status,
             get_gui_settings,
             main_window::frontend_ready,
+            window_rest::prepare_window_rest,
+            window_rest::await_window_handoff,
+            window_rest::finish_window_rest,
             system_locale::system_locale,
             quit_guard::set_quit_guard,
             zoom::get_zoom_level,
@@ -2084,7 +2095,7 @@ fn main() {
             cli::settings::remove_cli_link,
             usage::machine_health::cli_skill::install_cli_skill,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build app");
 
     app.run(|app_handle, event| match event {

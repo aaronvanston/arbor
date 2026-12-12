@@ -28,6 +28,9 @@ export type AppCommands = {
   get_software_settings: { result: SoftwareSettings };
   save_software_settings: { args: { settings: SoftwareSettingsInput }; result: SoftwareSettings };
   system_locale: { result: SystemLocale | null };
+  prepare_window_rest: { result: number | null };
+  await_window_handoff: { args: { id: number }; result: string | null };
+  finish_window_rest: { args: { id: number; carry?: string | null }; result: boolean };
   frontend_ready: { args: { theme?: string | null }; result: void };
   set_quit_guard: { args: { enabled: boolean }; result: void };
   get_zoom_level: { result: ZoomLevel };

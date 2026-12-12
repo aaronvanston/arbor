@@ -48,7 +48,7 @@ pub(crate) async fn save_digest_page(
     if let Ok(downloads) = app.path().download_dir() {
         dialog = dialog.set_directory(downloads);
     }
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_webview_window(crate::window_rest::active(&app)) {
         dialog = dialog.set_parent(&window);
     }
     let (chosen, answer) = tokio::sync::oneshot::channel();

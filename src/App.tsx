@@ -30,6 +30,7 @@ import { AlertsUtility, CoreDownRow, CoreUtility, SettingsBack, SettingsUtility,
 import { useAppShortcuts } from './hooks/useAppShortcuts';
 import { watchAppMenuActions, type AppMenuHandlers } from './services/appMenu';
 import { useModifierHold } from './hooks/useShortcuts';
+import { useBackgroundReload } from './hooks/useBackgroundReload';
 import { usePageRest } from './hooks/usePageRest';
 import { SETTINGS_PAGE_LABEL, indexSettings, settingEntry, type SettingEntry } from './services/settingsIndex';
 import { requestFocus } from './focusRequests';
@@ -221,6 +222,7 @@ function AppContent({ navigateRef }: ShellProps) {
   const view = currentView(history);
   // Closed to the tray or minimized for a while, the page lets go of what it holds; the monitors in AppRoot carry on.
   const pageResting = usePageRest(JSON.stringify(view));
+  useBackgroundReload();
   // Where Settings opens, and where leaving it returns to: the last page on each side, as it was left.
   const lastMainView = useRef<AppView>(lastViewOf(history, 'main') ?? HOME_VIEW);
   const lastSettingsPage = useRef<SettingsPageId>((lastViewOf(history, 'settings')?.page as SettingsPageId | undefined) ?? 'general');
