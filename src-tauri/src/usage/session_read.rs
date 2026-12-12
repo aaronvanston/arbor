@@ -148,11 +148,7 @@ pub(super) fn select_session_page(
 
     let assignments = machines::load_assignments(connection, config)?;
     let prices = load_model_prices(connection)?;
-    let filter = usage_filter_and(
-        &build_usage_filter(&UsageQuery { machine: None, ..query.clone() }),
-        "session_id <> ''",
-    );
-    let tallies = load_usage_session_tallies(connection, &filter, &prices)?;
+    let tallies = buckets::sessions(connection, query, &prices)?;
     let parent_of = resolve_session_parents(connection, &tallies)?;
     let mut trees = HashMap::<&str, Vec<Vec<&str>>>::new();
     for id in tallies.keys() {
@@ -339,20 +335,19 @@ fn group_sessions(
 ) -> Result<Vec<UsageSession>, String> {
     let assignments = machines::load_assignments(connection, config)?;
     let prices = load_model_prices(connection)?;
-    let filter = build_usage_filter(&UsageQuery {
-        machine: None,
-        ..query.clone()
-    });
-    let mut filter = usage_filter_and(&filter, "session_id <> ''");
-    if let Some(ids) = trees {
+    let tallies = if let Some(ids) = trees {
+        let query = UsageQuery { machine: None, ..query.clone() };
+        let mut filter = usage_filter_and(&build_usage_filter(&query), "session_id <> ''");
         // Walked the way the one-session filter walks a tree: each step a lookup in idx_usage_events_parent_session.
         filter = usage_filter_and(
             &filter,
             "session_id IN (WITH RECURSIVE session_tree(id) AS (SELECT value FROM json_each(?) UNION SELECT e.session_id FROM usage_events e JOIN session_tree t ON e.parent_session_id = t.id WHERE e.session_id IS NOT NULL) SELECT id FROM session_tree)",
         );
         filter.params.push(SqlValue::Text(ids.to_string()));
-    }
-    let tallies = load_usage_session_tallies(connection, &filter, &prices)?;
+        load_usage_session_tallies(connection, &filter, &prices)?
+    } else {
+        buckets::sessions(connection, query, &prices)?
+    };
     let parent_of = resolve_session_parents(connection, &tallies)?;
     let mut trees = HashMap::<&str, Vec<Vec<&str>>>::new();
     for id in tallies.keys() {

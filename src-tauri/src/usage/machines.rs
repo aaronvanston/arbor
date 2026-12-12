@@ -168,7 +168,7 @@ pub(crate) struct MachineUsage {
 }
 
 /// A key's requests, summed for the machine breakdown.
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct KeyUsage {
     requests: i64,
     tokens: i64,
@@ -179,6 +179,17 @@ pub(super) struct KeyUsage {
 }
 
 impl KeyUsage {
+    pub(super) fn merge(&mut self, sums: Self) {
+        self.requests += sums.requests;
+        self.tokens = self.tokens.saturating_add(sums.tokens);
+        self.success += sums.success;
+        self.failures += sums.failures;
+        self.canceled += sums.canceled;
+        if sums.last_request > self.last_request {
+            self.last_request = sums.last_request;
+        }
+    }
+
     pub(super) fn add(&mut self, tokens: i64, failed: bool, canceled: bool, timestamp: rusqlite::types::ValueRef<'_>) {
         self.requests += 1;
         self.tokens = self.tokens.saturating_add(tokens);
@@ -209,14 +220,7 @@ pub(super) fn usage_by_machine(connection: &Connection, by_key: HashMap<String, 
     for (hash, sums) in by_key {
         let place = places.get(&hash).cloned().unwrap_or_default();
         let machine = machines.entry(place).or_default();
-        machine.requests += sums.requests;
-        machine.tokens = machine.tokens.saturating_add(sums.tokens);
-        machine.success += sums.success;
-        machine.failures += sums.failures;
-        machine.canceled += sums.canceled;
-        if sums.last_request > machine.last_request {
-            machine.last_request = sums.last_request;
-        }
+        machine.merge(sums);
     }
     let mut usage = machines
         .into_iter()

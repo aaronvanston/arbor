@@ -136,6 +136,22 @@ pub(super) fn invalidate_learned_points() {
     *LEARNED.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
+/// Idle updates only need a yes or no. This is the same test as `session.active`: the maximum
+/// finish time of any thread in any tree in the live window. No prices, titles or timelines.
+fn active_requests(connection: &Connection, now_ms: i64) -> Result<bool, String> {
+    let _work = work::Job::IdleCheck.start();
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_events WHERE timestamp_ms >= ? AND session_id <> ''
+         AND timestamp_ms + latency_ms >= ?)",
+        params![now_ms - LIVE_WINDOW_MS, now_ms - ACTIVE_SESSION_WINDOW_MS], |row| row.get(0),
+    ).map_err(|error| format!("Failed to check for active sessions: {error}"))
+}
+
+#[tauri::command]
+pub(crate) async fn has_active_sessions() -> Result<bool, String> {
+    run_usage_task(|| active_requests(&*open_usage_database()?, Local::now().timestamp_millis())).await
+}
+
 #[tauri::command]
 pub(crate) async fn get_live_sessions(
     gui_config_state: tauri::State<'_, GuiConfigState>,
@@ -144,6 +160,7 @@ pub(crate) async fn get_live_sessions(
     let now_ms = Local::now().timestamp_millis();
     run_usage_task(move || {
         let connection = open_usage_database()?;
+        let _work = work::Job::Live.start();
         let points = learned_points(&connection, now_ms)?;
         load_live_sessions(&connection, &config, now_ms, &points)
     })
@@ -736,5 +753,23 @@ mod tests {
         let expected = learn_compaction_points(&connection, later - LEARN_WINDOW_MS).unwrap();
         assert_eq!(*second, expected);
         assert_eq!(second.get(&("Claude Code".into(), "claude-opus-5-5".into())), Some(&vec![365_000]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn idle_check_counts_finish_times_and_children_but_not_untracked_or_out_of_window_requests() {
+    let connection = schema::test_database();
+    let now = 2 * LIVE_WINDOW_MS;
+    for (session, start, latency, expected) in [
+        ("", now, 0, false),
+        ("old", now - LIVE_WINDOW_MS - 1, LIVE_WINDOW_MS, false),
+        ("child", now - ACTIVE_SESSION_WINDOW_MS - 10, 9, false),
+        ("child", now - ACTIVE_SESSION_WINDOW_MS - 10, 10, true),
+    ] {
+        schema::insert_request(&connection, "session_id, parent_session_id, timestamp_ms, latency_ms", params![session, "parent", start, latency]);
+        assert_eq!(active_requests(&connection, now).unwrap(), expected);
+        let report = load_live_sessions(&connection, &GuiConfigFile::default(), now, &Default::default()).unwrap();
+        assert_eq!(report.running > 0, expected);
     }
 }

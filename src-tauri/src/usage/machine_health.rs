@@ -1316,6 +1316,7 @@ fn record_result(
     latency_ms: Option<f32>,
     path: Option<NetworkPath>,
 ) -> bool {
+    let _work = work::Job::Health.start();
     let mut inner = state.lock();
     let Some(series) = inner.series.get_mut(machine) else {
         return false;

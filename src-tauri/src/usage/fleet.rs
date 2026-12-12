@@ -64,6 +64,7 @@ pub(super) fn fleet_sources(
     t3: t3_threads::T3Snapshot,
     now_ms: i64,
 ) -> Result<FleetSources, String> {
+    let _work = work::Job::Fleet.start();
     let attention = attention::attention_report(connection, config, waits, now_ms)?;
     let sessions = recent_sessions(connection, config, now_ms)?;
     let mut channels = t3.channels;
@@ -114,6 +115,7 @@ pub(crate) async fn get_fleet_tray_counts(
     let t3 = t3_threads::waiting_ids(&state, now_ms);
     let pending = attention::pending_waits(&state);
     let counts = run_usage_task(move || {
+        let _work = work::Job::Tray.start();
         let mut waiting = t3;
         waiting.extend(attention::pending_waiting_ids(&*open_usage_database()?, pending, now_ms)?);
         Ok(FleetTrayCounts { waiting: waiting.len().min(u32::MAX as usize) as u32 })

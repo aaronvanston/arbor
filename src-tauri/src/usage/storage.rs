@@ -293,6 +293,19 @@ fn prune_expired_usage_events(
 }
 
 fn prune_session_activity(connection: &Connection, cutoff_ms: i64) -> Result<(), String> {
+    // Expire hour stamps once per prune rather than doing an extra lookup in every delete
+    // trigger. Collectors can backfill between batches, so never remove a nonempty hour.
+    let cutoff_hour = cutoff_ms.div_euclid(buckets::HOUR);
+    let expired_hours: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM usage_hour_versions WHERE hour < ?1)", [cutoff_hour], |row| row.get(0),
+    ).map_err(|error| format!("Failed to check expired usage hours: {error}"))?;
+    if expired_hours {
+        connection.execute(
+            "DELETE FROM usage_hour_versions WHERE hour < ?1 AND NOT EXISTS (
+                 SELECT 1 FROM usage_events WHERE timestamp_ms >= hour * ?2 AND timestamp_ms < (hour + 1) * ?2)",
+            params![cutoff_hour, buckets::HOUR],
+        ).map_err(|error| format!("Failed to prune expired usage hours: {error}"))?;
+    }
     let has_expired: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM usage_session_activity WHERE last_ms < ?1)",
@@ -580,6 +593,18 @@ mod tests {
         }
         drop(connection);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn retention_drops_empty_hour_stamps_but_keeps_backfilled_history() {
+        let db = schema::test_database();
+        for hour in 1..=3 {
+            schema::insert_request(&db, "timestamp_ms", [hour * buckets::HOUR]);
+        }
+        db.execute("DELETE FROM usage_events WHERE timestamp_ms = ?", [buckets::HOUR]).unwrap();
+        prune_session_activity(&db, 3 * buckets::HOUR).unwrap();
+        let hours: String = db.query_row("SELECT group_concat(hour) FROM (SELECT hour FROM usage_hour_versions ORDER BY hour)", [], |row| row.get(0)).unwrap();
+        assert_eq!(hours, "2,3");
     }
 
     #[test]

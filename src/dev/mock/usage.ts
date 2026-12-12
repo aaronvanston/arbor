@@ -1783,6 +1783,8 @@ export const usageAnswers: CommandAnswers<UsageCommands> = {
   },
   // The bundled catalog already prices every model the mock uses but codex-auto-review, which nothing publishes a price for.
   sync_usage_model_prices: () => ({ imported: 42, skipped: manualPrices.size, filled: [], unmatched: ['codex-auto-review'], usedBuiltin: false }),
+  get_work_counters: () => [],
+  has_active_sessions: () => mockLiveSessions().running > 0,
   get_live_sessions: () => mockLiveSessions(),
   get_fleet_sources: () => mockFleetSources(),
   get_fleet_tray_counts: () => ({ waiting: mockFleetSources().attention.items.length }),

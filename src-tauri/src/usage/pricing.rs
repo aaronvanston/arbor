@@ -213,7 +213,7 @@ pub(super) struct CatalogModelPrice {
     pub(super) cache_creation_per_1_m: Option<f64>,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct CostTokens {
     pub(super) input: u64,
     pub(super) output: u64,
@@ -277,6 +277,7 @@ pub(crate) struct ModelPriceSyncResult {
     pub(super) used_builtin: bool,
 }
 
+#[derive(Serialize, Deserialize)]
 pub(super) struct UsageCostGroup {
     pub(super) model: String,
     pub(super) alias: String,

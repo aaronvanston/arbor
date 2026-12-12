@@ -21,6 +21,7 @@ export const LEFT_OUT = {
   set_tray_unread: 'the window draws the menu bar',
   set_tray_waiting: 'the window draws the menu bar',
   report_working_sessions: 'the window counts its live board for the pools',
+  has_active_sessions: 'internal idle update check; the command line has get_live_sessions',
   frontend_ready: 'only the window can say it has drawn',
   set_quit_guard: 'the window owns ⌘Q',
   set_t3_thread_titles: 'the window keeps the Harnesses switches and passes them on',

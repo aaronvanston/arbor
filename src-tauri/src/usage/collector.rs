@@ -642,6 +642,7 @@ pub(super) fn persist_raw_usage_messages_tracking_models(
     messages: Vec<String>,
     config: &GuiConfigFile,
 ) -> Result<(usize, Vec<(String, String)>), String> {
+    let _work = work::Job::Collector.start();
     let messages = messages
         .into_iter()
         .filter(|message| !is_ignorable_usage_message(message))
@@ -649,6 +650,7 @@ pub(super) fn persist_raw_usage_messages_tracking_models(
     if messages.is_empty() {
         return Ok((0, Vec::new()));
     }
+    _work.bytes(messages.iter().map(|raw| raw.len() as u64).sum());
     let mut valid_raw = Vec::with_capacity(messages.len());
     let mut records = Vec::with_capacity(messages.len());
     let mut decode_failed = Vec::new();

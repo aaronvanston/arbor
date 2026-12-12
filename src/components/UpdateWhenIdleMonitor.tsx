@@ -4,7 +4,6 @@ import { useAppUpdate } from '../appUpdate';
 import { useCoreRuntime } from '../coreRuntime';
 import { useI18n } from '../i18n';
 import { readCommandError } from '../services/commandError';
-import { setLiveSessions } from '../services/liveSessions';
 import {
   IDLE_UPDATE_CHECK_MS,
   idleAppUpdateBlocked,
@@ -67,12 +66,8 @@ export function UpdateWhenIdleMonitor() {
       if (checking) return;
       checking = true;
       try {
-        const running = await invokeCommand('get_live_sessions')
-          .then((report) => {
-            setLiveSessions(report);
-            return report.running;
-          })
-          .catch(() => null);
+        // Never reuse the tray's minute-old snapshot to decide whether it is safe to restart.
+        const running = await invokeCommand('has_active_sessions').then(Number).catch(() => null);
         if (disposed) return;
         recordAgentCheck(running, Date.now());
         // Taking them ends this watch; they go ahead one at a time regardless.

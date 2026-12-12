@@ -529,6 +529,12 @@ pub(crate) const COMMANDS: &[CommandSpec] = &[
         ],
     },
     CommandSpec {
+        name: "get_work_counters",
+        access: Access::Read,
+        summary: "Get work counters",
+        args: &[],
+    },
+    CommandSpec {
         name: "get_live_sessions",
         access: Access::Read,
         summary: "Get live sessions",
@@ -2418,6 +2424,7 @@ pub(crate) async fn call(app: &tauri::AppHandle, name: &str, args: &Value) -> Op
         "get_session_projects" => async { done(Box::pin(crate::usage::projects::get_session_projects(arg(&args, "query")?, arg(&args, "checkNow")?, app.state())).await) }.await,
         "get_merged_pull_requests" => async { done(Box::pin(crate::usage::projects::get_merged_pull_requests(arg(&args, "fromMs")?, arg(&args, "toMs")?, arg(&args, "machine")?, app.state())).await) }.await,
         "get_pull_request_states" => async { done(Box::pin(crate::usage::pull_requests::get_pull_request_states(arg(&args, "pullRequests")?)).await) }.await,
+        "get_work_counters" => blocking(move || plain(crate::usage::work::get_work_counters())).await,
         "get_live_sessions" => done(Box::pin(crate::usage::live::get_live_sessions(app.state())).await),
         "get_machine_sessions" => async { done(Box::pin(crate::usage::machine_sessions::get_machine_sessions(arg(&args, "query")?, app.state())).await) }.await,
         "get_cache_misses" => async { done(Box::pin(crate::usage::digest::get_cache_misses(arg(&args, "query")?)).await) }.await,

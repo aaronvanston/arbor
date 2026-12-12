@@ -107,6 +107,7 @@ mod tests {
         types.visit::<crate::usage::fleet::FleetSources>();
         types.visit::<crate::usage::fleet::FleetTrayCounts>();
         types.visit::<crate::usage::antiburn::AntiburnStatus>();
+        types.visit::<crate::usage::work::WorkCounter>();
         types.visit::<crate::usage::live::LiveSessionsReport>();
         types.visit::<crate::usage::machine_sessions::MachineSessions>();
         types.visit::<crate::usage::machines::MachineAssignment>();

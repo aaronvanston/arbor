@@ -46,6 +46,7 @@ const STEPS: &[Step] = &[
     Step { version: 23, name: "session titles", apply: session_titles_cleared },
     Step { version: 24, name: "limit history resets", apply: limit_history_resets },
     Step { version: 25, name: "session activity", apply: session_activity },
+    Step { version: 26, name: "usage hour identities", apply: hour_versions },
 ];
 
 /// The version of a database that has had every step.
@@ -1337,6 +1338,28 @@ fn session_activity(connection: &mut Connection, _: &Path) -> Result<(), String>
     transaction
         .commit()
         .map_err(|error| format!("Failed to commit session activity migration: {error}"))
+}
+
+/// Hour ids are random rather than counters: two databases, or two histories after a restore,
+/// must never hit one another's cache entries. Floor division matters for pre-1970 imports.
+fn hour_versions(connection: &mut Connection, _: &Path) -> Result<(), String> {
+    let tx = connection.transaction().map_err(|e| e.to_string())?;
+    let hour = |prefix: &str| format!("({prefix}timestamp_ms / {width} - ({prefix}timestamp_ms % {width} < 0))", width = buckets::HOUR);
+    tx.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS usage_hour_versions (hour INTEGER PRIMARY KEY, stamp BLOB NOT NULL);
+         INSERT OR IGNORE INTO usage_hour_versions SELECT hour, randomblob(16) FROM
+             (SELECT DISTINCT {} AS hour FROM usage_events);
+         CREATE INDEX IF NOT EXISTS idx_usage_untracked ON usage_events(timestamp_ms) WHERE session_id IS NULL OR session_id = '';", hour(""),
+    )).map_err(|e| e.to_string())?;
+    for (event, source) in [("INSERT", "NEW."), ("DELETE", "OLD."), ("UPDATE", "OLD."), ("UPDATE", "NEW.")] {
+        tx.execute_batch(&format!(
+            "CREATE TRIGGER IF NOT EXISTS usage_hour_{event}_{} AFTER {event} ON usage_events BEGIN
+                INSERT INTO usage_hour_versions VALUES ({}, randomblob(16))
+                    ON CONFLICT(hour) DO UPDATE SET stamp = excluded.stamp;
+             END;", source.trim_end_matches('.'), hour(source),
+        )).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// Rebuilds `usage_session_activity` from `usage_events`, for paths that delete events in bulk.

@@ -2860,6 +2860,8 @@ export type ItemDrift = "add" | "update" | "remove";
 
 export type ItemKind = "instructions" | "import" | "rule" | "skill" | "subagent" | "command" | "hook" | "mcp" | "plugin" | "marketplace" | "setting" | "env" | "profile";
 
+export type Job = "overview" | "analysis" | "sessions" | "fleet" | "tray" | "live" | "idleCheck" | "collector" | "archive" | "threads" | "health";
+
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
 /**
@@ -6936,6 +6938,22 @@ export type WaitKind = "permission" | "question" | "waiting";
  * What the app does when its window is closed.
  */
 export type WindowsCloseBehavior = "ask" | "exit" | "minimize-to-tray";
+
+export type WorkCounter = {
+  job: Job,
+  calls: number,
+  wallUs: number,
+  cpuUs: number,
+  /**
+   * Events folded into pricing groups (not the number of results).
+   */
+  rows: number,
+  /**
+   * Source bytes processed where available.
+   */
+  bytes: number,
+  hoursReused: number,
+};
 
 export type WorktreeRemoval = {
   repo: string,

@@ -1860,6 +1860,8 @@ fn main() {
             usage::projects::get_session_projects,
             usage::projects::get_merged_pull_requests,
             usage::pull_requests::get_pull_request_states,
+            usage::work::get_work_counters,
+            usage::live::has_active_sessions,
             usage::live::get_live_sessions,
             usage::machine_sessions::get_machine_sessions,
             usage::digest::get_cache_misses,

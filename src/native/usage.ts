@@ -31,6 +31,7 @@ import type {
   UsageSessionPage,
   UsageSessionTimeline,
   UsageStorageInfo,
+  WorkCounter,
 } from './types';
 
 /** Usage history: the proxy's records, prices, sessions and projects, limits and capacity, and the database itself. */
@@ -50,6 +51,8 @@ export type UsageCommands = {
   get_usage_sessions: { args: { query: UsageQuery }; result: UsageSessionPage };
   get_heavy_sessions: { args: { start: string; minTokens: number }; result: HeavySessionCandidate[] };
   get_usage_session_timeline: { args: { session: string }; result: UsageSessionTimeline };
+  get_work_counters: { result: WorkCounter[] };
+  has_active_sessions: { result: boolean };
   get_live_sessions: { result: LiveSessionsReport };
   get_fleet_sources: { result: FleetSources };
   get_fleet_tray_counts: { result: FleetTrayCounts };

@@ -59,12 +59,13 @@ pub(super) fn fold_cost_rows<T: Default>(
         .join(", ");
     let sql = format!("SELECT {columns} FROM usage_events{}", filter.clause);
     let mut statement = connection
-        .prepare(&sql)
+        .prepare_cached(&sql)
         .map_err(|error| format!("Failed to prepare usage cost query: {error}"))?;
     let mut rows = statement
         .query(params_from_iter(filter.params.iter()))
         .map_err(|error| format!("Failed to query usage costs: {error}"))?;
     let mut groups = read_groups(&mut rows, keys.len(), add).map_err(|error| format!("Failed to read usage costs: {error}"))?;
+    work::folded(groups.iter().map(|group| group.sums.requests as u64).sum());
     groups.sort_by(|left, right| left.keys.cmp(&right.keys).then_with(|| left.names.cmp(&right.names)));
     Ok(groups
         .into_iter()

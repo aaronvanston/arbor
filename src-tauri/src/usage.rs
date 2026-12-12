@@ -3,6 +3,8 @@ mod resp;
 mod bench;
 pub(crate) mod antiburn;
 pub(crate) mod capacity;
+mod buckets;
+pub(crate) mod work;
 mod collector;
 pub(crate) mod compute_lookup;
 mod cost_groups;
@@ -454,7 +456,7 @@ pub(crate) struct UsageAnalysis {
 /// A range's requests by the credential that served them, found by the auth index each carries, so the Breakdown can
 /// name each one with its account's profile: two credentials with one email (a Claude and a Codex sign-in) stay apart.
 /// Requests with no index are counted under their source, as that's all there is to name them by.
-#[derive(Clone, Default, Serialize, TS)]
+#[derive(Deserialize, Clone, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 struct UsageAccountCategory {
     /// The credential's auth index, trimmed; empty for requests that carry none.
@@ -466,7 +468,7 @@ struct UsageAccountCategory {
     tokens: u64,
 }
 
-#[derive(Clone, Default, Serialize, TS)]
+#[derive(Deserialize, Clone, Default, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 struct UsageCategory {
     key: String,
@@ -476,12 +478,19 @@ struct UsageCategory {
     tokens: u64,
 }
 
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct UsageAnalysisAccumulator {
     categories: [HashMap<String, UsageCategory>; 4],
     key_labels: HashMap<String, (String, String)>,
     by_index: HashMap<String, UsageAccountCategory>,
     by_source: HashMap<String, UsageAccountCategory>,
+}
+
+// Most requests repeat the same handful of names. Allocate an owned key once per name, not
+// six strings per request on the first scan of history.
+fn named_total<'a, T>(totals: &'a mut HashMap<String, T>, key: &str, new: impl FnOnce() -> T) -> &'a mut T {
+    if !totals.contains_key(key) { totals.insert(key.to_string(), new()); }
+    totals.get_mut(key).expect("inserted above")
 }
 
 impl UsageAnalysisAccumulator {
@@ -493,7 +502,7 @@ impl UsageAnalysisAccumulator {
         let source = sql_trim(row.get_ref(at + 17)?.as_str()?);
         let index = sql_trim(row.get_ref(at + 20)?.as_str()?);
         let (accounts, key) = if index.is_empty() { (&mut self.by_source, source) } else { (&mut self.by_index, index) };
-        let account = accounts.entry(key.to_string()).or_insert_with(|| UsageAccountCategory { auth_index: index.to_string(), ..Default::default() });
+        let account = named_total(accounts, key, || UsageAccountCategory { auth_index: index.to_string(), ..Default::default() });
         if source > account.label.as_str() {
             account.label = source.to_string();
         }
@@ -506,11 +515,11 @@ impl UsageAnalysisAccumulator {
             if category_index == 3 {
                 let remark = sql_trim(row.get_ref(at + 18)?.as_str()?);
                 let display = sql_trim(row.get_ref(at + 19)?.as_str()?);
-                let labels = self.key_labels.entry(key.to_string()).or_default();
+                let labels = named_total(&mut self.key_labels, key, Default::default);
                 if remark > labels.0.as_str() { labels.0 = remark.to_string(); }
                 if display > labels.1.as_str() { labels.1 = display.to_string(); }
             }
-            let category = categories.entry(key.to_string()).or_insert_with(|| UsageCategory { key: key.to_string(), label: key.to_string(), ..Default::default() });
+            let category = named_total(categories, key, || UsageCategory { key: key.to_string(), label: key.to_string(), ..Default::default() });
             category.requests = category.requests.saturating_add(1);
             category.failures = category.failures.saturating_add(u64::from(failed && !canceled));
             category.tokens = category.tokens.saturating_add(tokens);
@@ -720,6 +729,7 @@ enum ContextStep {
 }
 
 /// One session's requests for one set of pricing dimensions.
+#[derive(Serialize, Deserialize)]
 struct UsageSessionGroup {
     cost: UsageCostGroup,
     session_id: String,
@@ -976,82 +986,11 @@ fn load_usage_overview_with_config(
     query: &UsageQuery,
     config: &GuiConfigFile,
 ) -> Result<UsageOverview, String> {
-    let filter = build_usage_filter(query);
-    // One pass over the requests makes the totals, the hourly trend, the
-    // machines and the cost groups, rather than one read of the range for each,
-    // grouped in SQL, which sorts every request first.
-    let mut totals = OverviewSums::default();
-    let mut hours = HashMap::<String, HourSums>::new();
-    let mut blocks = wants_five_minute_timeline(query).then(HashMap::<i64, HourSums>::new);
-    let mut by_key = HashMap::<String, machines::KeyUsage>::new();
-    let mut analysis = (query.include_analysis == Some(true)).then(UsageAnalysisAccumulator::default);
-    let groups = cost_groups::fold_cost_rows::<()>(
-        connection,
-        &[],
-        "failed != 0, canceled != 0, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, \
-         cache_creation_tokens, total_tokens, latency_ms, generate != 0, ttft_ms, timestamp_ms, local_hour, api_key_hash, timestamp,
-         model, provider, source, api_key_remark, api_key_display, auth_index",
-        &filter,
-        |_, row, at| {
-            let failed: bool = row.get(at)?;
-            let canceled: bool = row.get(at + 1)?;
-            let output: i64 = row.get(at + 3)?;
-            let total: i64 = row.get(at + 7)?;
-            let latency: i64 = row.get(at + 8)?;
-            let ttft: Option<i64> = row.get(at + 10)?;
-            let timestamp_ms: i64 = row.get(at + 11)?;
-            totals.requests += 1;
-            totals.success += i64::from(!failed);
-            totals.failure += i64::from(failed && !canceled);
-            totals.canceled += i64::from(canceled);
-            for (sum, column) in totals.tokens.iter_mut().zip([2, 3, 4, 5, 6, 7]) {
-                *sum = sum.saturating_add(row.get(at + column)?);
-            }
-            totals.latency = totals.latency.saturating_add(latency);
-            // Output speed counts only generated, finished requests whose first token came before the end.
-            if let Some(ttft) = ttft.filter(|&ttft| {
-                ttft > 0 && latency > ttft && output > 0 && !failed && !canceled
-            }) {
-                if row.get::<_, bool>(at + 9)? {
-                    totals.tps_output = totals.tps_output.saturating_add(output);
-                    totals.tps_time = totals.tps_time.saturating_add(latency - ttft);
-                    totals.tps_samples += 1;
-                }
-            }
-            totals.first_ms = Some(totals.first_ms.map_or(timestamp_ms, |first| first.min(timestamp_ms)));
-            totals.last_ms = Some(totals.last_ms.map_or(timestamp_ms, |last| last.max(timestamp_ms)));
-            let hour = row.get_ref(at + 12)?.as_str()?;
-            if !hours.contains_key(hour) {
-                hours.insert(hour.to_string(), HourSums::default());
-            }
-            if let Some(sums) = hours.get_mut(hour) {
-                sums.requests += 1;
-                sums.success += i64::from(!failed);
-                sums.failure += i64::from(failed && !canceled);
-                sums.canceled += i64::from(canceled);
-                sums.tokens = sums.tokens.saturating_add(total);
-                if timestamp_ms > 0 {
-                    sums.first_ms = Some(sums.first_ms.map_or(timestamp_ms, |first| first.min(timestamp_ms)));
-                }
-            }
-            if let Some(blocks) = blocks.as_mut() {
-                let sums = blocks.entry(timestamp_ms.div_euclid(FIVE_MINUTE_MS) * FIVE_MINUTE_MS).or_default();
-                sums.requests += 1;
-                sums.success += i64::from(!failed);
-                sums.failure += i64::from(failed && !canceled);
-                sums.canceled += i64::from(canceled);
-                sums.tokens = sums.tokens.saturating_add(total);
-            }
-            machines::key_usage(&mut by_key, row.get_ref(at + 13)?.as_str()?).add(total, failed, canceled, row.get_ref(at + 14)?);
-            if let Some(analysis) = analysis.as_mut() {
-                analysis.add(row, at)?;
-            }
-            Ok(())
-        },
-    )?;
+    let _work = work::Job::Overview.start();
+    let buckets::Overview { totals, hours, blocks, by_key, analysis, groups } = buckets::overview(connection, query)?;
     let prices = load_model_prices(connection)?;
     let (estimated_cost, priced_requests) =
-        sum_usage_cost(&groups.into_iter().map(|group| group.cost).collect::<Vec<_>>(), &prices);
+        sum_usage_cost(&groups, &prices);
     let mut timeline = hours
         .into_iter()
         .map(|(hour, sums)| UsageTimelinePoint {
@@ -1128,8 +1067,84 @@ fn load_usage_overview_with_config(
     Ok(overview)
 }
 
+fn read_overview(connection: &Connection, filter: &UsageSqlFilter, five_minute: bool, include_analysis: bool) -> Result<buckets::Overview, String> {
+    // One pass over the requests makes the totals, the hourly trend, the
+    // machines and the cost groups, rather than one read of the range for each,
+    // grouped in SQL, which sorts every request first.
+    let mut totals = OverviewSums::default();
+    let mut hours = HashMap::<String, HourSums>::new();
+    let mut blocks = five_minute.then(HashMap::<i64, HourSums>::new);
+    let mut by_key = HashMap::<String, machines::KeyUsage>::new();
+    let mut analysis = include_analysis.then(UsageAnalysisAccumulator::default);
+    let groups = cost_groups::fold_cost_rows::<()>(
+        connection,
+        &[],
+        "failed != 0, canceled != 0, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, \
+         cache_creation_tokens, total_tokens, latency_ms, generate != 0, ttft_ms, timestamp_ms, local_hour, api_key_hash, timestamp,
+         model, provider, source, api_key_remark, api_key_display, auth_index",
+        filter,
+        |_, row, at| {
+            let failed: bool = row.get(at)?;
+            let canceled: bool = row.get(at + 1)?;
+            let output: i64 = row.get(at + 3)?;
+            let total: i64 = row.get(at + 7)?;
+            let latency: i64 = row.get(at + 8)?;
+            let ttft: Option<i64> = row.get(at + 10)?;
+            let timestamp_ms: i64 = row.get(at + 11)?;
+            totals.requests += 1;
+            totals.success += i64::from(!failed);
+            totals.failure += i64::from(failed && !canceled);
+            totals.canceled += i64::from(canceled);
+            for (sum, column) in totals.tokens.iter_mut().zip([2, 3, 4, 5, 6, 7]) {
+                *sum = sum.saturating_add(row.get(at + column)?);
+            }
+            totals.latency = totals.latency.saturating_add(latency);
+            // Output speed counts only generated, finished requests whose first token came before the end.
+            if let Some(ttft) = ttft.filter(|&ttft| {
+                ttft > 0 && latency > ttft && output > 0 && !failed && !canceled
+            }) {
+                if row.get::<_, bool>(at + 9)? {
+                    totals.tps_output = totals.tps_output.saturating_add(output);
+                    totals.tps_time = totals.tps_time.saturating_add(latency - ttft);
+                    totals.tps_samples += 1;
+                }
+            }
+            totals.first_ms = Some(totals.first_ms.map_or(timestamp_ms, |first| first.min(timestamp_ms)));
+            totals.last_ms = Some(totals.last_ms.map_or(timestamp_ms, |last| last.max(timestamp_ms)));
+            let hour = row.get_ref(at + 12)?.as_str()?;
+            if !hours.contains_key(hour) {
+                hours.insert(hour.to_string(), HourSums::default());
+            }
+            if let Some(sums) = hours.get_mut(hour) {
+                sums.requests += 1;
+                sums.success += i64::from(!failed);
+                sums.failure += i64::from(failed && !canceled);
+                sums.canceled += i64::from(canceled);
+                sums.tokens = sums.tokens.saturating_add(total);
+                if timestamp_ms > 0 {
+                    sums.first_ms = Some(sums.first_ms.map_or(timestamp_ms, |first| first.min(timestamp_ms)));
+                }
+            }
+            if let Some(blocks) = blocks.as_mut() {
+                let sums = blocks.entry(timestamp_ms.div_euclid(FIVE_MINUTE_MS) * FIVE_MINUTE_MS).or_default();
+                sums.requests += 1;
+                sums.success += i64::from(!failed);
+                sums.failure += i64::from(failed && !canceled);
+                sums.canceled += i64::from(canceled);
+                sums.tokens = sums.tokens.saturating_add(total);
+            }
+            machines::key_usage(&mut by_key, row.get_ref(at + 13)?.as_str()?).add(total, failed, canceled, row.get_ref(at + 14)?);
+            if let Some(analysis) = analysis.as_mut() {
+                analysis.add(row, at)?;
+            }
+            Ok(())
+        },
+    )?;
+    Ok(buckets::Overview { totals, hours, blocks, by_key, analysis, groups: groups.into_iter().map(|group| group.cost).collect() })
+}
+
 /// What the overview adds up over its requests, signed until the end as SQL's SUM kept them.
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct OverviewSums {
     requests: i64,
     success: i64,
@@ -1146,7 +1161,7 @@ struct OverviewSums {
 }
 
 /// One hour of the overview's trend.
-#[derive(Default)]
+#[derive(Serialize, Deserialize, Default)]
 struct HourSums {
     requests: i64,
     success: i64,
@@ -1170,123 +1185,9 @@ fn load_usage_analysis(
     query: &UsageQuery,
     config: &GuiConfigFile,
 ) -> Result<UsageAnalysis, String> {
-    let filter = build_usage_filter(query);
-    // Each request is added to its four categories here. Grouping in SQL
-    // first sorts every request on four text columns, which over a long
-    // range takes several times as long as reading them.
-    let sql = format!(
-        "SELECT model, provider, source, api_key_hash, api_key_remark, api_key_display,
-             failed != 0 AND canceled = 0, total_tokens, auth_index
-         FROM usage_events{}",
-        filter.clause
-    );
-    let mut statement = connection
-        .prepare(&sql)
-        .map_err(|error| format!("Failed to prepare usage analytics query: {error}"))?;
-    let mut rows = statement
-        .query(params_from_iter(filter.params.iter()))
-        .map_err(|error| format!("Failed to query usage analytics: {error}"))?;
-    const UNNAMED: [&str; 4] = ["unknown", "Unknown provider", "Unknown source", "__unrecorded_api_key__"];
-    let mut categories: [HashMap<String, UsageCategory>; 4] = Default::default();
-    let mut key_labels = HashMap::<String, (String, String)>::new();
-    // Credentials by auth index, then requests with none by their source. Each keeps its raw source as its label
-    // until the end, the greatest when a credential's requests carry more than one, so the label doesn't depend on
-    // the order rows are read in.
-    let mut by_index = HashMap::<String, UsageAccountCategory>::new();
-    let mut by_source = HashMap::<String, UsageAccountCategory>::new();
-    let read_result = (|| -> rusqlite::Result<()> {
-        while let Some(row) = rows.next()? {
-            let failures = u64::from(row.get::<_, i64>(6)? != 0);
-            let tokens = from_sql_i64(row.get(7)?);
-            let source = sql_trim(row.get_ref(2)?.as_str()?);
-            let index = sql_trim(row.get_ref(8)?.as_str()?);
-            let (group, key) = if index.is_empty() { (&mut by_source, source) } else { (&mut by_index, index) };
-            if !group.contains_key(key) {
-                group.insert(
-                    key.to_string(),
-                    UsageAccountCategory { auth_index: index.to_string(), ..UsageAccountCategory::default() },
-                );
-            }
-            if let Some(account) = group.get_mut(key) {
-                if source > account.label.as_str() {
-                    account.label = source.to_string();
-                }
-                account.requests = account.requests.saturating_add(1);
-                account.failures = account.failures.saturating_add(failures);
-                account.tokens = account.tokens.saturating_add(tokens);
-            }
-            for (index, group) in categories.iter_mut().enumerate() {
-                let key = Some(sql_trim(row.get_ref(index)?.as_str()?)).filter(|key| !key.is_empty()).unwrap_or(UNNAMED[index]);
-                if index == 3 {
-                    let remark = sql_trim(row.get_ref(4)?.as_str()?);
-                    let display = sql_trim(row.get_ref(5)?.as_str()?);
-                    if !key_labels.contains_key(key) {
-                        key_labels.insert(key.to_string(), Default::default());
-                    }
-                    if let Some(labels) = key_labels.get_mut(key) {
-                        if remark > labels.0.as_str() {
-                            labels.0 = remark.to_string();
-                        }
-                        if display > labels.1.as_str() {
-                            labels.1 = display.to_string();
-                        }
-                    }
-                }
-                if !group.contains_key(key) {
-                    group.insert(
-                        key.to_string(),
-                        UsageCategory { key: key.to_string(), label: key.to_string(), ..UsageCategory::default() },
-                    );
-                }
-                if let Some(category) = group.get_mut(key) {
-                    category.requests = category.requests.saturating_add(1);
-                    category.failures = category.failures.saturating_add(failures);
-                    category.tokens = category.tokens.saturating_add(tokens);
-                }
-            }
-        }
-        Ok(())
-    })();
-    read_result.map_err(|error| format!("Failed to read usage analytics: {error}"))?;
-    let [models, providers, sources, api_keys] = categories.map(sorted_usage_categories);
-    let sources = sources
-        .into_iter()
-        .map(|mut category| {
-            category.label = usage_source_display(config, "", &category.key);
-            category
-        })
-        .collect();
-    let api_keys = api_keys
-        .into_iter()
-        .map(|mut category| {
-            let (remark, display) = key_labels.remove(&category.key).unwrap_or_default();
-            category.label = api_key_category_label(remark, display);
-            category
-        })
-        .collect();
-    let mut accounts: Vec<_> = by_index
-        .into_values()
-        .chain(by_source.into_values())
-        .map(|mut account| {
-            account.label = usage_source_display(config, "", &account.label);
-            account
-        })
-        .collect();
-    accounts.sort_by(|left, right| {
-        right
-            .tokens
-            .cmp(&left.tokens)
-            .then_with(|| right.requests.cmp(&left.requests))
-            .then_with(|| left.auth_index.cmp(&right.auth_index))
-            .then_with(|| left.label.cmp(&right.label))
-    });
-    Ok(UsageAnalysis {
-        models,
-        providers,
-        sources,
-        accounts,
-        api_keys,
-    })
+    let _work = work::Job::Analysis.start();
+    let query = UsageQuery { include_analysis: Some(true), ..query.clone() };
+    Ok(buckets::overview(connection, &query)?.analysis.unwrap_or_default().finish(config))
 }
 
 /// `text` as SQLite's one-argument TRIM leaves it: without spaces at either end, and nothing else taken off.
@@ -1658,6 +1559,7 @@ fn load_usage_sessions(
     config: &GuiConfigFile,
     now_ms: i64,
 ) -> Result<UsageSessionPage, String> {
+    let _work = work::Job::Sessions.start();
     let filters = session_filters::SessionFilters::from_query(query);
     let untracked_requests = if filters.narrows_beyond_requests() {
         // Nothing says which project, client or pull request those were for.
@@ -1920,6 +1822,12 @@ fn load_usage_session_tallies(
     filter: &UsageSqlFilter,
     prices: &HashMap<String, ModelPrice>,
 ) -> Result<HashMap<String, UsageSessionTally>, String> {
+    let mut tallies = HashMap::new();
+    add_session_groups(&mut tallies, read_session_groups(connection, filter)?, prices);
+    Ok(tallies)
+}
+
+fn read_session_groups(connection: &Connection, filter: &UsageSqlFilter) -> Result<Vec<UsageSessionGroup>, String> {
     let groups = cost_groups::fold_cost_rows::<SessionGroupSums>(
         connection,
         &["session_id"],
@@ -1955,9 +1863,11 @@ fn load_usage_session_tallies(
             user_agent: sums.user_agent,
             api_key_hash: sums.api_key_hash.unwrap_or_default(),
         }
-    });
+    }).collect();
+    Ok(groups)
+}
 
-    let mut tallies = HashMap::<String, UsageSessionTally>::new();
+fn add_session_groups(tallies: &mut HashMap<String, UsageSessionTally>, groups: Vec<UsageSessionGroup>, prices: &HashMap<String, ModelPrice>) {
     for group in groups {
         let cost = cost_for_usage_group(&group.cost, prices);
         let tally = tallies.entry(group.session_id).or_default();
@@ -2000,7 +1910,6 @@ fn load_usage_session_tallies(
             },
         });
     }
-    Ok(tallies)
 }
 
 fn count_session_name(counts: &mut HashMap<String, u64>, name: &str, requests: u64) {
@@ -4880,6 +4789,7 @@ mod tests {
         connection
             .execute_batch(
                 "DROP TRIGGER IF EXISTS trg_usage_events_session_activity;
+                 DROP INDEX IF EXISTS idx_usage_untracked;
                  DROP INDEX idx_usage_events_session;
                  DROP INDEX idx_usage_events_parent_session;",
             )
