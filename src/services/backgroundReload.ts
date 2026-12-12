@@ -6,13 +6,11 @@ import { HISTORY_LIMIT, type ViewHistory } from './viewHistory';
 /**
  * Reloading the window into a fresh page after it's been closed to the tray or minimized for a long while
  * (docs/perf/BACKLOG.md, M3). Letting the open page go (pageRest.ts) frees what it held, but WebKit keeps the page's
- * peak memory across navigations too. A closed Mac window can hand off to a fresh webview. The monitors start
+ * peak memory across navigations too. The monitors start
  * as at launch and carry on, and the sidebar and the open view wait until the window shows, back on the view it was
  * left on.
  */
 
-/** A short trip to the tray should not pay for a new webview. */
-export const REST_WINDOW_MS = 2 * 60_000;
 /** How long the window is closed or minimized before it reloads. Covered by other windows never counts. */
 export const RELOAD_AFTER_MS = 30 * 60_000;
 /** How often a hidden window asks where it is: two window commands, so not often. */
@@ -46,16 +44,15 @@ export type ReloadBlock = 'not-away' | 'too-soon' | keyof RestHolds | ReloadHold
 export type ReloadInputs = {
   track: AwayTrack;
   nowMs: number;
-  afterMs?: number;
   /** What the open page has that a reload would lose, as pageRest reads it. */
   page: RestHolds;
   holds: readonly ReloadHold[];
 };
 
 /** Why the window shouldn't reload now, or null when it should. */
-export function reloadBlock({ track, nowMs, afterMs = RELOAD_AFTER_MS, page, holds }: ReloadInputs): ReloadBlock | null {
+export function reloadBlock({ track, nowMs, page, holds }: ReloadInputs): ReloadBlock | null {
   if (track.awaySinceMs === null) return 'not-away';
-  if (nowMs - track.awaySinceMs < afterMs) return 'too-soon';
+  if (nowMs - track.awaySinceMs < RELOAD_AFTER_MS) return 'too-soon';
   if (page.unsaved) return 'unsaved';
   if (page.dialog) return 'dialog';
   if (page.busy) return 'busy';

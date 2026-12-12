@@ -5,6 +5,7 @@
 
 use super::*;
 use tauri::window::Color;
+use tauri::utils::config::WindowConfig;
 
 /// How long launch waits for the page before showing the window anyway.
 const FRONTEND_READY_FALLBACK: Duration = Duration::from_millis(1_500);
@@ -156,6 +157,31 @@ pub(crate) fn frontend_ready(
     reveal_at_launch(&window, background);
 }
 
+/// A silent Mac launch needs no full-size backing surface until the first reveal. Ignore
+/// resize events in the meantime so the saved window size survives a quit from the tray.
+#[derive(Default)]
+pub(crate) struct CompactLaunch(AtomicBool);
+
+impl CompactLaunch {
+    pub(crate) fn silent_start(&self, config: &mut WindowConfig, saved: &mut Option<SavedWindowSize>) {
+        saved.get_or_insert_with(|| normalized_saved_window_size(config.width.round() as u32, config.height.round() as u32));
+        config.width = f64::from(MIN_MAIN_WINDOW_WIDTH);
+        config.height = f64::from(MIN_MAIN_WINDOW_HEIGHT);
+        config.visible = false;
+        config.focus = false;
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub(crate) fn is_compact(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn take_compact(&self) -> bool {
+        self.0.swap(false, Ordering::SeqCst)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +193,29 @@ mod tests {
         state.arm();
         assert!(state.take());
         assert!(!state.take());
+    }
+
+    #[test]
+    fn a_monitor_window_never_saves_its_small_size_over_the_users() {
+        for prior in [None, Some(SavedWindowSize { width: 1840, height: 920 })] {
+            let mut config = WindowConfig {
+                width: 1280.,
+                height: 800.,
+                ..Default::default()
+            };
+            let state = CompactLaunch::default();
+            let mut saved = prior;
+            assert!(!state.is_compact());
+            state.silent_start(&mut config, &mut saved);
+            assert!(state.is_compact());
+            assert!(!config.visible && !config.focus);
+            assert_eq!(
+                (config.width, config.height),
+                (f64::from(MIN_MAIN_WINDOW_WIDTH), f64::from(MIN_MAIN_WINDOW_HEIGHT))
+            );
+            assert_eq!(saved.unwrap(), prior.unwrap_or(SavedWindowSize { width: 1280, height: 800 }));
+            assert!(state.take_compact());
+            assert!(!state.take_compact());
+        }
     }
 }

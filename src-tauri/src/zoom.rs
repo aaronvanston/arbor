@@ -97,7 +97,7 @@ impl GuiConfigState {
 
 /// Zooms the main webview and grays out Zoom In or Zoom Out at either end.
 fn apply_zoom(app: &tauri::AppHandle, level: ZoomLevel) {
-    if let Some(window) = app.get_webview_window(crate::window_rest::active(app)) {
+    if let Some(window) = app.get_webview_window("main") {
         if let Err(error) = window.set_zoom(level.factor) {
             eprintln!("Failed to zoom the window: {error}");
         }
@@ -141,7 +141,7 @@ pub(crate) fn reapply_zoom_on_load<R: tauri::Runtime>(
     webview: &tauri::Webview<R>,
     payload: &tauri::webview::PageLoadPayload<'_>,
 ) {
-    if !window_rest::is_app_window(webview.label()) || payload.event() != tauri::webview::PageLoadEvent::Started {
+    if webview.label() != "main" || payload.event() != tauri::webview::PageLoadEvent::Started {
         return;
     }
     let Some(state) = webview.try_state::<GuiConfigState>() else {

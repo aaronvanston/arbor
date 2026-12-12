@@ -57,7 +57,6 @@ type Answer = Result<Value, CommandError>;
 #[derive(Default)]
 struct Bridge {
     ready: bool,
-    transferring: bool,
     actions: Vec<CliWindowAction>,
     pending: HashMap<String, oneshot::Sender<Answer>>,
     next_id: u64,
@@ -82,19 +81,9 @@ impl BridgeState {
         self.bridge.lock().ok()?.actions.iter().find(|action| action.name == name).cloned()
     }
 
-    /// Keep a request from slipping between the final pending check and retiring its window.
-    pub(crate) fn handoff(&self, replace: impl FnOnce() -> bool) -> bool {
-        let Ok(mut bridge) = self.bridge.lock() else { return false; };
-        if !bridge.ready || !bridge.pending.is_empty() || !replace() { return false; }
-        bridge.ready = false;
-        bridge.transferring = true;
-        true
-    }
-
     fn set_ready(&self, actions: Vec<CliWindowAction>) {
         if let Ok(mut bridge) = self.bridge.lock() {
             bridge.ready = true;
-            bridge.transferring = false;
             bridge.actions = actions;
         }
         self.loaded.notify_waiters();
@@ -131,7 +120,6 @@ impl BridgeState {
 
     fn open_request(&self) -> Result<(String, oneshot::Receiver<Answer>), CommandError> {
         let mut bridge = self.bridge.lock().map_err(|_| CommandError::failed("The window bridge is unusable"))?;
-        if bridge.transferring { return Err(unavailable("Arbor’s window is restarting. Try again in a moment.")); }
         bridge.next_id += 1;
         let id = format!("cli-{}", bridge.next_id);
         let (sender, receiver) = oneshot::channel();
@@ -181,7 +169,7 @@ pub(crate) async fn ask_window(app: &tauri::AppHandle, action: &str, args: Value
 /// The main window's page has started loading (`on_page_load`), at launch or on a reload.
 pub(crate) fn forget_page_on_load<R: tauri::Runtime>(webview: &tauri::Webview<R>, payload: &tauri::webview::PageLoadPayload<'_>) {
     use tauri::Manager;
-    if webview.label() != crate::window_rest::active(webview) || payload.event() != tauri::webview::PageLoadEvent::Started {
+    if webview.label() != "main" || payload.event() != tauri::webview::PageLoadEvent::Started {
         return;
     }
     if let Some(state) = webview.try_state::<BridgeState>() {
@@ -212,22 +200,6 @@ mod tests {
 
     fn action(name: &str) -> CliWindowAction {
         CliWindowAction { name: name.into(), access: Access::Read, summary: "Reads".into(), args: Vec::new() }
-    }
-
-    #[test]
-    fn handoff_waits_for_outstanding_requests_and_then_for_the_replacement() {
-        let state = BridgeState::default();
-        state.set_ready(vec![]);
-        let (id, _answer) = state.open_request().unwrap();
-        assert!(!state.handoff(|| panic!("pending request")));
-        state.forget(&id);
-        assert!(!state.handoff(|| false));
-        assert!(state.is_ready());
-        assert!(state.handoff(|| true));
-        assert!(!state.is_ready());
-        assert!(state.open_request().is_err());
-        state.set_ready(vec![]);
-        assert!(state.open_request().is_ok());
     }
 
     #[tokio::test]

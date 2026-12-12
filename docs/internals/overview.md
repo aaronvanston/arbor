@@ -115,13 +115,11 @@ the app, `App.tsx`). So:
   window is closed or minimized (five when it's only covered) the open page rests: the content area renders nothing
   until the window shows, then the same view mounts again (`services/pageRest.ts`). A page holds that off only while
   it has unsaved edits (`useUnsavedChanges`), a dialog open, or a spinner or refresh showing.
-- Reloading a page can leave its WebKit heap and drawing surfaces in place. After two minutes closed to the tray,
-  Arbor stages a new hidden webview (`window_rest.rs`). It must reach the handoff before the old one retires;
-  only one runs monitors. Reopening, pending CLI work or a page hold cancels the transfer. Target the active label,
-  not `main`: the two labels alternate. A minimized window keeps its identity and uses a navigation after half an
-  hour, also the fallback if a replacement can't be made. A covered window does neither.
-- A silent launch or replacement starts only the monitors; `App.tsx` loads on reveal, at the previous view.
-  On the Mac, this hidden window starts at minimum size to avoid reserving a display's worth of backing surfaces.
+- After half an hour closed or minimized (never only covered), the same window navigates to a fresh page.
+  Don't destroy it to reclaim memory: a new webview loading its scripts doesn't mean it can take over the
+  monitors or the CLI bridge, and WebKit can keep both processes alive.
+- A silent launch or background reload starts only the monitors; `App.tsx` loads on reveal, at the previous view.
+  On the Mac, a silent launch starts at minimum size to avoid reserving a display's worth of backing surfaces.
   Ignore its resize events until reveal restores the user's size, including if they quit while it is still hidden.
   A monitor must pick up from what's saved, not from memory: anything it alone keeps that would
   re-alert or restart a countdown is saved, carried over (`carryOverReload`), or holds the reload while it lasts

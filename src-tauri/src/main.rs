@@ -21,7 +21,6 @@ mod dev_builds;
 mod digest_export;
 mod instance_lock;
 mod main_window;
-mod window_rest;
 mod management_api;
 mod oauth_browser;
 mod oauth_callback;
@@ -1559,13 +1558,13 @@ fn main() {
     let mut initial_window_size = configured_window_size(&gui_config);
     let start_hidden = should_start_hidden(&gui_config);
 
-    let rest = window_rest::RestState::default();
+    let compact = CompactLaunch::default();
     let mut context = tauri::generate_context!();
     if start_hidden {
         if let Some(window) = context.config_mut().app.windows.first_mut() {
             window.url = tauri::WebviewUrl::App("index.html?boot=background".into());
             if cfg!(target_os = "macos") {
-                rest.silent_start(window, &mut initial_window_size);
+                compact.silent_start(window, &mut initial_window_size);
             }
         }
     }
@@ -1587,7 +1586,7 @@ fn main() {
         .manage(compute::ComputeState::default())
         .manage(GuiConfigState::new(gui_config))
         .manage(MainWindowSizeState::new(initial_window_size))
-        .manage(rest)
+        .manage(compact)
         .manage(LaunchShowState::default())
         .manage(quit_guard::QuitGuardState::default())
         .manage(saved_store::SavedStoreState::default())
@@ -1609,7 +1608,7 @@ fn main() {
         });
 
     let app = app.on_page_load(on_page_load).on_window_event(|window, event| {
-        if window.label() != window_rest::active(window) {
+        if window.label() != "main" {
             return;
         }
 
@@ -1617,7 +1616,7 @@ fn main() {
             usage::machine_health::t3_threads::window_focus(*focused);
         }
         // Neither a hidden resize nor changing displays while closed should replace the user's size.
-        if window.state::<window_rest::RestState>().is_compact() { return; }
+        if window.state::<CompactLaunch>().is_compact() { return; }
         let observed_size = match event {
             tauri::WindowEvent::Resized(physical_size) => {
                 window.scale_factor().ok().and_then(|scale_factor| {
@@ -1642,7 +1641,7 @@ fn main() {
 
     #[cfg(target_os = "macos")]
     let app = app.on_window_event(|window, event| {
-        if window.label() == window_rest::active(window) {
+        if window.label() == "main" {
             // The menu bar can turn light or dark with the system; a status dot's mark is inked to match it.
             if let tauri::WindowEvent::ThemeChanged(_) = event {
                 refresh_tray_status(window.app_handle());
@@ -1663,7 +1662,7 @@ fn main() {
             // First, before anything can make a management request.
             management_api::remember_app(app.handle());
             move_legacy_login_item(app.handle());
-            if !app.state::<window_rest::RestState>().is_compact() {
+            if !app.state::<CompactLaunch>().is_compact() {
                 if let Err(error) = restore_main_window_size(app.handle()) {
                     eprintln!("{error}");
                 }
@@ -1792,9 +1791,6 @@ fn main() {
             get_core_status,
             get_gui_settings,
             main_window::frontend_ready,
-            window_rest::prepare_window_rest,
-            window_rest::await_window_handoff,
-            window_rest::finish_window_rest,
             system_locale::system_locale,
             quit_guard::set_quit_guard,
             zoom::get_zoom_level,

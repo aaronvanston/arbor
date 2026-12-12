@@ -281,10 +281,6 @@ export const appAnswers: CommandAnswers<AppCommands> = {
   open_dev_build_log: () => { mockLog('open_dev_build_log', null); return null; },
   set_tray_rows: (args) => { mockLog('tray', { section: args.section, rows: args.rows }); return null; },
   set_tray_status: (args) => { mockLog('tray_status', args.indicator); return null; },
-  // A browser tab has no second native window. Exercise the ordinary navigation fallback.
-  prepare_window_rest: () => null,
-  await_window_handoff: () => null,
-  finish_window_rest: () => false,
   frontend_ready: (args) => { mockLog('frontend_ready', args); return null; },
   set_tray_unread: (args) => { mockLog('tray_unread', args.count); return null; },
   set_tray_waiting: (args) => { mockLog('tray_waiting', args.count); return null; },

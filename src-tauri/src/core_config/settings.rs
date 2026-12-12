@@ -1411,7 +1411,7 @@ pub(crate) fn restore_main_window_size(app: &tauri::AppHandle) -> Result<(), Str
         return Ok(());
     };
     let window = app
-        .get_webview_window(crate::window_rest::active(app))
+        .get_webview_window("main")
         .ok_or_else(|| "Main window does not exist; cannot restore window size".to_string())?;
     let restored_size = fit_window_size_to_current_monitor(&window, saved_size);
 
@@ -1430,7 +1430,7 @@ pub(crate) fn persist_main_window_size(app: &tauri::AppHandle) -> Result<(), Str
         Some(size) => size,
         None => {
             let window = app
-                .get_webview_window(crate::window_rest::active(app))
+                .get_webview_window("main")
                 .ok_or_else(|| "Main window does not exist; cannot save window size".to_string())?;
             let physical_size = window
                 .inner_size()
