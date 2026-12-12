@@ -27,6 +27,7 @@ struct StoreFile {
     version: u32,
     /// Whether the window has moved what it kept itself into this file.
     migrated: bool,
+    monitors_migrated: bool,
     values: BTreeMap<String, String>,
 }
 
@@ -113,6 +114,30 @@ impl SavedStoreState {
         self.with_file(path, |file| SavedStoreSnapshot { values: file.values.clone(), migrated: file.migrated })
     }
 
+    pub(crate) fn monitors_migrated(&self) -> bool {
+        store_path().and_then(|path| self.with_file(&path, |file| file.migrated && file.monitors_migrated)).unwrap_or(false)
+    }
+
+    /// Copy the previous window's notification marks exactly once, together with the marker.
+    /// A stale window must never resurrect a mark that has since been cleared.
+    pub(crate) fn monitor_snapshot(&self, marks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        self.monitor_snapshot_at(&store_path()?, marks)
+    }
+
+    fn monitor_snapshot_at(&self, path: &Path, mut marks: BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        let names: Vec<&str> = serde_json::from_str(include_str!("../../src/monitors/marks.json")).map_err(|_| "Invalid monitor keys")?;
+        marks.retain(|key, _| names.contains(&key.as_str()));
+        for (name, value) in &marks { check_entry(name, Some(value))?; }
+        self.with_file(path, |file| {
+            if !file.migrated { return Err("Settings migration hasn't finished".into()); }
+            if !file.monitors_migrated {
+                for (name, value) in marks { file.values.entry(name).or_insert(value); }
+                file.monitors_migrated = true;
+            }
+            Ok(file.values.clone())
+        })?
+    }
+
     /// Saves or removes one value; true when that changed anything.
     fn set_at(&self, path: &Path, name: &str, value: Option<String>) -> Result<bool, String> {
         check_entry(name, value.as_deref())?;
@@ -165,8 +190,21 @@ pub(crate) fn saved_store_set(
     name: String,
     value: Option<String>,
 ) -> Result<(), String> {
+    save(&app, &state, name, value, false)
+}
+
+/// Don't echo the owner's own writes to it. In particular the first version of an alert
+/// must not replace the delivery receipt it has already recorded in the same turn.
+pub(crate) fn save(app: &tauri::AppHandle, state: &SavedStoreState, name: String, value: Option<String>, from_monitor: bool) -> Result<(), String> {
+    use tauri::Manager;
     if state.set_at(&store_path()?, &name, value.clone())? {
-        let _ = app.emit(SAVED_STORE_CHANGED_EVENT, SavedStoreChange { name, value });
+        let change = SavedStoreChange { name, value };
+        if !from_monitor {
+            if let Some(service) = app.try_state::<crate::monitors::Service>() {
+                let _ = service.event(SAVED_STORE_CHANGED_EVENT, serde_json::json!(change));
+            }
+        }
+        let _ = app.emit(SAVED_STORE_CHANGED_EVENT, change);
     }
     Ok(())
 }
@@ -189,6 +227,21 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("arbor-saved-{name}-{}-{stamp}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir.join(STORE_FILE)
+    }
+
+    #[test]
+    fn monitor_marks_move_once_without_importing_unrelated_window_storage() {
+        let path = temp_path("monitors");
+        let state = SavedStoreState::default();
+        let key = "arbor.archive-alerts.v1";
+        let marks = BTreeMap::from([(key.into(), "old".into()), ("arbor.unrelated.v1".into(), "SECRET".into())]);
+        assert!(state.monitor_snapshot_at(&path, marks.clone()).is_err());
+        state.migrate_at(&path, BTreeMap::new()).unwrap();
+        let values = state.monitor_snapshot_at(&path, marks.clone()).unwrap();
+        assert_eq!(values[key], "old");
+        assert!(!fs::read_to_string(&path).unwrap().contains("SECRET"));
+        state.set_at(&path, key, None).unwrap();
+        assert!(!SavedStoreState::default().monitor_snapshot_at(&path, marks).unwrap().contains_key(key));
     }
 
     #[test]

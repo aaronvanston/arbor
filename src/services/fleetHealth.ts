@@ -65,3 +65,5 @@ export function watchFleetHealth(): () => void {
     void unlisten.then((stop) => stop()).catch(() => undefined);
   };
 }
+
+export { store as healthFeed };

@@ -36,18 +36,18 @@ becomes one fix session following `PROCESS.md`: bench first with `bun run perf` 
 | M1 | Unmount the open page while hidden, keep monitors; slower cadence while hidden | No (cadence: maybe) | S–M |
 | M2 | Static first screen in `index.html`, generated from a shared `<BootShell/>` | Yes | M |
 | M3 | Reload into "monitors only" after a long hide (fresh heap) | Barely | M |
-| M4 | Move alerts, caps, limits, routing, pool report, tray rows and CLI actions to Rust, in that order; then destroy the webview on close | Reopen becomes a cold start | XL |
+| M4 | Keep the existing alert, cap, limit, routing, pool, tray and CLI policies in a Rust-hosted service and destroy the webview on close | Reopen becomes a cold start | XL |
 
 ## Still to measure
 
 - The real window: `footprint <pid>` and `ps` samples over an idle minute with Arbor open, visible and hidden.
 - Whether the perf counters move with the window's memory and wall-clock time (step 3 of the process).
 
-## Owner decisions (2026-10-06)
+## Owner decisions
 
 - The window is **mostly hidden or closed** when the memory shows, so hidden cost goes first: W1, M1, M3, R3 lead.
 - Hidden pace: **only a little slower**. Alerts and tray counts stay within about a minute while hidden (for example
   the fleet board every 60 s instead of 5–15 s, and no 5 s health bursts). Nothing that feeds an alert waits longer.
-- Residual memory: **M1 + M3** (unmount while hidden, reload into monitors-only after a long hide). M4,
-  destroy-on-close, is not planned.
+- Residual memory (2026-12-12): **M4**. Accept a cold reopen to release the dashboard on close. Keep
+  M1 for covered or minimized windows and M3 only for the page-owned fallback.
 - M2, the static first screen: **design it**, and show before/after shots before it ships.

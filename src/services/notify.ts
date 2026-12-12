@@ -38,6 +38,8 @@ export function presentAlertsInApp(show: (alerts: InAppAlert[]) => void) {
   };
 }
 
+export const presentMonitorAlerts = (alerts: InAppAlert[]) => showInApp?.(alerts);
+
 const windowInFront = () => typeof document !== 'undefined' && isWindowInFront(document);
 
 /** The alert as it goes to the phone. */
@@ -87,7 +89,7 @@ async function deliver(messages: SystemNotification[]) {
       recordAlertDelivery(ids, { mac: 'off' });
       return;
     }
-    due.forEach(({ title, body }) => sendNotification({ title, body }));
+    await Promise.all(due.map(({ title, body }) => sendNotification({ title, body })));
     recordAlertDelivery(ids, { mac: 'shown' });
   } catch (error) {
     console.warn('Failed to send a notification', error);

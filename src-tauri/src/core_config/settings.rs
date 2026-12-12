@@ -1429,9 +1429,8 @@ pub(crate) fn persist_main_window_size(app: &tauri::AppHandle) -> Result<(), Str
     let saved_size = match window_size_state.snapshot()? {
         Some(size) => size,
         None => {
-            let window = app
-                .get_webview_window("main")
-                .ok_or_else(|| "Main window does not exist; cannot save window size".to_string())?;
+            // A silent launch can spend its entire life in the tray with no size to save.
+            let Some(window) = app.get_webview_window("main") else { return Ok(()); };
             let physical_size = window
                 .inner_size()
                 .map_err(|error| format!("Failed to read main window size: {error}"))?;

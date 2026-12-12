@@ -83,7 +83,7 @@ pub(crate) struct LimitReading {
     pub reset_used: Option<ResetKind>,
 }
 
-#[derive(Clone, Debug, Deserialize, TS)]
+#[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LimitAccountRename {
     pub from: String,

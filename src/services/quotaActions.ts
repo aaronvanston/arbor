@@ -1,3 +1,6 @@
+import { askMonitors, hasMonitorService } from './monitorLink';
+import { holdReload } from './reloadHolds';
+import type { JsonValue } from '../native/types';
 import {
   captureQuotaCacheGeneration,
   commitQuotaCacheIfCurrent,
@@ -53,6 +56,8 @@ async function runConfirmedQuotaAction(
   if (pendingActions.has(key) || previous.status === 'loading' || readBoolean(file, 'disabled')) return 'canceled';
   const generation = captureQuotaCacheGeneration();
   pendingActions.add(key);
+  const release = holdReload('confirmation');
+  let usedAt: number | null = null;
   let pending: QuotaState | undefined;
   const commit = (quota: QuotaState) => {
     commitQuotaCacheIfCurrent(generation, () => {
@@ -69,7 +74,10 @@ async function runConfirmedQuotaAction(
     // A provider that reports its own outcome sets it on the result.
     const reported = result.actionResult;
     // Only a reset known to have gone through is put in the limit history, even when the refresh after it failed.
-    if (reported ? reported.status === 'success' : result.status !== 'error') noteResetUsed(key, use, startedAtMs);
+    if (reported ? reported.status === 'success' : result.status !== 'error') {
+      usedAt = startedAtMs;
+      if (!hasMonitorService()) noteResetUsed(key, use, startedAtMs);
+    }
     if (result.status === 'error') {
       // The refresh afterward failed, so keep the last quota shown. Only an
       // outcome that spent nothing stands; anything else needs a refresh first.
@@ -87,7 +95,17 @@ async function runConfirmedQuotaAction(
     commit({ ...previous, actionResult: { action, status: 'error', error: error instanceof Error ? error.message : String(error) } });
     return 'error';
   } finally {
-    pendingActions.delete(key);
+    try {
+      const quota = getQuotaCacheSnapshot()[key];
+      if (hasMonitorService() && pending && quota && !quota.pendingAction && generation === captureQuotaCacheGeneration()) {
+        // A failed observation must not turn a successful, irreversible reset into a retry.
+        await askMonitors({ kind: 'reading', key, quota: quota as JsonValue, used: usedAt === null ? null : { ...use, atMs: usedAt } })
+          .catch(() => console.warn('Could not share the latest limit reading'));
+      }
+    } finally {
+      pendingActions.delete(key);
+      release();
+    }
   }
 }
 

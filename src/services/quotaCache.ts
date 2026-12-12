@@ -217,3 +217,12 @@ export const renameQuotaCacheKeys = (renames: { from: string; to: string }[]) =>
 export function useQuotaCache() {
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
+
+/** A confirmed reset stays the window's own operation until its result is in. */
+export const quotaFeed = { get: getSnapshot, subscribe, set(next: QuotaCache) {
+  for (const [key, value] of Object.entries(cache)) {
+    if (value.pendingAction && next[key]) next[key] = value;
+    if (!next[key]) generation += 1;
+  }
+  updateQuotaCache(next);
+} };

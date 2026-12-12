@@ -1,3 +1,4 @@
+import { hasMonitorService, tellMonitors } from './monitorLink';
 import { renameLimitHistory } from './accountLimitHistory';
 import { getAccountsSnapshot, loadAccountFiles } from './accountsStore';
 import { renameAccountOrderKeys } from './accountOrder';
@@ -46,6 +47,7 @@ export function migrateAccountKeys(renames: AccountKeyRename[]) {
   if (moves.length === 0) return;
   renameAccountProfiles(moves);
   renameAccountOrderKeys(moves);
+  if (hasMonitorService()) tellMonitors({ kind: 'rename', moves: moves.map(({ from, to }) => ({ from, to })) });
   renameQuotaCacheKeys(moves);
   renameClaudeAccountCacheKeys(moves);
   renamePlanCosts(moves);

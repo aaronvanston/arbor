@@ -1,3 +1,4 @@
+import { windowListening } from './monitorLink';
 import { listen } from '@tauri-apps/api/event';
 import type { AppMenuAction } from '../native/types';
 
@@ -28,5 +29,10 @@ export function runAppMenuAction(action: AppMenuAction, handlers: AppMenuHandler
  */
 export function watchAppMenuActions(handlers: () => AppMenuHandlers): () => void {
   const stop = listen<AppMenuAction>(APP_MENU_ACTION_EVENT, ({ payload }) => runAppMenuAction(payload, handlers()));
-  return () => void stop.then((unlisten) => unlisten()).catch(() => undefined);
+  let stopped = false;
+  void stop.then(() => { if (!stopped) windowListening(APP_MENU_ACTION_EVENT); }).catch(() => undefined);
+  return () => {
+    stopped = true;
+    void stop.then((unlisten) => unlisten()).catch(() => undefined);
+  };
 }

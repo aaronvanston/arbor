@@ -1503,7 +1503,7 @@ export type CliSkillInstall = {
 export type CliSkillState = "missing" | "current" | "outdated";
 
 /**
- * An action the window answers for the command line.
+ * An action the service answers for the command line.
  */
 export type CliWindowAction = {
   name: string,
@@ -1513,7 +1513,7 @@ export type CliWindowAction = {
 };
 
 /**
- * One argument a window action takes.
+ * One argument a policy action takes. Window names stay in the wire format for older clients.
  */
 export type CliWindowArg = {
   name: string,
@@ -1522,7 +1522,7 @@ export type CliWindowArg = {
 };
 
 /**
- * Why the window couldn't do what was asked.
+ * Why the service couldn't do what was asked.
  */
 export type CliWindowError = {
   message: string,
@@ -2885,7 +2885,7 @@ export type ItemDrift = "add" | "update" | "remove";
 
 export type ItemKind = "instructions" | "import" | "rule" | "skill" | "subagent" | "command" | "hook" | "mcp" | "plugin" | "marketplace" | "setting" | "env" | "profile";
 
-export type Job = "process" | "overview" | "requests" | "machineSessions" | "collectorCheck" | "archivePass" | "archiveListing" | "archiveHealth" | "archiveStatus" | "remoteThreads" | "attention" | "transcripts" | "healthRead" | "analysis" | "sessions" | "fleet" | "tray" | "live" | "idleCheck" | "collector" | "archive" | "threads" | "health";
+export type Job = "process" | "monitors" | "overview" | "requests" | "machineSessions" | "collectorCheck" | "archivePass" | "archiveListing" | "archiveHealth" | "archiveStatus" | "remoteThreads" | "attention" | "transcripts" | "healthRead" | "analysis" | "sessions" | "fleet" | "tray" | "live" | "idleCheck" | "collector" | "archive" | "threads" | "health";
 
 export type JsonValue = number | string | boolean | Array<JsonValue> | { [key in string]: JsonValue } | null;
 
@@ -3703,6 +3703,8 @@ export type ModelPriceSyncResult = {
   unmatched: Array<string>,
   usedBuiltin: boolean,
 };
+
+export type MonitorRequest = { "kind": "attach", visible: boolean, focused: boolean, } | { "kind": "activity", visible: boolean, focused: boolean, } | { "kind": "seen", at: number, } | { "kind": "readAlert", id: string, } | { "kind": "removeAlerts", ids: Array<string>, } | { "kind": "restoreAlerts", history: string, order: Array<string>, } | { "kind": "hosts" } | { "kind": "phone" } | { "kind": "board" } | { "kind": "ensure" } | { "kind": "openAccounts" } | { "kind": "list", quiet: boolean, } | { "kind": "refresh", keys: Array<string>, force: boolean, } | { "kind": "rename", moves: Array<LimitAccountRename>, } | { "kind": "reading", key: string, quota: JsonValue, used: JsonValue | null, };
 
 export type MonthRow = {
   /**

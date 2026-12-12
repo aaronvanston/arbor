@@ -1,6 +1,7 @@
 import { invokeCommand } from '../native/commands';
 import type { SystemNotification } from './notify';
 import type { AlertKind } from './phoneAlerts';
+import { hasMonitorService, tellMonitors } from './monitorLink';
 import { savedStore } from './savedStore';
 
 /**
@@ -429,7 +430,9 @@ function showUnreadInTray() {
 export function showUnreadAlertsInTray() {
   trayOn = true;
   showUnreadInTray();
+  const stop = store.subscribe(showUnreadInTray);
   return () => {
+    stop();
     trayOn = false;
     trayUnread = null;
   };
@@ -484,11 +487,20 @@ export function recordAlertDelivery(ids: string[], delivery: Pick<AlertRecord, '
 export function markAlertsSeen(nowMs = Date.now()) {
   const history = store.get();
   if (!unreadAlerts(history)) return;
-  save({ ...history, seenAtMs: Math.max(nowMs, ...history.entries.map((entry) => entry.atMs)) });
+  const at = Math.max(nowMs, ...history.entries.map((entry) => entry.atMs));
+  if (hasMonitorService()) return tellMonitors({ kind: 'seen', at });
+  seeAlertsThrough(at);
+}
+
+/** The window can only mark what it has seen. An alert still in transit stays unread. */
+export function seeAlertsThrough(at: number) {
+  const history = store.get();
+  if (at > history.seenAtMs) save({ ...history, seenAtMs: at });
 }
 
 /** Marks one alert read, as opening it from its toast does; the others stay new. */
 export function markAlertRead(id: string) {
+  if (hasMonitorService()) return tellMonitors({ kind: 'readAlert', id });
   const history = store.get();
   const entry = history.entries.find((item) => item.id === id);
   if (!entry || !isUnreadAlert(entry, history.seenAtMs)) return;
@@ -501,13 +513,21 @@ export function clearAlertHistory(category: AlertCategory | null = null, machine
   const order = history.entries.map((entry) => entry.id);
   const entries = alertsOn(history.entries, machine).filter((entry) => category === null || alertCategory(entry.kind) === category);
   if (!entries.length) return { entries, order: [] };
-  const gone = new Set(entries);
-  save({ ...history, entries: history.entries.filter((entry) => !gone.has(entry)) });
+  const remove = entries.map((entry) => entry.id);
+  if (hasMonitorService()) tellMonitors({ kind: 'removeAlerts', ids: remove });
+  else removeAlerts(remove);
   return { entries, order };
+}
+
+export function removeAlerts(remove: string[]) {
+  const history = store.get();
+  const gone = new Set(remove);
+  save({ ...history, entries: history.entries.filter((entry) => !gone.has(entry.id)) });
 }
 
 /** Undoes `clearAlertHistory`. */
 export function restoreAlerts(cleared: ClearedAlerts) {
+  if (hasMonitorService()) return tellMonitors({ kind: 'restoreAlerts', history: JSON.stringify({ entries: cleared.entries }), order: cleared.order });
   if (cleared.entries.length) save(withRestoredAlerts(store.get(), cleared));
 }
 

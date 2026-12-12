@@ -30,7 +30,7 @@ export class AppErrorBoundary extends Component<Props, State> {
   }
 }
 
-/** Everything under the app is gone, background monitors included, so it says what has stopped. */
+/** The page can be reloaded without restarting the app or its service. */
 export function AppErrorFallback({ crash, pageId }: { crash: Crash; pageId: string | null }) {
   const { t } = useI18n();
   const macTitleBar = useMacTitleBar();

@@ -1,3 +1,4 @@
+import { hasMonitorService, tellMonitors } from './monitorLink';
 import { raisedAnywhere, type MachineOverrideMap, type MachineScopedKey, type ProjectOverrideMap } from './machineSettings';
 import { invokeCommand } from '../native/commands';
 import type { AppPreferences } from '../appPreferences';
@@ -295,7 +296,7 @@ const settings = savedStore<PhoneAlertSettings>({
   key: STORAGE_KEY,
   parse: readPhoneAlertSettings,
   fallback: defaults,
-  serialize: (next) => storedPhoneAlertSettings(storageText(), next),
+  migrate: (text) => JSON.stringify(readPhoneAlertSettings(text)),
 });
 /** Which secrets the app holds, or null until it has said. */
 const saved = sharedStore<PhoneAlertSecretStatus | null>(null);
@@ -313,7 +314,11 @@ export const phoneAlertSecretsProblem = secretsProblem.get;
 export const usePhoneAlertDelivery = delivery.useValue;
 
 export function setPhoneAlertSetting<K extends keyof PhoneAlertSettings>(key: K, value: PhoneAlertSettings[K]) {
-  settings.set({ ...settings.get(), [key]: value });
+  const before = storageText();
+  const next = { ...settings.get(), [key]: value };
+  settings.set(next);
+  // Keep an uncompleted legacy migration local; its secrets never enter shared settings.
+  try { localStorage.setItem(STORAGE_KEY, storedPhoneAlertSettings(before, next)); } catch { /* optional cache */ }
 }
 
 /** Saves happen one at a time, and sends wait for them, so a test straight after typing uses what was typed. */
@@ -325,6 +330,7 @@ export function savePhoneAlertSecret(secret: PhoneAlertSecret, value: string): P
     .then(() => invokeCommand('set_phone_alert_secret', { secret, value }))
     .then((status) => {
       saved.set(status);
+      if (hasMonitorService()) tellMonitors({ kind: 'phone' });
       secretsProblem.set('');
     });
   secretWrites = write.catch(() => undefined);
@@ -392,3 +398,5 @@ export async function sendPhoneAlerts(alerts: PhoneAlert[], onResult?: PhoneAler
   if (!route) return;
   recordPhoneAlertDelivery(await deliverPhoneAlerts(route, alerts, sendPhoneAlert, Date.now, onResult));
 }
+
+export { delivery as phoneFeed };

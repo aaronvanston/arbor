@@ -1,3 +1,4 @@
+import { hasMonitorService, windowListening } from '../services/monitorLink';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { invokeCommand } from '../native/commands';
 import { listen } from '@tauri-apps/api/event';
@@ -23,6 +24,7 @@ export function QuitGuard() {
   const glass = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (hasMonitorService()) return;
     void invokeCommand('set_quit_guard', { enabled: quitGuard }).catch((error) => {
       console.warn('Failed to update the quit guard', error);
     });
@@ -40,7 +42,10 @@ export function QuitGuard() {
     })
       .then((stop) => {
         if (disposed) stop();
-        else stopListening = stop;
+        else {
+          stopListening = stop;
+          windowListening(QUIT_GUARD_ARMED_EVENT);
+        }
       })
       .catch((error) => {
         console.error('Failed to listen for the quit warning', error);

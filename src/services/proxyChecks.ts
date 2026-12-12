@@ -109,3 +109,5 @@ export function proxyProblemNotification(problem: ProxyProblem, t: Translate): S
     ...(problem.kind === 'settingsNotLoaded' ? {} : { subject: { setting: PROXY_PROBLEM_SETTING[problem.kind] } }),
   };
 }
+
+export { latest as checksFeed };

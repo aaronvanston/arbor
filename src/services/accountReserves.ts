@@ -410,3 +410,5 @@ export function resetAccountReserves(next: ReserveState = EMPTY) {
   failures.set({});
   reserves.set(next);
 }
+
+export { failures as capFailureFeed };

@@ -6,7 +6,7 @@ description: Read and manage Arbor, the app that shares this person's agent acco
 # Arbor from the command line
 
 `arbor` talks to the Arbor app running on this Mac over a private socket. Every change goes through the app the
-same way its window makes it, so the window shows it straight away. It only works on the Mac where Arbor runs; on
+same way its window makes it. The window can stay closed. It only works on the Mac where Arbor runs; on
 any other machine, say so instead of trying.
 
 ## Start here

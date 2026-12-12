@@ -4,6 +4,7 @@ import tailwindcss from '@tailwindcss/vite';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
+import { monitorAsset } from './scripts/vite-monitors.mjs';
 import { splitStringsPlugin } from './scripts/vite-split-strings.mjs';
 import highlightLanguages from './src/services/highlightLanguages.json' with { type: 'json' };
 
@@ -125,6 +126,7 @@ export default defineConfig(({ mode }) => ({
     react(),
     tailwindcss(),
     bootShell(mode),
+    mode !== 'demo' && monitorAsset(),
   ],
   resolve: {
     alias: { 'arbor-duotone-icons': duotoneIcons(mode) },

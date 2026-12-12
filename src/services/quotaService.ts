@@ -1209,7 +1209,7 @@ export const requestQuotaPayload = async (
   } catch (error) {
     // A read that got no answer at all says where it couldn't get to. A POST may have landed anyway.
     if (method === 'GET' && coreGotNoAnswer(error)) {
-      throw new QuotaUnreachableError(quotaText('quota.service.error.unreachable', { host: new URL(url).host }));
+      throw new QuotaUnreachableError(quotaText('quota.service.error.unreachable', { host: url.split('/')[2] ?? '' }));
     }
     throw error;
   }

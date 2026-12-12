@@ -170,6 +170,19 @@ describe('settings the app keeps', () => {
     expect(b.get()).toBe(2);
   });
 
+  it('keeps a service change that arrives while a cold window is reading its snapshot', async () => {
+    Object.defineProperty(globalThis, 'window', { value: { crypto: globalThis.crypto }, writable: true, configurable: true });
+    storage();
+    const key = 'arbor.test-cold.v1';
+    const store = savedStore({ key, parse: parseCount, fallback: 0 });
+    mockCommands({ saved_store_snapshot: async () => {
+      await emit(SAVED_STORE_CHANGED_EVENT, { name: key, value: '8' });
+      return { values: { [key]: '2' }, migrated: true };
+    } }, { events: true });
+    await loadSavedSettings();
+    expect(store.get()).toBe(8);
+  });
+
   it('reads the large settings after launch, on the window’s copy until then', async () => {
     Object.defineProperty(globalThis, 'window', { value: { crypto: globalThis.crypto }, writable: true, configurable: true });
     storage({ 'arbor.test-small.v1': '1', 'arbor.test-large.v1': '1' });

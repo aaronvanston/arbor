@@ -7,11 +7,11 @@ import { newestAgents } from '../services/agentVersions';
 import { useFleetHealth, useFleetMachines, watchFleetHealth } from '../services/fleetHealth';
 import { glanceMachines, machineTrayRows, useGlancePicks } from '../services/glance';
 import { machineNameIn, useMachineNames } from '../services/machineNames';
-import { publishTrayRows, watchTrayActions } from '../services/trayMenu';
+import { publishTrayRows } from '../services/trayMenu';
 
 /**
  * Headless: keeps the machines' health fresh for the sidebar and Home, puts a row per picked machine in the menu bar
- * menu, and carries out what's picked there. It keeps reading while the window is hidden, since then the menu is all
+ * menu. It keeps reading while the window is hidden, since then the menu is all
  * that shows.
  */
 export function FleetHealthMonitor() {
@@ -24,7 +24,6 @@ export function FleetHealthMonitor() {
   const latest = useLatestAgentVersions();
 
   useEffect(() => watchFleetHealth(), []);
-  useEffect(() => watchTrayActions(), []);
 
   const trayKey = useMemo(() => {
     if (!trayMachines || !machines) return '[]';

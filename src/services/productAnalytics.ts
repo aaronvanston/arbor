@@ -29,7 +29,7 @@ export function trackPageView(view: AppView) {
 }
 
 function send(event: ProductEvent) {
-  if (!inApp()) return;
+  if (!inApp() && !('arborMonitor' in globalThis)) return;
   invokeCommand('track_event', { event }).catch(() => undefined);
 }
 

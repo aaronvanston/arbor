@@ -305,10 +305,9 @@ pub(crate) fn run_tray_action(app_handle: &tauri::AppHandle, id: &str) {
         return;
     };
     #[cfg(target_os = "macos")]
-    show_main_window(app_handle);
-    if let Err(error) = app_handle.emit(TRAY_ACTION_EVENT, action) {
-        eprintln!("Failed to pass on the tray menu action: {error}");
-    }
+    crate::window_life::action(app_handle, TRAY_ACTION_EVENT, action);
+    #[cfg(not(target_os = "macos"))]
+    let _ = app_handle.emit(TRAY_ACTION_EVENT, action);
 }
 
 /// The dot image's size in pixels: drawn 18 pt high, which is how muda sizes every menu item image,
@@ -618,7 +617,11 @@ pub(crate) fn set_macos_dock_visible(app_handle: &tauri::AppHandle, visible: boo
 
 #[cfg(target_os = "macos")]
 pub(crate) fn show_main_window_on_main_thread(app_handle: &tauri::AppHandle) {
+    if !app_handle.state::<crate::window_life::WindowLife>().opening() { return; }
     let Some(window) = app_handle.get_webview_window("main") else {
+        if let Err(error) = crate::window_life::create(app_handle, false) {
+            eprintln!("Failed to reopen the main window: {error}");
+        }
         return;
     };
     settle_launch_show(app_handle);

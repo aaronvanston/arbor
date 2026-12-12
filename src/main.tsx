@@ -2,7 +2,7 @@ import { StrictMode, useEffect } from 'react';
 import { createRoot } from 'react-dom/client';
 import { AppErrorBoundary } from './AppErrorBoundary';
 import { AppRoot, loadShell } from './AppRoot';
-import { I18nProvider } from './i18n';
+import { I18nProvider, translate } from './i18n';
 import { trackWindowVisibility } from './lib/windowVisibility';
 import { lastShownPageId } from './components/ErrorBoundaries';
 import { beginBoot } from './services/bootMode';
@@ -49,12 +49,27 @@ function ShowWindowWhenPainted() {
 // A launch loads the app as it's seen alongside them, so its first frame is the whole app; a page the window reloaded
 // into in the background starts only what keeps running, and the rest once the window shows. A shell that fails to load
 // is loaded again by AppRoot, which shows the error page if it fails again.
-void Promise.all([loadSystemRegion(), loadZoom(), loadSavedSettings(), background ? null : loadShell().catch(() => null)]).then(() => {
+void Promise.all([loadSystemRegion(), loadZoom(), loadSavedSettings(), background ? null : loadShell().catch(() => null)]).then(async () => {
+  let failed = false;
+  if (import.meta.env.MODE !== 'demo' && IN_REAL_SHELL) {
+    try {
+      const { connectWindow } = await import('./monitors/window');
+      await connectWindow();
+    } catch {
+      // Only an explicit negative response can give the page ownership. A lost response
+      // must not start a second set of caps and alerts, nor strand the static boot screen.
+      failed = true;
+    }
+  }
+  function ConnectedApp() {
+    if (failed) throw new Error(translate('error.app.connection'));
+    return <AppRoot />;
+  }
   createRoot(document.getElementById('root')!).render(
     <StrictMode>
       <I18nProvider>
         <AppErrorBoundary>
-          <AppRoot />
+          <ConnectedApp />
         </AppErrorBoundary>
       </I18nProvider>
       {/* The window is already up when a page the window reloaded into is shown. */}

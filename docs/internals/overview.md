@@ -105,29 +105,28 @@ Arbor's files open. So every process starts through `configure_helper_command` (
 files open through `system_open::open_with_system`; tauri-plugin-opener's `open_url` and `open_path` never reap the
 `open` they start.
 
-## The hidden window
+## The window can go away
 
-Closing the window leaves the monitors running. The webview is still part of the background service (alerts,
-caps, limits, tray rows, the pools' report, the CLI's window actions all run in the monitors `AppRoot.tsx` mounts beside
-the app, `App.tsx`). So:
+A packaged Mac app runs the background policies once, on a Rust-owned thread in system JavaScriptCore.
+The program is bundled with Arbor; events, settings and command replies cross as data, never script.
+`BackgroundMonitors` shares the policy code with the mock. Its components return nothing: no DOM, layout,
+browser APIs or dynamic assets. The host sleeps until the next deadline, event or reply. Keep checks that
+feed alerts or the tray within about a minute while hidden (`services/hiddenPace.ts`).
 
-- Anything that must keep going while nobody looks belongs in a monitor, never in a page. Half a minute after the
-  window is closed or minimized (five when it's only covered) the open page rests: the content area renders nothing
-  until the window shows, then the same view mounts again (`services/pageRest.ts`). A page holds that off only while
-  it has unsaved edits (`useUnsavedChanges`), a dialog open, or a spinner or refresh showing.
-- After half an hour closed or minimized (never only covered), the same window navigates to a fresh page.
-  Don't destroy it to reclaim memory: a new webview loading its scripts doesn't mean it can take over the
-  monitors or the CLI bridge, and WebKit can keep both processes alive.
-- A silent launch or background reload starts only the monitors; `App.tsx` loads on reveal, at the previous view.
-  On the Mac, a silent launch starts at minimum size to avoid reserving a display's worth of backing surfaces.
-  Ignore its resize events until reveal restores the user's size, including if they quit while it is still hidden.
-  A monitor must pick up from what's saved, not from memory: anything it alone keeps that would
-  re-alert or restart a countdown is saved, carried over (`carryOverReload`), or holds the reload while it lasts
-  (`holdReload`, as an alert going out, a CLI answer, a cap being applied and a queued update do). The page's own
-  holds are the ones above.
-- `backgroundThrottling` is off, so WebKit never slows a hidden page's timers. A monitor's check that runs more often
-  than once a minute goes through `pacedInterval` or `throttleWaitMs` (`services/hiddenPace.ts`), which hold it to
-  once a minute while hidden; alerts and the tray stay within that. History and decorative animation also rest while visible but unfocused; focus runs one catch-up.
+- A window subscribes to the current readings. It never takes over the service, even on first reveal.
+  Keep a new background rule out of page effects. Register its native events and allowed commands with
+  the service, and test the packaged program with fake replies in `monitors/tests.rs`.
+- The first launch needs a page to migrate old settings and notification marks. Later silent launches
+  need no window. Development, the mock and failed service startup keep the page-owned monitors and
+  the old guarded background reload. Never run both owners, even if a subscription fails.
+- Close hides immediately. Only an explicit close or silent launch can release the webview, never a
+  minimized or covered window. After five seconds the page checks edits, dialogs, busy work and updates
+  and drains saves. The main thread rechecks the close ticket, visibility and service readiness. Opening
+  cancels the ticket or waits for destruction to finish. Navigation history stays in memory, not on disk.
+  Tray and menu picks wait for their listeners, not the static first paint. Quitting still stops the app.
+- `bun run perf` measures WebKit and the page-owned fallback, not native memory. Measure the packaged
+  Mac app separately, including the native process and any surviving WebContent processes. The
+  `monitors` work counter covers policy turns, not native commands dispatched by those turns.
 
 ## The first screen
 

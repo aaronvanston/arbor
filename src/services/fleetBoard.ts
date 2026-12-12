@@ -1,3 +1,4 @@
+import { askMonitors, hasMonitorService } from './monitorLink';
 import { useMemo, useSyncExternalStore } from 'react';
 import type { MessageKey, MessageVariables } from '../i18n/resources';
 import { getFleetPulse, getFleetSources, type T3SkipReason } from './fleetSources';
@@ -794,7 +795,7 @@ const readMarks = (asked = askedStore.read()): FleetMarks => ({ snoozes: snoozeS
 export function setFleetSources(next: FleetSources) {
   const asked = askedStore.read();
   const remembered = rememberQuestions(asked, next);
-  if (remembered !== asked) askedStore.write(remembered);
+  if (!hasMonitorService() && remembered !== asked) askedStore.write(remembered);
   sources = next;
   const marks = readMarks(remembered);
   const now = Date.now();
@@ -858,6 +859,7 @@ async function readFleet(quiet: boolean) {
 let lastRead = 0;
 let retry = false;
 export async function loadFleetSources(quiet = false) {
+  if (hasMonitorService()) { await askMonitors({ kind: 'board' }); return currentFleetBoard(); }
   const id = ++lastRead;
   try {
     const next = await readFleet(quiet && !retry);
@@ -945,3 +947,11 @@ export function useNeedsYouBySession(): ReadonlyMap<string, FleetSession> {
   return board ? needsYouBySession(board) : EMPTY_ROWS;
 }
 const EMPTY_ROWS: ReadonlyMap<string, FleetSession> = new Map();
+
+export const boardFeed = {
+  get: () => ({ sources, failure }), subscribe: subscribeChanges,
+  set(next: { sources: FleetSources | null; failure: string }) {
+    if (next.sources) setFleetSources(next.sources);
+    if (next.failure) setFleetFailure(next.failure);
+  },
+};

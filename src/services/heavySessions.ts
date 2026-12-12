@@ -132,3 +132,5 @@ export function undismissHeavySessions(ids: string[]) {
   ids.forEach((id) => delete next[id]);
   dismissed.set(next);
 }
+
+export { latest as heavyFeed };

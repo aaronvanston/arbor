@@ -161,3 +161,5 @@ export function setLiveSessions(report: LiveSessionsReport) {
   current = report;
   emitChange();
 }
+
+export const sessionsFeed = { get: getCurrent, set: (next: LiveSessionsReport | null) => { if (next) setLiveSessions(next); }, subscribe };

@@ -147,13 +147,15 @@ export const getAppPreferences = shown.get;
 
 const publish = () => shown.set({ ...saved.get(), ...previews });
 
+// Restoring the app snapshot and edits from another client matter just as much as a local change.
+saved.subscribe(publish);
+
 export function setAppPreference<K extends keyof AppPreferences>(key: K, value: AppPreferences[K]) {
-  saved.set({ ...saved.get(), [key]: value });
   // Choosing a preference replaces a preview of it; the other previews stay, still unsaved.
   const rest = { ...previews };
   delete rest[key];
   previews = rest;
-  publish();
+  saved.set({ ...saved.get(), [key]: value });
 }
 
 /**

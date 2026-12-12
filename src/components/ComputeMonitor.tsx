@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect } from 'react';
+import { lazy, Suspense, useEffect, type ComponentType } from 'react';
 import { useConnectedComputeProviders } from '../services/computeHint';
 
 const ComputeAlerts = lazy(() => import('./ComputeAlerts').then((module) => ({ default: module.ComputeAlerts })));
@@ -28,11 +28,13 @@ export const saveComputeAlerted = (alerted: string[]) => {
  * Headless watcher for Compute's alerts. Does nothing until a provider is connected (the saved hint says so), so an
  * install without one makes no call, holds no listener and loads none of the alert rules.
  */
-export function ComputeMonitor() {
+export function ComputeMonitor({ bundled: Bundled }: { bundled?: ComponentType }) {
   const connected = useConnectedComputeProviders();
   // Nothing connected: what was alerted goes too, so a provider connected again starts fresh.
   useEffect(() => {
     if (!connected.length) saveComputeAlerted([]);
   }, [connected.length]);
-  return connected.length ? <Suspense fallback={null}><ComputeAlerts /></Suspense> : null;
+  if (!connected.length) return null;
+  // The service already has every module; a Suspense fallback would need a DOM container.
+  return Bundled ? <Bundled /> : <Suspense fallback={null}><ComputeAlerts /></Suspense>;
 }

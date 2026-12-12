@@ -1,3 +1,4 @@
+import { hasMonitorService } from '../services/monitorLink';
 import { useEffect, useRef } from 'react';
 import { alertDestinationView, openAlertDestination } from '../alertNavigation';
 import { useI18n } from '../i18n';
@@ -86,6 +87,6 @@ export function AlertCoordinator({ coreReady, onNavigate }: { coreReady: boolean
     current.current = { coreReady, onNavigate, t };
   });
   useEffect(() => presentAlertsInApp((alerts) => alerts.forEach((alert) => toast(alertToast(alert, current)))), []);
-  useEffect(() => showUnreadAlertsInTray(), []);
+  useEffect(() => hasMonitorService() ? undefined : showUnreadAlertsInTray(), []);
   return null;
 }

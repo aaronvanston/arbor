@@ -1,9 +1,6 @@
-//! Requests the window answers. Some of what Arbor does is worked out in the webview (account limits, caps, routing,
-//! Sync's plan, the alert history), and the window keeps running while it's closed, so instead of a second copy of that
-//! logic the command line asks the window: the app sends `cli-request` with an id, the window does the work and hands
-//! the result back with `cli_respond`. The window says which actions it answers with `cli_bridge_ready` when it loads,
-//! and the bridge forgets that each time the page loads again: the hidden window reloads itself after a long while
-//! closed to the tray (src/services/backgroundReload.ts), and a request then waits for the new page.
+//! The policy actions (limits, caps, routing, Sync and alerts) have a single owner. A
+//! packaged app talks to the in-process monitor service, never through a webview event.
+//! Only a development build or a failed service launch needs a page for these actions.
 
 use super::dispatch::Access;
 use super::protocol::unavailable;
@@ -20,12 +17,12 @@ use tokio::sync::{oneshot, Notify};
 use ts_rs::TS;
 
 pub(crate) const CLI_REQUEST_EVENT: &str = "cli-request";
-/// How long a request waits for the window to load, as after `arbor` has just opened Arbor.
+/// How long a request waits for registration, as after `arbor` has just opened Arbor.
 const READY_WAIT: Duration = Duration::from_secs(30);
-/// How long the window has to answer. Reading every account's limits can take a while on a slow network.
+/// How long the owner has to answer. Reading every account's limits can take a while on a slow network.
 const ANSWER_WAIT: Duration = Duration::from_secs(120);
 
-/// One argument a window action takes.
+/// One argument a policy action takes. Window names stay in the wire format for older clients.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename = "CliWindowArg")]
@@ -35,7 +32,7 @@ pub(crate) struct WindowArg {
     pub(crate) optional: bool,
 }
 
-/// An action the window answers for the command line.
+/// An action the service answers for the command line.
 #[derive(Clone, Debug, Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CliWindowAction {
@@ -45,7 +42,7 @@ pub(crate) struct CliWindowAction {
     pub(crate) args: Vec<WindowArg>,
 }
 
-/// Why the window couldn't do what was asked.
+/// Why the service couldn't do what was asked.
 #[derive(Clone, Debug, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CliWindowError {
@@ -113,13 +110,13 @@ impl BridgeState {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if tokio::time::timeout(left, loaded).await.is_err() {
-                return Err(unavailable("Arbor's window hasn't loaded yet. Try again in a moment."));
+                return Err(unavailable("Arbor hasn't finished starting. Try again in a moment."));
             }
         }
     }
 
     fn open_request(&self) -> Result<(String, oneshot::Receiver<Answer>), CommandError> {
-        let mut bridge = self.bridge.lock().map_err(|_| CommandError::failed("The window bridge is unusable"))?;
+        let mut bridge = self.bridge.lock().map_err(|_| CommandError::failed("The command bridge is unusable"))?;
         bridge.next_id += 1;
         let id = format!("cli-{}", bridge.next_id);
         let (sender, receiver) = oneshot::channel();
@@ -144,25 +141,29 @@ impl BridgeState {
         let (id, receiver) = self.open_request()?;
         if let Err(error) = emit(json!({ "id": id, "action": action, "args": args, "confirm": confirm })) {
             self.forget(&id);
-            return Err(CommandError::failed(format!("Couldn't reach Arbor's window: {error}")));
+            return Err(CommandError::failed(format!("Couldn't reach Arbor: {error}")));
         }
         match tokio::time::timeout(answer_wait, receiver).await {
             Ok(Ok(answer)) => answer,
-            Ok(Err(_)) => Err(unavailable("Arbor's window went away before it answered.")),
+            Ok(Err(_)) => Err(unavailable("Arbor stopped before it answered.")),
             Err(_) => {
                 self.forget(&id);
-                Err(unavailable("Arbor's window didn't answer in time."))
+                Err(unavailable("Arbor didn't answer in time."))
             }
         }
     }
 }
 
-/// Runs one of the window's actions.
+/// Runs a registered action.
 pub(crate) async fn ask_window(app: &tauri::AppHandle, action: &str, args: Value, confirm: bool) -> Answer {
     use tauri::Manager;
     let state = app.state::<BridgeState>();
     state.wait_until_ready(READY_WAIT).await?;
-    let emit = |payload: Value| app.emit(CLI_REQUEST_EVENT, payload).map_err(|error| error.to_string());
+    let service = app.state::<crate::monitors::Service>();
+    let emit = |payload: Value| {
+        if service.active() { service.event(CLI_REQUEST_EVENT, payload) }
+        else { app.emit(CLI_REQUEST_EVENT, payload).map_err(|error| error.to_string()) }
+    };
     state.ask(emit, action, args, confirm, ANSWER_WAIT).await
 }
 
@@ -172,18 +173,19 @@ pub(crate) fn forget_page_on_load<R: tauri::Runtime>(webview: &tauri::Webview<R>
     if webview.label() != "main" || payload.event() != tauri::webview::PageLoadEvent::Started {
         return;
     }
+    if webview.try_state::<crate::monitors::Service>().is_some_and(|service| service.active()) { return; }
     if let Some(state) = webview.try_state::<BridgeState>() {
         state.page_loading();
     }
 }
 
-/// The window has loaded and answers these actions.
+/// The owner is ready to answer these actions.
 #[tauri::command]
 pub(crate) fn cli_bridge_ready(state: tauri::State<'_, BridgeState>, actions: Vec<CliWindowAction>) {
     state.set_ready(actions);
 }
 
-/// The window's answer to a `cli-request`: its result, or why it failed.
+/// The owner's answer to a `cli-request`: its result, or why it failed.
 #[tauri::command]
 pub(crate) fn cli_respond(state: tauri::State<'_, BridgeState>, id: String, result: Option<Value>, error: Option<CliWindowError>) {
     let answer = match error {

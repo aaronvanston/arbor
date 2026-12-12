@@ -3,18 +3,15 @@ import { invokeCommand } from '../native/commands';
 import { holdReload } from './reloadHolds';
 import type { CliAccess, CliWindowAction, CliWindowArg, JsonValue } from '../native/types';
 
-/**
- * The window's side of `arbor`: what the window works out itself (limits, caps, routing, Sync's plan, alerts) can't
- * be run by the app alone, so the app asks the window with a `cli-request` and the window answers with `cli_respond`.
- * The actions are listed with the app when the window loads, so `arbor commands` and the MCP server can offer them.
- */
+/** The same policies answer CLI and MCP requests whether or not a window exists. The
+ * app registers the action list once the owner can receive requests. */
 
 /** The app's event for a request from the command line. */
 export const CLI_REQUEST_EVENT = 'cli-request';
 
 export type CliArgs = Record<string, unknown>;
 
-/** One action the window answers. `confirm` actions are only run once the request carries `confirm`; the app checks. */
+/** One action the monitor service answers. `confirm` actions are only run once the request carries `confirm`; the app checks. */
 export type CliHandler = {
   access: CliAccess;
   /** What it does, for `arbor commands` and an agent's tool list. */
@@ -27,7 +24,7 @@ export type CliHandlers = Record<string, CliHandler>;
 
 type CliRequest = { id: string; action: string; args: unknown; confirm: boolean };
 
-/** What the window answers: the action's result, or why it failed. */
+/** What the monitor service answers: the action's result, or why it failed. */
 type CliAnswer = { result: JsonValue | null; error: { message: string } | null };
 
 /** The actions as the app lists them. */
@@ -40,7 +37,7 @@ const asJson = (value: unknown): JsonValue | null => (value === undefined ? null
 /** Runs one request. A change that asks first never runs without `confirm`, even if the app somehow sent it. */
 export async function answerCliRequest(handlers: CliHandlers, request: CliRequest): Promise<CliAnswer> {
   const handler = Object.prototype.hasOwnProperty.call(handlers, request.action) ? handlers[request.action] : undefined;
-  if (!handler) return { result: null, error: { message: `Arbor's window has no action called ${request.action}.` } };
+  if (!handler) return { result: null, error: { message: `Arbor has no action called ${request.action}.` } };
   if (handler.access === 'confirm' && !request.confirm) {
     return { result: null, error: { message: `${request.action} changes something that asks first; run it again with --yes.` } };
   }
@@ -52,11 +49,11 @@ export async function answerCliRequest(handlers: CliHandlers, request: CliReques
   }
 }
 
-/** Starts answering the command line, and tells the app which actions the window has. Returns how to stop. */
+/** Starts answering the command line, and tells the app which actions are available. Returns how to stop. */
 export function startCliBridge(handlers: CliHandlers): () => void {
   let stopped = false;
   const stop = listen<CliRequest>(CLI_REQUEST_EVENT, ({ payload }) => {
-    // The window doesn't reload in the middle of an answer.
+    // In the page-owned fallback, don't reload in the middle of an answer.
     const release = holdReload('cli');
     void answerCliRequest(handlers, payload)
       .then((answer) => invokeCommand('cli_respond', { id: payload.id, ...answer }))

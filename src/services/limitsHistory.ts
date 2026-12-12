@@ -69,3 +69,5 @@ export function recordLimitSample(provider: string, percent: number | null, nowM
   if (next === previous || (next.length === previous.length && next.every((sample, index) => sample === previous[index]))) return;
   store.set({ ...history, [provider]: next });
 }
+
+export { store as limitHistoryFeed };

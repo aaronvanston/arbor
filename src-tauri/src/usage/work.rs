@@ -7,6 +7,7 @@ use std::{cell::Cell, time::Instant};
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Job {
     Process,
+    Monitors,
     Overview,
     Requests,
     MachineSessions,

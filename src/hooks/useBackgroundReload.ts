@@ -1,3 +1,4 @@
+import { hasMonitorService } from '../services/monitorLink';
 import { useEffect } from 'react';
 import {
   backgroundBootUrl,
@@ -17,6 +18,7 @@ import { readPageHolds, readWindowPlace } from './usePageRest';
 /** Only the shell schedules this: a monitor-only page has nothing to release until first shown. */
 export function useBackgroundReload() {
   useEffect(() => {
+    if (hasMonitorService()) return;
     let disposed = false;
     let timer: number | undefined;
     let track: AwayTrack = SHOWN_TRACK;

@@ -1,0 +1,17 @@
+[
+  "arbor.archive-alerts.v1",
+  "arbor.attention-alerts.v1",
+  "arbor.compute.alerted.v1",
+  "arbor.expiring-notified.v1",
+  "arbor.forecast-notified.v1",
+  "arbor.heavy-sessions-seen.v1",
+  "arbor.limit-out-seen.v1",
+  "arbor.limits-history.v1",
+  "arbor.limits-notified.v1",
+  "arbor.machine-alerts.v1",
+  "arbor.outage-notified.v1",
+  "arbor.passed-over-notified.v1",
+  "arbor.proxy-checks.alerted.v1",
+  "arbor.reset-notified.v1",
+  "arbor.weekly-digest-sent.v1"
+]

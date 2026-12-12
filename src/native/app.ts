@@ -1,5 +1,7 @@
 import type {
   AppIconChoice,
+  MonitorRequest,
+  JsonValue,
   AppIconSetting,
   AppUpdateInfo,
   AppUpdateTask,
@@ -28,6 +30,11 @@ export type AppCommands = {
   get_software_settings: { result: SoftwareSettings };
   save_software_settings: { args: { settings: SoftwareSettingsInput }; result: SoftwareSettings };
   system_locale: { result: SystemLocale | null };
+  window_listening: { args: { event: string }; result: void };
+  window_history: { result: string | null };
+  release_window: { args: { ticket: number; history: string }; result: boolean };
+  start_monitors: { args: { marks: Record<string, string> }; result: boolean };
+  monitor_request: { args: { request: MonitorRequest }; result: JsonValue };
   frontend_ready: { args: { theme?: string | null }; result: void };
   set_quit_guard: { args: { enabled: boolean }; result: void };
   get_zoom_level: { result: ZoomLevel };

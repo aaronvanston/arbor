@@ -23,6 +23,7 @@ mod tests {
     fn command_types(types: &mut Collected) {
         types.visit::<crate::command_error::CommandError>();
         // App
+        types.visit::<crate::monitors::MonitorRequest>();
         types.visit::<crate::GuiSettings>();
         types.visit::<crate::SoftwareSettings>();
         types.visit::<crate::SoftwareSettingsInput>();

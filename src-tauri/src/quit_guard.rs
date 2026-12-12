@@ -271,18 +271,8 @@ pub(crate) fn press_quit(app: &tauri::AppHandle) {
         app.exit(0);
         return;
     }
-    // Hidden or minimized, the window would warn where no one sees it.
-    if let Some(window) = app.get_webview_window("main") {
-        if !window.is_visible().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
-            show_main_window(app);
-        }
-    }
-    let armed = QuitGuardArmed {
-        window_ms: QUIT_GUARD_WINDOW.as_millis() as u64,
-    };
-    if let Err(error) = app.emit(QUIT_GUARD_ARMED_EVENT, armed) {
-        eprintln!("Failed to show the quit warning: {error}");
-    }
+    let armed = QuitGuardArmed { window_ms: QUIT_GUARD_WINDOW.as_millis() as u64 };
+    crate::window_life::action(app, QUIT_GUARD_ARMED_EVENT, armed);
 }
 
 #[cfg(test)]

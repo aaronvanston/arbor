@@ -1,3 +1,4 @@
+import { windowListening } from './monitorLink';
 import { listen } from '@tauri-apps/api/event';
 import { machinesView } from '../navigation';
 import { invokeCommand } from '../native/commands';
@@ -39,5 +40,10 @@ export function watchTrayActions(): () => void {
         break;
     }
   });
-  return () => void stop.then((unlisten) => unlisten()).catch(() => undefined);
+  let stopped = false;
+  void stop.then(() => { if (!stopped) windowListening('tray-action'); }).catch(() => undefined);
+  return () => {
+    stopped = true;
+    void stop.then((unlisten) => unlisten()).catch(() => undefined);
+  };
 }

@@ -258,3 +258,5 @@ export const affectedComponents = (status: ProviderStatus) => status.components
 /** The incidents behind a status, the ones still being worked on first. */
 export const statusIncidents = (status: ProviderStatus) => [...status.incidents]
   .sort((left, right) => Number(ACTIVE.has(right.status)) - Number(ACTIVE.has(left.status)) || rank[right.indicator] - rank[left.indicator]);
+
+export const statusFeed = { get: getSnapshot, set: commit, subscribe };

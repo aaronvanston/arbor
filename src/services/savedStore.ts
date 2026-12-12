@@ -69,6 +69,8 @@ type SavedStoreOptions<T> = {
   fallback: T;
   /** How the value is written; JSON unless the store keeps plain text. */
   serialize?: (value: T) => string;
+  /** Project legacy local data onto just the public settings before migration. */
+  migrate?: (text: string) => string;
   /**
    * `window` for what only matters to this window's layout (the sidebar, a grid's columns, recent picks), which stays
    * in its own storage. Everything else is a setting the app keeps, so the command line can read and change it.
@@ -82,7 +84,7 @@ type SavedStoreOptions<T> = {
 };
 
 /** A setting the app keeps: how to read it from its stored text, and how to take a value saved elsewhere. */
-type KeptSetting = { take: (raw: string | null) => void; afterLaunch: boolean };
+type KeptSetting = { migrate?: (text: string) => string; take: (raw: string | null) => void; afterLaunch: boolean };
 
 /** The settings the app keeps, by key, as their stores are made. */
 const kept = new Map<string, KeptSetting>();
@@ -104,7 +106,9 @@ const saveToApp = (name: string, value: string | null) => invokeCommand('saved_s
 const inFlight = new Set<Promise<unknown>>();
 
 /** Resolves once every save already on its way to the app has landed, so a reload doesn't lose the last of them. */
-export const savesSettled = (): Promise<void> => Promise.all(inFlight).then(() => undefined);
+export async function savesSettled(): Promise<void> {
+  while (inFlight.size) await Promise.all(inFlight);
+}
 
 /** How the app is asked to save a setting; set by `loadSavedSettings`. */
 let saveInApp: ((name: string, value: string | null) => Promise<unknown>) | null = null;
@@ -120,7 +124,7 @@ const changedWhileReading = new Map<string, string>();
  * back through `loadSavedSettings` and updates every subscriber. A write that fails keeps the change in memory for
  * this run.
  */
-export function savedStore<T>({ key, parse, fallback, serialize = JSON.stringify, place = 'app', afterLaunch: later = false }: SavedStoreOptions<T>): SharedStore<T> {
+export function savedStore<T>({ key, parse, fallback, serialize = JSON.stringify, migrate, place = 'app', afterLaunch: later = false }: SavedStoreOptions<T>): SharedStore<T> {
   const readText = (raw: string | null): T => {
     try {
       return parse(raw);
@@ -158,7 +162,7 @@ export function savedStore<T>({ key, parse, fallback, serialize = JSON.stringify
       /* keep in memory */
     }
   });
-  if (place === 'app') kept.set(key, { take: (raw) => store.replace(readText(raw)), afterLaunch: later });
+  if (place === 'app') kept.set(key, { migrate, take: (raw) => store.replace(readText(raw)), afterLaunch: later });
   return { get: store.get, set: store.set, subscribe: store.subscribe, useValue: store.useValue };
 }
 
@@ -193,14 +197,21 @@ export async function loadSavedSettings(waitMs = SAVED_SETTINGS_WAIT_MS): Promis
 }
 
 async function readSavedSettings(): Promise<void> {
+  let stop: (() => void) | undefined;
   try {
+    // A service or CLI edit during a cold open must win over the snapshot already in flight.
+    let buffered: Map<string, SavedStoreChange> | null = new Map();
+    const listening = listen<SavedStoreChange>(SAVED_STORE_CHANGED_EVENT, ({ payload }) => {
+      if (buffered) buffered.set(payload.name, payload);
+      else takeSavedChange(payload);
+    }).then((off) => { stop = off; });
     let later = [...kept].filter(([, setting]) => setting.afterLaunch).map(([key]) => key);
-    let snapshot = await invokeCommand('saved_store_snapshot', { except: later });
+    let [snapshot] = await Promise.all([invokeCommand('saved_store_snapshot', { except: later }), listening]);
     if (!snapshot.migrated) {
       const values: Record<string, string> = {};
       for (const key of kept.keys()) {
         const text = typeof localStorage === 'undefined' ? null : localStorage.getItem(key);
-        if (text !== null) values[key] = text;
+        if (text !== null) values[key] = kept.get(key)?.migrate?.(text) ?? text;
       }
       // Moving in hands back everything, the large ones too.
       snapshot = await invokeCommand('saved_store_migrate', { values });
@@ -212,25 +223,16 @@ async function readSavedSettings(): Promise<void> {
     // Anything read before now read the window's own copy; the app's is the one that counts.
     takeFromApp(app, [...kept.keys()].filter((key) => !unread.has(key)));
     saveInApp = saveToApp;
-    await listen<SavedStoreChange>(SAVED_STORE_CHANGED_EVENT, ({ payload }) => {
-      const setting = kept.get(payload.name);
-      if (!fromApp || !setting || (!unread.has(payload.name) && fromApp.get(payload.name) === (payload.value ?? undefined))) return;
-      // A change from elsewhere is newer than the read still to come.
-      unread.delete(payload.name);
-      if (payload.value === null || payload.value === undefined) fromApp.delete(payload.name);
-      else fromApp.set(payload.name, payload.value);
-      try {
-        if (payload.value === null || payload.value === undefined) localStorage.removeItem(payload.name);
-        else localStorage.setItem(payload.name, payload.value);
-      } catch {
-        /* the app's copy is the one that counts */
-      }
-      setting.take(payload.value ?? null);
-    });
+    for (const change of buffered.values()) {
+      if (!changedWhileReading.has(change.name)) takeSavedChange(change);
+    }
+    buffered = null;
+
     // The first render doesn't wait for these.
     if (later.length) void afterLaunch().then(() => readAfterLaunch(app, later));
     else doneReading();
   } catch {
+    stop?.();
     fromApp = null;
     saveInApp = null;
     unread.clear();
@@ -262,3 +264,28 @@ async function readAfterLaunch(app: Map<string, string>, keys: string[]) {
 }
 
 export { storedRecord } from './storedRecord';
+
+/** The service gets the entire settings snapshot before mounting anything, including the alert history. */
+export function installMonitorSettings(values: Record<string, string>) {
+  const app = new Map(Object.entries(values).filter(([name]) => kept.has(name)));
+  fromApp = app;
+  takeFromApp(app, kept.keys());
+  saveInApp = saveToApp;
+  void listen<SavedStoreChange>(SAVED_STORE_CHANGED_EVENT, ({ payload }) => takeSavedChange(payload));
+}
+
+function takeSavedChange(payload: SavedStoreChange) {
+  const setting = kept.get(payload.name);
+  if (!fromApp || !setting || (!unread.has(payload.name) && fromApp.get(payload.name) === (payload.value ?? undefined))) return;
+  // A change from elsewhere is newer than the read still to come.
+  unread.delete(payload.name);
+  if (payload.value === null || payload.value === undefined) fromApp.delete(payload.name);
+  else fromApp.set(payload.name, payload.value);
+  try {
+    if (payload.value === null || payload.value === undefined) localStorage.removeItem(payload.name);
+    else localStorage.setItem(payload.name, payload.value);
+  } catch {
+    /* the app's copy is the one that counts */
+  }
+  setting.take(payload.value ?? null);
+}

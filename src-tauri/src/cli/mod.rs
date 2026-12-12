@@ -3,11 +3,11 @@
 //! The running app owns everything (config.yaml, usage.db, the archive, the SSH runs), so the command line never opens
 //! those itself. It's the same program as the app, started under the name `arbor` (a link in ~/.local/bin) or as
 //! `Arbor cli …`; it sends each request over a private socket to the running app, which runs it the way the window
-//! would, through the same commands, locks, guarded writes and events, so an open window updates by itself. What the
-//! window works out itself (limits, caps, routing, Sync's plan, alerts) the app asks the window for (`bridge`).
+//! would, through the same commands, locks, guarded writes and events, so an open window updates by itself. Limits,
+//! caps, routing, Sync's plan and alerts go through the monitor service (`bridge`).
 //!
 //! In the app: `server` answers the socket, `dispatch` runs a request, `commands` (generated) calls the app's commands,
-//! `bridge` asks the window, `redact` hides secrets, `audit` records what was asked and `settings` holds the switches.
+//! `bridge` asks the service, `redact` hides secrets, `audit` records what was asked and `settings` holds the switches.
 //! In `arbor`: `args` reads the command line, `client` talks to the socket, `render` prints answers and `mcp` serves
 //! agents.
 
@@ -15,7 +15,7 @@ mod args;
 pub(crate) mod audit;
 pub(crate) mod bridge;
 mod client;
-mod commands;
+pub(crate) mod commands;
 mod help;
 pub(crate) mod dispatch;
 mod mcp;

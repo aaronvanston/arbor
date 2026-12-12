@@ -114,3 +114,5 @@ export async function renameLimitHistory(renames: AccountKeyRename[]) {
     console.warn('Failed to move limit history to a renamed account', error);
   }
 }
+
+export { resetUsesRecorded as resetFeed };

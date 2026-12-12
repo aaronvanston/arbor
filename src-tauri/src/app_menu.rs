@@ -38,10 +38,7 @@ pub(crate) fn run_app_menu_action(app_handle: &tauri::AppHandle, id: &str) {
     let Some(action) = menu_action(id) else {
         return;
     };
-    show_main_window(app_handle);
-    if let Err(error) = app_handle.emit(APP_MENU_ACTION_EVENT, action) {
-        eprintln!("Failed to pass on the app menu action: {error}");
-    }
+    crate::window_life::action(app_handle, APP_MENU_ACTION_EVENT, action);
 }
 
 #[cfg(all(test, target_os = "macos"))]

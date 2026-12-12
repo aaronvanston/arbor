@@ -1,3 +1,4 @@
+import { askMonitors, hasMonitorService } from './monitorLink';
 import { useEffect, useSyncExternalStore } from 'react';
 import { translate } from '../i18n';
 import { readCommandError } from './commandError';
@@ -124,6 +125,10 @@ async function fetchCredentialsListing() {
  * change, keeps the last listing without an alarm when it fails, and waits longer before the next.
  */
 export async function loadAccountFiles({ quiet = false }: { quiet?: boolean } = {}): Promise<AuthFile[]> {
+  if (hasMonitorService()) {
+    const files = await askMonitors({ kind: 'list', quiet });
+    return Array.isArray(files) ? files as AuthFile[] : [];
+  }
   const request = ++listingRequest;
   if (!quiet) emit({ loading: true, error: '' });
   try {
@@ -210,6 +215,15 @@ export function listingReloadDelay({ changesAtMs, lingering, lingeringChecks, fa
   return Math.min(Math.max(dueAtMs - nowMs, reloadBackoff(failures), 0) + LISTING_RELOAD_GRACE_MS, MAX_LISTING_RELOAD_MS);
 }
 
+/** Read and select targets in the same context. A cold page can still be receiving the
+ * new listing when the request completes, including accounts disabled in the core. */
+export async function openAccounts() {
+  if (hasMonitorService()) { await askMonitors({ kind: 'openAccounts' }); return; }
+  const files = await loadAccountFiles();
+  const snapshot = getQuotaCacheSnapshot();
+  await refreshAccountQuotas([...files, ...state.disabled].filter((file) => (snapshot[quotaKey(file)]?.status ?? 'idle') === 'idle'));
+}
+
 /**
  * The store for an Accounts view while it's open: the listing is read again as the view opens, with limits fetched for
  * any account never checked, and again by itself when a credential's state is due to change. States are read as of the
@@ -220,11 +234,7 @@ export function useLiveAccounts() {
   const store = useAccountsStore();
   const { listing, listedAt, lingeringChecks, quietFailures } = store;
   useEffect(() => {
-    void loadAccountFiles().then((files) => {
-      const snapshot = getQuotaCacheSnapshot();
-      // Turned-off accounts too, which Accounts shows grayed out.
-      void refreshAccountQuotas([...files, ...state.disabled].filter((file) => (snapshot[quotaKey(file)]?.status ?? 'idle') === 'idle'));
-    });
+    void openAccounts();
   }, []);
   useEffect(() => {
     if (!listedAt.receivedAtMs) return;
@@ -266,6 +276,10 @@ const runRefreshBatches = async (
 
 export async function refreshAccountQuotas(targets: AuthFile[], options: RefreshQuotaOptions = {}): Promise<void> {
   const force = options.force === true;
+  if (hasMonitorService()) {
+    if (targets.length) await askMonitors({ kind: 'refresh', keys: targets.map(quotaKey), force });
+    return;
+  }
   const nowMs = options.nowMs ?? Date.now();
   if (!force) {
     // Fold any newer passive Claude inference headers into the cache before deciding who needs an upstream call.
@@ -330,6 +344,7 @@ let ensuring: Promise<void> | null = null;
  */
 export function ensureAccountsLoaded(): Promise<void> {
   ensuring ??= (async () => {
+    if (hasMonitorService()) { await askMonitors({ kind: 'ensure' }); return; }
     const files = state.loaded && !state.error ? state.files : await loadAccountFiles();
     const snapshot = getQuotaCacheSnapshot();
     await refreshAccountQuotas(files.filter((file) => (snapshot[quotaKey(file)]?.status ?? 'idle') === 'idle'));
@@ -343,3 +358,8 @@ export const setAccountsError = (error: string) => emit({ error });
 
 /** Back to nothing loaded, for tests. */
 export const resetAccountsStore = () => emit(EMPTY);
+
+export const accountFeed = { get: getSnapshot, subscribe, set(next: AccountsState) {
+  rememberCredentialEmails(next.listing);
+  emit(next);
+} };

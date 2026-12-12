@@ -21,6 +21,8 @@ mod dev_builds;
 mod digest_export;
 mod instance_lock;
 mod main_window;
+mod window_life;
+mod monitors;
 mod management_api;
 mod oauth_browser;
 mod oauth_callback;
@@ -1488,9 +1490,12 @@ struct GithubAsset {
     digest: Option<String>,
 }
 
-/// Each time the main window's page starts loading, at launch or on a reload: the saved zoom goes back on, and the
-/// command line's bridge waits for the new page.
+/// A page reload drops its subscriptions, not the monitor service or its CLI requests.
 fn on_page_load(webview: &tauri::Webview, payload: &tauri::webview::PageLoadPayload<'_>) {
+    if webview.label() == "main" && payload.event() == tauri::webview::PageLoadEvent::Started {
+        webview.state::<window_life::WindowLife>().loading();
+        webview.state::<monitors::Service>().detach();
+    }
     zoom::reapply_zoom_on_load(webview, payload);
     cli::bridge::forget_page_on_load(webview, payload);
 }
@@ -1560,9 +1565,15 @@ fn main() {
     let mut initial_window_size = configured_window_size(&gui_config);
     let start_hidden = should_start_hidden(&gui_config);
 
+    let saved = saved_store::SavedStoreState::default();
+    let independent = cfg!(target_os = "macos") && monitors::migrated(&saved);
     let compact = CompactLaunch::default();
     let mut context = tauri::generate_context!();
-    if start_hidden {
+    if start_hidden && independent {
+        if let Some(window) = context.config_mut().app.windows.first_mut() {
+            window.create = false;
+        }
+    } else if start_hidden {
         if let Some(window) = context.config_mut().app.windows.first_mut() {
             window.url = tauri::WebviewUrl::App("index.html?boot=background".into());
             if cfg!(target_os = "macos") {
@@ -1588,10 +1599,12 @@ fn main() {
         .manage(compute::ComputeState::default())
         .manage(GuiConfigState::new(gui_config))
         .manage(MainWindowSizeState::new(initial_window_size))
+        .manage(monitors::Service::default())
         .manage(compact)
         .manage(LaunchShowState::default())
         .manage(quit_guard::QuitGuardState::default())
-        .manage(saved_store::SavedStoreState::default())
+        .manage(saved)
+        .manage(window_life::WindowLife::default())
         .manage(cli::bridge::BridgeState::default());
 
     // Arbor's own ⌘Q, so quitting can't stop the proxy for every machine by accident.
@@ -1654,6 +1667,8 @@ fn main() {
                 if let Err(error) = window.hide() {
                     eprintln!("Failed to hide main window: {error}");
                     set_macos_dock_visible(window.app_handle(), true);
+                } else {
+                    window_life::closed(window.app_handle());
                 }
             }
         }
@@ -1664,7 +1679,7 @@ fn main() {
             // First, before anything can make a management request.
             management_api::remember_app(app.handle());
             move_legacy_login_item(app.handle());
-            if !app.state::<CompactLaunch>().is_compact() {
+            if !(start_hidden && independent) && !app.state::<CompactLaunch>().is_compact() {
                 if let Err(error) = restore_main_window_size(app.handle()) {
                     eprintln!("{error}");
                 }
@@ -1675,9 +1690,15 @@ fn main() {
             #[cfg(target_os = "macos")]
             setup_macos_tray(app)?;
 
-            if let Err(error) = configure_initial_main_window(app.handle(), start_hidden) {
+            let started = independent && monitors::start(app.handle(), Default::default()).is_ok();
+            if start_hidden && independent {
+                #[cfg(target_os = "macos")]
+                set_macos_dock_visible(app.handle(), false);
+                if !started { window_life::create(app.handle(), true)?; }
+            } else if let Err(error) = configure_initial_main_window(app.handle(), start_hidden) {
                 eprintln!("Failed to configure startup window state: {error}");
             }
+            if start_hidden && !started { window_life::closed(app.handle()); }
             app_icon::apply_saved_app_icon(app.handle());
 
             if let Err(error) =
@@ -1793,6 +1814,11 @@ fn main() {
             get_core_status,
             get_gui_settings,
             main_window::frontend_ready,
+            window_life::window_listening,
+            window_life::window_history,
+            window_life::release_window,
+            monitors::start_monitors,
+            monitors::monitor_request,
             system_locale::system_locale,
             quit_guard::set_quit_guard,
             zoom::get_zoom_level,
@@ -2114,12 +2140,21 @@ fn main() {
             has_visible_windows: false,
             ..
         } => show_main_window(app_handle),
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::WindowEvent { label, event: tauri::WindowEvent::Destroyed, .. } if label == "main" => {
+            app_handle.state::<CompactLaunch>().take_compact();
+            window_life::destroyed(app_handle);
+        }
+        // Only automatic last-window exit has no code. Explicit Quit and update relaunch use exit(0).
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::ExitRequested { code: None, api, .. } if app_handle.state::<monitors::Service>().active() => api.prevent_exit(),
         tauri::RunEvent::ExitRequested { .. } => {
             if let Err(error) = persist_main_window_size(app_handle) {
                 eprintln!("Failed to save main window size: {error}");
             }
         }
         tauri::RunEvent::Exit => {
+            app_handle.state::<monitors::Service>().stop();
             cli::server::stop();
             product_analytics::flush_on_quit(app_handle);
             usage::stop_usage_collector(app_handle);

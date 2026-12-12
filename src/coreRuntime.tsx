@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { invokeCommand } from './native/commands';
 import { listen } from '@tauri-apps/api/event';
 import type { CoreStatus } from './native/types';
+import { sharedStore } from './services/savedStore';
 import { frontInterval } from './lib/windowVisibility';
 
 /** A live core that isn't answering on its port yet reads as starting, as does one the app is still launching. */
@@ -16,9 +17,12 @@ type CoreRuntimeContextValue = {
   publishStatus: (status: CoreStatus | null) => void;
 };
 
+/** Forward the monitor's foreground checks to the UI without a second 10-second poll. */
+export const coreFeed = sharedStore<CoreStatus | null>(null);
+
 const CoreRuntimeContext = createContext<CoreRuntimeContextValue | null>(null);
 
-export function CoreRuntimeProvider({ children }: { children: ReactNode }) {
+export function CoreRuntimeProvider({ children, poll = true }: { children: ReactNode; poll?: boolean }) {
   const [status, setStatus] = useState<CoreStatus | null>(null);
   const [statusError, setStatusError] = useState('');
   const refreshRequest = useRef<Promise<void> | null>(null);
@@ -68,15 +72,19 @@ export function CoreRuntimeProvider({ children }: { children: ReactNode }) {
       }
     });
 
-    void refreshStatus();
+    const copy = () => publishStatus(coreFeed.get());
+    const unsubscribe = poll ? null : coreFeed.subscribe(copy);
+    if (!poll && coreFeed.get()) copy();
+    else void refreshStatus();
     // Not read while hidden, so the timer needn't wake every ten seconds then either.
-    const stopTimer = frontInterval(() => void refreshStatus(), 10_000);
+    const stopTimer = poll ? frontInterval(() => void refreshStatus(), 10_000) : null;
     return () => {
       disposed = true;
       unlisten?.();
-      stopTimer();
+      unsubscribe?.();
+      stopTimer?.();
     };
-  }, [publishStatus, refreshStatus]);
+  }, [poll, publishStatus, refreshStatus]);
 
   const value = useMemo(
     () => ({ status, statusError, refreshStatus, publishStatus }),

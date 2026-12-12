@@ -592,3 +592,5 @@ export function automationsHold(list: AutomationList | null): AutomationHold | n
   if (!list.running) return 'off';
   return arbor.some((item) => item.enabled && automationHold(list, item.agent) === 'noKey') ? 'noKey' : null;
 }
+
+export const automationsFeed = { get: () => state, set, subscribe };

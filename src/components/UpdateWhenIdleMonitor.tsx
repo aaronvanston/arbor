@@ -3,6 +3,7 @@ import { invokeCommand } from '../native/commands';
 import { useAppUpdate } from '../appUpdate';
 import { useCoreRuntime } from '../coreRuntime';
 import { useI18n } from '../i18n';
+import { holdingReload } from '../services/reloadHolds';
 import { readCommandError } from '../services/commandError';
 import {
   IDLE_UPDATE_CHECK_MS,
@@ -71,7 +72,9 @@ export function UpdateWhenIdleMonitor() {
         if (disposed) return;
         recordAgentCheck(running, Date.now());
         // Taking them ends this watch; they go ahead one at a time regardless.
-        for (const update of takeDueIdleUpdates(Date.now())) await start(update);
+        await holdingReload('update', async () => {
+          for (const update of takeDueIdleUpdates(Date.now())) await start(update);
+        });
       } finally {
         checking = false;
       }
