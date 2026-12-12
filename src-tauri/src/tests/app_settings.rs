@@ -237,6 +237,8 @@ fn proxmox_monitoring_is_opt_in_and_round_trips_in_arbor_settings() {
     config.proxmox_monitoring = serde_json::from_value(serde_json::json!({
         "endpoint":"example-id","enabled":true,"servicePools":["core"],"warmTargets":[{"environment":"base","count":2}],"backupExemptions":[201]
     })).unwrap();
+    config.proxmox_monitoring.datacenters.insert("dc-a".into(), config.proxmox_monitoring.policy.clone());
+    config.proxmox_monitoring.datacenters.insert("dc-b".into(), Default::default());
     assert!(config.proxmox_monitoring.policy.valid("jobs"));
     assert!(!config.proxmox_monitoring.policy.valid("core"));
     write_gui_config_to_path(&config, &path).unwrap();

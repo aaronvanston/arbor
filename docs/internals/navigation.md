@@ -17,6 +17,8 @@ Compute is the one page that isn't always there. With no provider connected it h
 Notifications switch, and nothing reads it; only Settings › Compute shows. The window knows without asking the app: a
 saved hint (`arbor.compute.connected.v1`, `services/computeHint.ts`) lists the connected providers, and `get_compute`
 corrects it. It has no ⌘ number either (`shortcuts.ts` leaves it out), so pages after it keep theirs and Alerts keeps ⌘9.
+Keep the Proxmox leaf at provider scope. Datacenters and resources belong in the breadcrumb and flat view params
+(`dcId`, `resource`, `resourceId`); history compares params by value and a VMID alone cannot identify a guest.
 
 Pages have no tabs: the tree picks the view and the breadcrumb reads "Page / View". Sync › Library is the exception: a
 bar over it picks the kind it lists (`kind`: plugins, MCP servers, skills, hooks, instructions) and how it's shown

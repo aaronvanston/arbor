@@ -2,9 +2,10 @@ import { memo } from 'react';
 import { useI18n } from '../i18n';
 import { formatDuration, formatNumber, formatWhen } from '../lib/format';
 import { cn } from '../lib/utils';
-import { computeSandboxView, computeView, type AppView } from '../navigation';
+import { computeSandboxView, computeView, infrastructureView, type AppView } from '../navigation';
 import type { ComputeProviderSnapshot } from '../native/types';
 import {
+  ISSUE_LABEL,
   computeTotals,
   formatEndedAgo,
   formatReadAgo,
@@ -20,7 +21,6 @@ import {
   type ComputeTone,
 } from '../services/compute';
 import { computeProviderName } from '../services/computeHint';
-import { ISSUE_LABEL } from '../services/computeAlerts';
 import { homeComputeLine, homeComputeLineUrgent, type HomeComputeLine } from '../services/computeHome';
 import { useQuotaClock } from '../services/quotaTime';
 import { ComputeProviderMark } from './compute/ComputeProviderMark';
@@ -151,6 +151,8 @@ function HomeComputeProblem({ provider, line, now, onNavigate }: {
 
 function lineWords(line: HomeComputeLine, provider: ComputeProviderSnapshot, name: string, now: number, t: ReturnType<typeof useI18n>['t']): { title: string; detail: string | null; view: AppView } {
   switch (line.kind) {
+    case 'infrastructure':
+      return { title: t('compute.dc.attentionLine', { name: line.name }), detail: null, view: infrastructureView({ kind: 'dc', dcId: line.dcId, id: line.dcId }) };
     // A key is fixed where it's pasted.
     case 'keyRefused':
       return { title: t('compute.home.line.keyRefused', { provider: name }), detail: t('compute.home.line.keyRefusedDetail'), view: { kind: 'settings', page: 'compute' } };

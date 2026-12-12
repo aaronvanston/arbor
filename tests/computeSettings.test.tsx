@@ -48,10 +48,22 @@ afterEach(async () => {
 });
 
 describe('Settings › Compute', () => {
+  it('shows two independent datacenters and endpoint controls inside a single Proxmox card', () => {
+    const html = show('dc-multi');
+    const words = text(html);
+    expect(html.match(/data-provider="proxmox"/g)).toHaveLength(1);
+    for (const label of ['Orchard', 'Meadow', 'Add datacenter', 'Add alternate endpoint', 'Replace credentials', 'Check connection']) {
+      expect(words).toContain(label);
+    }
+    expect(html.match(/data-setting-id="compute.endpoints"/g)).toHaveLength(2);
+    expect(html).not.toContain('type="password"');
+  });
+
   it('renders each provider in its own card with setup commands and structured Proxmox fields before anything is connected', () => {
     const html = render();
     const words = text(html);
     expect(words).toContain('None connected');
+    expect(words.match(/Datacenter name/g)).toHaveLength(1);
     // Each provider sits in its own separate settings card.
     expect(html).toContain('data-slot="settings-card" data-provider="boat"');
     expect(html).toContain('data-slot="settings-card" data-provider="proxmox"');
@@ -362,6 +374,18 @@ describe('the pasted key (SECRET)', () => {
       expect(JSON.stringify(currentCompute())).not.toContain(PVE_SECRET);
       expect(JSON.stringify(logged)).not.toContain(PVE_SECRET);
       expect(JSON.stringify(win.__mockLog ?? [])).not.toContain(PVE_SECRET);
+
+      const edits = mockCommands({ configure_proxmox: () => computeScenarioSnapshot('dc-multi', Date.now()) });
+      const alternate = { kind: 'alternate' as const, dcId: 'dc-b' };
+      const extra = { host: { value: `https://lab.example.com|reader@lab!audit=${PVE_SECRET}` },
+        tokenId: { value: '' }, secret: { value: '' }, pool: { value: '' },
+      };
+      const saving = submitProxmoxConnection(extra, alternate);
+      expect(extra.host.value).toBe('');
+      expect(await saving).toEqual({ ok: true });
+      expect(edits.find((call) => call.command === 'configure_proxmox')?.args).toMatchObject({ change: alternate });
+      expect(JSON.stringify(currentCompute())).not.toContain(PVE_SECRET);
+      expect([...stored.values()].join('\n')).not.toContain(PVE_SECRET);
 
       // On failure, the secret is still cleared immediately while host/tokenId/pool stay for editing.
       mockCommands({ connect_compute_provider: () => { const failure: CommandError = { kind: 'refused', message: 'No.' }; throw failure; } });

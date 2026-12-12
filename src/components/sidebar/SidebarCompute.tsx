@@ -127,7 +127,7 @@ function LiveComputeCard({ provider }: { provider: ComputeProviderId }) {
     : null;
   const readAgo = line?.stale ? formatReadAgo(snapshot, now) : null;
   const read = !line?.stale ? null : readAgo ? t('compute.readAgo', { ago: readAgo }) : t('compute.notReadYet');
-  const urgent = line?.trouble?.kind === 'keyRefused' || line?.trouble?.kind === 'startsBlocked';
+  const urgent = (line?.trouble?.kind === 'infrastructure' && line.trouble.urgent) || line?.trouble?.kind === 'keyRefused' || line?.trouble?.kind === 'startsBlocked';
   return (
     <>
       <span className="flex min-w-0 flex-col gap-0.5">

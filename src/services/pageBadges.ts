@@ -41,7 +41,7 @@ export function poolsBadge(standings: readonly string[]): PageBadge | null {
 }
 
 /**
- * Compute: the worst of its providers' sidebar dots (services/compute.ts' providerTone), so a folded Compute still shows
+ * Compute: the worst of its providers' sidebar dots (services/computeGlance.ts' providerTone), so a folded Compute still shows
  * trouble. Red for a key turned down or starts blocked, amber while one isn't answering or a sandbox wants a look.
  */
 export function computeBadge(tones: readonly string[]): PageBadge | null {

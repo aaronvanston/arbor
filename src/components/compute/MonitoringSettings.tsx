@@ -11,7 +11,7 @@ import { Switch } from '../ui/switch';
 import { toast } from '../ui/toast';
 
 /** Only the non-secret policy is controlled. The credential form is independent of this draft. */
-export function MonitoringSettings({ policy, restricted }: { policy: ProxmoxMonitoring; restricted: boolean }) {
+export function MonitoringSettings({ dcId, policy, restricted }: { dcId: string; policy: ProxmoxMonitoring; restricted: boolean }) {
   const { t } = useI18n();
   const [pools, setPools] = useState(policy.servicePools.join(', '));
   const [targets, setTargets] = useState(policy.warmTargets);
@@ -23,7 +23,7 @@ export function MonitoringSettings({ policy, restricted }: { policy: ProxmoxMoni
     setBusy(true);
     setFailed(false);
     try {
-      await saveMonitoring(next);
+      await saveMonitoring(dcId, next);
       toast({ title: t('compute.monitoring.saved'), kind: 'success' });
     } catch {
       setFailed(true);

@@ -2,17 +2,20 @@ import { describe, expect, it } from 'bun:test';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { alertDestinationFocus, alertDestinationView } from '../src/alertNavigation';
 import { SandboxView } from '../src/components/compute/SandboxView';
+import DatacenterPage from '../src/components/compute/DatacenterPage';
 import { Datacenter, Infrastructure } from '../src/components/compute/Datacenter';
 import { MonitoringSettings } from '../src/components/compute/MonitoringSettings';
 import { mockDatacenter, mockProxmoxProvider, type ComputeScenario } from '../src/dev/mock/computeScenarios';
 import { I18nProvider, translate } from '../src/i18n';
-import { computeView } from '../src/navigation';
+import { computeView, infrastructureView } from '../src/navigation';
 import type { ComputeProviderSnapshot, ProxmoxInventory } from '../src/native/types';
 import { alertDestination, infrastructureFocus } from '../src/services/alertHistory';
-import { runningCount } from '../src/services/compute';
+import { providerTone } from '../src/services/computeGlance';
+import { findSandbox, runningCount } from '../src/services/compute';
 import { computeAlertNotification, nextComputeAlerts } from '../src/services/computeAlerts';
-import { monitoringDraft, warmCapacity } from '../src/services/proxmox';
+import { monitoringDraft, serviceId, staleBackup, storageId, templateParity, warmCapacity } from '../src/services/proxmox';
 import { nextInfrastructure, type InfrastructureHistory } from '../src/services/proxmoxAlerts';
+import { currentView, pushView, startHistory, stepHistory } from '../src/services/viewHistory';
 import { itemAt, present } from './support/items';
 
 const NOW = Date.parse('2026-11-17T15:52:00Z');
@@ -27,7 +30,7 @@ function monitor(scenario: ComputeScenario, mutate?: (dc: ProxmoxInventory, prov
   const read = (index: number, change?: (dc: ProxmoxInventory, provider: ComputeProviderSnapshot) => void) => {
     const now = NOW + index * minute;
     const provider = mockDatacenter(scenario, now);
-    const dc = present(provider.inventory);
+    const dc = present(itemAt(provider.datacenters, 0).inventory);
     mutate?.(dc, provider);
     change?.(dc, provider);
     const result = nextInfrastructure(history, keys, { providers: [provider] }, now);
@@ -44,11 +47,11 @@ function monitor(scenario: ComputeScenario, mutate?: (dc: ProxmoxInventory, prov
 
 describe('Proxmox monitoring', () => {
   it('keeps the connection opt-in, and validates pools, distinct warm targets and exempt guest IDs', () => {
-    const policy = present(mockProxmoxProvider(NOW).monitoring);
+    const policy = present(itemAt(mockProxmoxProvider(NOW).datacenters, 0).monitoring);
     const settings = (enabled: boolean) =>
       renderToStaticMarkup(
         <I18nProvider>
-          <MonitoringSettings policy={{ ...policy, enabled }} restricted={false} />
+          <MonitoringSettings dcId="dc-a" policy={{ ...policy, enabled }} restricted={false} />
         </I18nProvider>,
       );
     expect(settings(false)).toContain('Monitor infrastructure');
@@ -74,7 +77,12 @@ describe('Proxmox monitoring', () => {
       expect(runningCount(provider)).toBe(runningCount(mockProxmoxProvider(NOW)));
       return renderToStaticMarkup(
         <I18nProvider>
-          <Datacenter dc={present(provider.inventory)} policy={present(provider.monitoring)} stale={false} nowMs={NOW} />
+          <Datacenter
+            dc={present(itemAt(provider.datacenters, 0).inventory)}
+            policy={present(itemAt(provider.datacenters, 0).monitoring)}
+            stale={false}
+            nowMs={NOW}
+          />
         </I18nProvider>,
       );
     };
@@ -111,8 +119,8 @@ describe('Proxmox monitoring', () => {
     const summary = renderToStaticMarkup(
       <I18nProvider>
         <Infrastructure
-          dc={present(provider.inventory)}
-          policy={present(provider.monitoring)}
+          dc={present(itemAt(provider.datacenters, 0).inventory)}
+          policy={present(itemAt(provider.datacenters, 0).monitoring)}
           stale={false}
           nowMs={NOW}
           open={() => {}}
@@ -134,8 +142,8 @@ describe('Proxmox monitoring', () => {
 
   it('does not substitute excess warm capacity for the wrong environment or rely on expiry as a classifier', () => {
     const provider = mockDatacenter('dc', NOW);
-    const dc = present(provider.inventory);
-    const policy = present(provider.monitoring);
+    const dc = present(itemAt(provider.datacenters, 0).inventory);
+    const policy = present(itemAt(provider.datacenters, 0).monitoring);
     policy.warmTargets = [
       { environment: 'base', count: 2 },
       { environment: 'worker', count: 2 },
@@ -172,9 +180,9 @@ describe('Proxmox incidents use source timestamps', () => {
     ).toEqual([]);
     expect(
       monitor('dc-stopped', (_, provider) => {
-        provider.status = 'unreachable';
+        itemAt(provider.datacenters, 0).status = 'unreachable';
       }).through(6),
-    ).toEqual([]);
+    ).toEqual(['endpoint:warning']);
     const gap = monitor('dc-stopped');
     expect(gap.read(0)).toEqual([]);
     expect(gap.read(12)).toEqual([]);
@@ -281,7 +289,7 @@ describe('Proxmox incidents use source timestamps', () => {
     expect(backup.read(20)).toEqual(['backup:warning']);
     expect(
       monitor('dc-backup', (_, p) => {
-        present(p.monitoring).backupExemptions = [201];
+        itemAt(p.datacenters, 0).monitoring.backupExemptions = [201];
       }).through(25),
     ).toEqual([]);
     const cluster = monitor('dc-quorum');
@@ -350,11 +358,234 @@ describe('Proxmox incidents use source timestamps', () => {
     expect(message.urgent).toBe(true);
     expect(JSON.stringify(message)).not.toMatch(/description|ipconfig|token|SECRET|tags|notes|points/i);
     const destination = present(alertDestination(message));
-    expect(alertDestinationView(destination)).toEqual(computeView('proxmox'));
+    expect(alertDestinationView(destination)).toEqual(infrastructureView(present(message.subject?.infrastructure)));
     expect(alertDestinationFocus(destination).focus?.id).toBe(infrastructureFocus(present(message.subject?.infrastructure)));
     expect(nextComputeAlerts(incident.alerted, snapshot(NOW), NOW).alert).toEqual([]);
     expect(nextComputeAlerts(incident.alerted, { providers: [mockProxmoxProvider(NOW)] }, NOW).alerted).not.toContain(
       incident.alerted.find((k) => k.includes('infrastructure')),
     );
+  });
+});
+
+describe('Datacenters and evidence', () => {
+  it('keeps each endpoint failure distinct even with no fresh inventory during backoff', () => {
+    const outage = monitor('dc-stale');
+    for (const minute of [0, 1, 3]) expect(outage.read(minute)).toEqual([]);
+    expect(outage.read(7)).toEqual(['endpoint:warning']);
+    expect(outage.read(15)).toEqual([]);
+    const provider = mockDatacenter('dc-multi', NOW);
+    for (const dc of provider.datacenters) dc.status = 'refused';
+    const first = nextComputeAlerts([], { providers: [provider] }, NOW);
+    const keyAlerts = first.alert.filter((p) => p.kind === 'key');
+    expect(keyAlerts).toHaveLength(2);
+    expect(new Set(keyAlerts.map((p) => computeAlertNotification(p, translate, NOW).topic)).size).toBe(2);
+  });
+
+  it('keeps duplicate VMIDs independent, and carries only the unreachable DC’s unresolved issues', () => {
+    const snapshot = (now: number) => {
+      const pve = mockDatacenter('dc-multi', now);
+      const first = itemAt(pve.datacenters, 0);
+      first.status = 'unreachable';
+      const west = present(itemAt(pve.datacenters, 1).inventory);
+      guest(west).power = 'stopped';
+      return { providers: [pve] };
+    };
+    const initial = snapshot(NOW);
+    const a = present(findSandbox(initial, 'proxmox', 'pve:dc-a:500'));
+    const b = present(findSandbox(initial, 'proxmox', 'pve:dc-b:500'));
+    expect(a.name).not.toBe(b.name);
+    expect(findSandbox(initial, 'proxmox', 'pve:500')).toBeUndefined();
+    expect(findSandbox({ providers: [mockProxmoxProvider(NOW)] }, 'proxmox', 'pve:500')?.id).toBe(a.id);
+    const previous = 'proxmox:infrastructure:dc-a:storage:shared/vault:space:warning';
+    let history: InfrastructureHistory = new Map();
+    let keys = [previous];
+    for (let i = 0; i <= 3; i++) {
+      const now = NOW + i * minute;
+      const next = nextInfrastructure(history, keys, snapshot(now), now);
+      history = next.history;
+      keys = [...next.open];
+      expect(next.alert.map((p) => p.resource.dcId)).toEqual(i === 3 ? ['dc-b'] : []);
+    }
+    expect(keys).toContain(previous);
+    expect(keys).toHaveLength(2);
+    expect(providerTone(itemAt(initial.providers, 0), NOW)).toBe('error');
+  });
+
+  it('judges failures and stale archives only on distinct observations, with exemptions and unknowns', () => {
+    for (const [scenario, expected, gap] of [
+      ['dc-failed-backup', 'backupFailed:warning', 10],
+      ['dc-stale-backup', 'backupStale:critical', 50],
+    ] as const) {
+      const engine = monitor(scenario, (dc) => {
+        if (scenario === 'dc-failed-backup') present(guest(dc).backup).failedAtMs = NOW - 2 * minute;
+      });
+      expect(engine.read(0)).toEqual([]);
+      expect(engine.read(0)).toEqual([]);
+      expect(engine.read(gap)).toEqual([expected]);
+      expect(engine.read(gap + 1)).toEqual([]);
+      if (scenario === 'dc-failed-backup') {
+        const nextRun = (dc: ProxmoxInventory) => {
+          present(guest(dc).backup).failedAtMs = NOW + 15 * minute;
+        };
+        expect(engine.read(20, nextRun)).toEqual([]);
+        expect(engine.read(30, nextRun)).toEqual(['backupFailed:warning']);
+      }
+      expect(
+        monitor(scenario, (_, p) => {
+          itemAt(p.datacenters, 0).monitoring.backupExemptions = [201];
+        }).through(5),
+      ).toEqual([]);
+    }
+    expect(
+      monitor('dc-stale-backup', (dc) => {
+        nas(dc).active = false;
+      }).through(2),
+    ).toEqual([]);
+    const dc = present(itemAt(mockDatacenter('dc', NOW).datacenters, 0).inventory);
+    const g = guest(dc);
+    const evidence = present(g.backup);
+    const at = present(evidence.archivesAtMs);
+    evidence.lastAtMs = at - 36 * 60 * minute;
+    expect(staleBackup(g)).toBe('warning');
+    evidence.daily = false;
+    expect(staleBackup(g)).toBeNull();
+    evidence.expectedAtMs = at - 5 * 60 * minute;
+    expect(staleBackup(g)).toBe(false);
+    evidence.expectedAtMs = at - 7 * 60 * minute;
+    expect(staleBackup(g)).toBe('warning');
+    evidence.archivesAtMs = null;
+    expect(staleBackup(g)).toBeNull();
+    expect(
+      monitor('dc-stale-backup', (d) => {
+        d.backupsAtMs = null;
+      }).through(2),
+    ).toEqual([]);
+  });
+
+  it('uses registration and the missed run when a complete scan finds no retained archives', () => {
+    const provider = mockDatacenter('dc-no-archives', NOW);
+    const { inventory, monitoring } = itemAt(provider.datacenters, 0);
+    const dc = present(inventory);
+    const g = guest(dc);
+    const evidence = present(g.backup);
+    const at = present(evidence.archivesAtMs);
+    const hour = 60 * minute;
+    const render = () => renderToStaticMarkup(
+      <I18nProvider>
+        <Datacenter dc={dc} policy={monitoring} stale={false} nowMs={NOW} />
+      </I18nProvider>,
+    );
+    expect(evidence.lastAtMs).toBeNull();
+    g.target.rtime = at - 2 * hour;
+    expect(staleBackup(g)).toBe(false);
+    expect(render()).not.toContain('Backup overdue');
+    g.target.rtime = at - 36 * hour;
+    expect(staleBackup(g)).toBe('warning');
+    expect(render()).toContain('text-warning-foreground">Backup overdue');
+    g.target.rtime = at - 60 * hour;
+    evidence.expectedAtMs = at - 6 * hour;
+    expect(staleBackup(g)).toBe('critical');
+    expect(render()).toContain('text-error-foreground">Backup overdue');
+    evidence.daily = false;
+    expect(staleBackup(g)).toBe('warning');
+    evidence.expectedAtMs += 1;
+    expect(staleBackup(g)).toBe(false);
+    evidence.expectedAtMs = null;
+    expect(staleBackup(g)).toBeNull();
+    evidence.daily = true;
+    evidence.archivesAtMs = null;
+    expect(staleBackup(g)).toBeNull();
+    expect(monitor('dc-no-archives').through(1)).toEqual(['backupStale:critical']);
+  });
+
+  it('clears an aged-out failed run only after two distinct, complete task scans', () => {
+    const engine = monitor('dc');
+    const failed = (dc: ProxmoxInventory) => {
+      present(guest(dc).backup).failedAtMs = NOW - 2 * minute;
+    };
+    engine.read(0, failed);
+    expect(engine.read(10, failed)).toEqual(['backupFailed:warning']);
+    const later = 3 * 24 * 60;
+    engine.read(later, (dc) => {
+      present(guest(dc).backup).tasksAtMs = null;
+    });
+    expect(engine.open()).toHaveLength(1);
+    engine.read(later + 10);
+    engine.read(later + 10);
+    expect(engine.open()).toHaveLength(1);
+    engine.read(later + 20);
+    expect(engine.open()).toHaveLength(0);
+  });
+
+  it('compares environment + guest kind, not VMIDs, with rollout grace and shared availability', () => {
+    const dc = present(itemAt(mockDatacenter('dc-parity', NOW).datacenters, 0).inventory);
+    const statuses = () => itemAt(templateParity(dc), 0).nodes.map((n) => n.status);
+    expect(statuses()).toEqual(['current', 'different']);
+    const first = present(dc.guests.find((g) => g.target.vmid === 9100));
+    const second = present(dc.guests.find((g) => g.target.vmid === 9200));
+    second.commit = first.commit;
+    expect(statuses()).toEqual(['current', 'current']);
+    second.builtAtMs = NOW - 32 * 24 * 60 * minute;
+    expect(statuses()).toEqual(['current', 'stale']);
+    second.target.kind = 'qemu';
+    expect(statuses()).toEqual(['current', 'missing']);
+    first.templateStore = nas(dc).name;
+    nas(dc).nodes.push('node-b');
+    expect(statuses()).toEqual(['current', 'current']);
+    first.builtAtMs = NOW - 60 * minute;
+    expect(statuses()).toEqual(['unknown', 'unknown']);
+    itemAt(dc.nodes, 1).online = false;
+    expect(statuses()).toHaveLength(1);
+    const start = nextInfrastructure(new Map(), [], { providers: [mockDatacenter('dc-parity', NOW)] }, NOW);
+    const later = NOW + 30 * minute;
+    const secondRead = nextInfrastructure(start.history, [], { providers: [mockDatacenter('dc-parity', later)] }, later);
+    expect(computeAlertNotification(itemAt(secondRead.alert, 0), translate, later)).toMatchObject({
+      topic: 'parity',
+      quiet: true,
+      urgent: false,
+    });
+  });
+
+  it('routes each infrastructure subject through flat, reversible view params and scopes the detail', () => {
+    const provider = mockDatacenter('dc-multi', NOW);
+    const dc = present(itemAt(provider.datacenters, 1).inventory);
+    const subjects = [
+      { kind: 'dc', id: dc.dcId },
+      { kind: 'node', id: 'node-a' },
+      { kind: 'service', id: serviceId(guest(dc)) },
+      { kind: 'storage', id: storageId(nas(dc)) },
+      { kind: 'warm', id: 'base' },
+      { kind: 'template', id: 'lxc/base' },
+    ] as const;
+    for (const target of subjects) {
+      const resource = { ...target, dcId: dc.dcId };
+      const destination = present(alertDestination({ kind: 'computeInfrastructure', subject: { infrastructure: resource } }));
+      const view = infrastructureView(resource);
+      expect(alertDestinationView(destination)).toEqual(view);
+      const history = pushView(pushView(startHistory(computeView('proxmox')), view), infrastructureView({ ...resource }));
+      expect(history.entries).toHaveLength(2);
+      expect(currentView(stepHistory(history, -1, () => true))).toEqual(computeView('proxmox'));
+      const html = renderToStaticMarkup(
+        <I18nProvider>
+          <DatacenterPage
+            provider={provider}
+            nowMs={NOW}
+            resource={resource}
+            home={null}
+            actions={null}
+            onNavigate={() => {}}
+            sandboxes={(scope) => scope.sandboxes.map((s) => s.id).join()}
+          />
+        </I18nProvider>,
+      );
+      expect(html).toContain('Meadow');
+      expect(html).not.toContain('pve:dc-a:');
+      if (target.kind === 'service') {
+        expect(html).toContain('Last backup');
+        expect(html).toContain('Starts on boot');
+        expect(html).not.toContain('VM 202');
+      }
+      if (target.kind === 'warm') expect(html).toContain('Template builds by node');
+    }
   });
 });

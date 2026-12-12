@@ -1,3 +1,4 @@
+import type { InfrastructureSubject } from './services/alertHistory';
 import type { ComputeProviderId } from './native/types';
 import type { AutomationState } from './services/automations';
 import type { ComputeGrouping } from './services/compute';
@@ -96,7 +97,7 @@ export type PoolsParams = { pool?: string };
  * carries its provider too, since ids are only unique within one. `group` opens the list grouped that way, as a
  * machine's page asks for by machine; without it the list keeps the grouping it was left on.
  */
-export type ComputeParams = { provider?: ComputeProviderId; sandbox?: string; group?: ComputeGrouping; machine?: string };
+export type ComputeParams = { dcId?: string; resource?: InfrastructureSubject['kind']; resourceId?: string; provider?: ComputeProviderId; sandbox?: string; group?: ComputeGrouping; machine?: string };
 
 /**
  * What's on screen. Views are state, not URLs. A page that can show more than one thing carries what it shows in
@@ -144,6 +145,9 @@ export const machinesView = (machine?: string): AppView => ({ kind: 'main', page
 export const sessionsView = (params: SessionsParams = {}): AppView => ({ kind: 'main', page: 'sessions', params });
 /** Pools: every pool at a glance, or `pool`'s own page (by id) when it's given. */
 export const poolsView = (pool?: string): AppView => ({ kind: 'main', page: 'pools', params: pool ? { pool } : {} });
+/** Keep identity in flat params so navigation history can compare repeated visits by value. */
+export const infrastructureView = (infrastructure: InfrastructureSubject): AppView =>
+  ({ kind: 'main', page: 'compute', params: { provider: 'proxmox', dcId: infrastructure.dcId, resource: infrastructure.kind, resourceId: infrastructure.id } });
 /** Compute: every connected provider's sandboxes, or one provider's when it's given. */
 export const computeView = (provider?: ComputeProviderId): AppView => ({ kind: 'main', page: 'compute', params: provider ? { provider } : {} });
 /** The sandboxes `machine` started, at every provider, which that machine's page opens. */

@@ -15,6 +15,37 @@ struct Member {
     quorate: Option<bool>,
 }
 
+fn identity(members: &[Member]) -> Option<&Member> {
+    members.iter().find(|m| m.kind == "cluster").or_else(|| members.first().filter(|m| members.len() == 1 && m.kind == "node"))
+}
+
+// Guests outside a pool omit the field even with full audit permissions.
+fn malformed_pool(row: &WireResource) -> bool {
+    row.template != Some(1) && row.pool.as_deref().is_some_and(|pool| !valid_pool(pool))
+}
+
+/// Check the chosen endpoint, not the last inventory (which might be from an alternate).
+/// Never broaden the resource read on a sandbox-only connection.
+pub(in crate::compute) async fn check_identity(
+    api: &dyn ComputeGet,
+    monitored: bool,
+) -> Result<Option<(String, bool)>, ComputeFailure> {
+    let path = if monitored { "/cluster/resources" } else { "/cluster/resources?type=vm" };
+    let list = reply_body(api.get(path).await?)?;
+    let rows = serde_json::from_str::<PveEnvelope<Vec<WireResource>>>(&list).map_err(|_| ComputeFailure::Unexpected)?.data;
+    let partial = (monitored && !rows.iter().any(|r| r.kind.as_deref() == Some("node")))
+        || rows.iter().any(|r| {
+            r.kind.is_none()
+                || (matches!(r.kind.as_deref(), Some("lxc" | "qemu")) && (r.vmid.is_none() || malformed_pool(r)))
+        });
+    let body = match reply_body(api.get("/cluster/status").await?) {
+        Err(ComputeFailure::Forbidden) => return Ok(None),
+        other => other?,
+    };
+    let members = serde_json::from_str::<PveEnvelope<Vec<Member>>>(&body).map_err(|_| ComputeFailure::Unexpected)?.data;
+    Ok(identity(&members).and_then(|m| m.cluster_id.clone()).filter(|s| identifier(s)).map(|id| (id, partial)))
+}
+
 fn classify(
     row: &WireResource,
     config: Option<&config::WireGuestConfig>,
@@ -138,7 +169,7 @@ fn project_guests(
             };
         let meta = config.and_then(|cfg| cfg.meta());
         if role == ProxmoxRole::Sandbox {
-            if let Some(mut sandbox) = listed_from(row, meta.unwrap_or(&PveBoxMeta::default()), now) {
+            if let Some(mut sandbox) = listed_from(&target.dc_id, row, meta.unwrap_or(&PveBoxMeta::default()), now) {
                 sandbox.proxmox_guest = Some(target);
                 sandboxes.push(sandbox);
             }
@@ -191,6 +222,8 @@ fn project_guests(
             commit,
             expires_at_ms: milliseconds(meta.and_then(|m| m.expires_at)),
             covered: None,
+            backup: None,
+            template_store: if role == ProxmoxRole::Template { config.and_then(|c| c.template_store()) } else { None },
         });
     }
     *previous = history;
@@ -199,13 +232,15 @@ fn project_guests(
     (sandboxes, infrastructure)
 }
 
-/// Owned by one connected credential. A failed list never replaces the previous inventory.
+/// Shared by the confirmed endpoints of one DC. A failed list never replaces the previous inventory.
 #[derive(Clone, Default)]
 pub(crate) struct Observer {
     pub(crate) policy: ProxmoxMonitoring,
     pub(crate) inventory: Option<ProxmoxInventory>,
-    fallback_id: String,
-    cluster_id: Option<String>,
+    pub(crate) dc_id: String,
+    pub(crate) cluster_id: Option<String>,
+    pub(crate) conflict: bool,
+    pub(crate) seen: HashSet<u32>,
     configs: config::Configs,
     storage: storage::Stores,
     backups: backups::Coverage,
@@ -214,8 +249,8 @@ pub(crate) struct Observer {
 }
 
 impl Observer {
-    pub(crate) fn new(key: &ComputeKey, policy: ProxmoxMonitoring) -> Self {
-        Self { policy, fallback_id: endpoint(key), ..Default::default() }
+    pub(crate) fn new(dc: &crate::compute::files::Datacenter, policy: ProxmoxMonitoring) -> Self {
+        Self { policy, dc_id: dc.dc_id.clone(), cluster_id: dc.cluster_id.clone(), ..Default::default() }
     }
 
     pub(crate) async fn read(&mut self, api: &dyn ComputeGet, now: i64) -> Result<ListedSandboxes, ComputeFailure> {
@@ -232,18 +267,24 @@ impl Observer {
             limited: Mutex::new(None),
             slots: tokio::sync::Semaphore::new(CONFIG_READS_AT_ONCE),
         };
-        let members = if enabled { reads.optional::<Vec<Member>>("/cluster/status").await.unwrap_or_default() } else { vec![] };
+        // A bound namespace requires positive identity evidence even on the primary. Never
+        // enrich or land rows from a different cluster, including after an endpoint is repointed.
+        let members = if self.cluster_id.is_some() {
+            let body = reply_body(api.get("/cluster/status").await?)?;
+            serde_json::from_str::<PveEnvelope<Vec<Member>>>(&body).map_err(|_| ComputeFailure::Unexpected)?.data
+        } else {
+            reads.optional::<Vec<Member>>("/cluster/status").await.unwrap_or_default()
+        };
         let cluster = members.iter().find(|m| m.kind == "cluster");
-        let status = cluster.or_else(|| members.first().filter(|m| members.len() == 1 && m.kind == "node"));
-        if let Some(id) = status.and_then(|s| s.cluster_id.as_ref()).filter(|s| identifier(s)) {
-            if self.cluster_id.as_ref() != Some(id) {
-                self.storage = Default::default();
-                self.backups = Default::default();
-                self.cluster_id = Some(id.clone());
-            }
+        let status = identity(&members);
+        let observed = status.and_then(|s| s.cluster_id.clone()).filter(|s| identifier(s));
+        if self.cluster_id.is_some() && observed != self.cluster_id {
+            self.conflict = observed.is_some();
+            return Err(ComputeFailure::Unexpected);
         }
-        let dc_id = self.cluster_id.clone().unwrap_or_else(|| self.fallback_id.clone());
-        let mut partial = false;
+        self.cluster_id = observed;
+        let dc_id = self.dc_id.clone();
+        let mut partial = rows.iter().any(|r| r.kind.is_none());
         let mut seen = HashSet::new();
         let mut ambiguous = HashSet::new();
         let mut guests: Vec<_> = rows
@@ -263,6 +304,9 @@ impl Observer {
                     partial = true;
                     return None;
                 }
+                if malformed_pool(row) {
+                    partial = true;
+                }
                 if !enabled && (row.pool.as_deref() != Some(pool) || row.template == Some(1) || row.warm) {
                     return None;
                 }
@@ -275,10 +319,8 @@ impl Observer {
         if !ambiguous.is_empty() {
             guests.retain(|(target, _)| !ambiguous.contains(&target.vmid));
         }
-        let restricted = partial
-            || status.is_none()
-            || !rows.iter().any(|r| r.kind.as_deref() == Some("node"))
-            || guests.iter().any(|(_, row)| row.template != Some(1) && !row.pool.as_deref().is_some_and(valid_pool));
+        self.seen = seen;
+        let restricted = partial || status.is_none() || !rows.iter().any(|r| r.kind.as_deref() == Some("node"));
         let nodes = if enabled { nodes(&rows, &members, restricted) } else { Vec::new() };
         let storage = async {
             if enabled {
@@ -293,11 +335,13 @@ impl Observer {
             let backups_at_ms = self.backups.read(&reads, &mut infrastructure, now).await;
             (sandboxes, infrastructure, backups_at_ms)
         };
-        let ((sandboxes, infrastructure, backups_at_ms), storage) = tokio::join!(project, storage);
+        let ((sandboxes, mut infrastructure, backups_at_ms), storage) = tokio::join!(project, storage);
+        if backups_at_ms.is_some() {
+            self.backups.evidence(&reads, &mut infrastructure, &nodes, &storage, now).await;
+        }
         if enabled {
             self.inventory = Some(ProxmoxInventory {
                 dc_id,
-                cluster_id: self.cluster_id.clone(),
                 name: status.and_then(|s| s.name.clone()).filter(|n| identifier(n)),
                 clustered: status.map(|_| cluster.is_some()),
                 quorate: cluster.and_then(|c| c.quorate),

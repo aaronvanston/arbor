@@ -4,7 +4,7 @@ import { useI18n } from '../i18n';
 import { RATE_LIMITED_STALE_MS, useComputeSelect } from '../services/compute';
 import { computeAlertNotification, nextComputeAlerts } from '../services/computeAlerts';
 import { SETTLE_AFTER_RESUME_MS } from '../services/machineAlerts';
-import type { InfrastructureHistory } from '../services/proxmoxAlerts';
+import { ENDPOINT_GAP_MS, type InfrastructureHistory } from '../services/proxmoxAlerts';
 import { notify } from '../services/notify';
 import { readComputeAlerted, saveComputeAlerted } from './ComputeMonitor';
 
@@ -23,6 +23,7 @@ export function ComputeAlerts() {
   const history = useRef<InfrastructureHistory>(new Map());
   const settledSince = useRef(Date.now());
   const last = useRef(Date.now());
+  const allowedGap = useRef(RATE_LIMITED_STALE_MS);
   useEffect(() => {
     const resume = () => { settledSince.current = Date.now() + SETTLE_AFTER_RESUME_MS; };
     window.addEventListener('online', resume);
@@ -33,8 +34,10 @@ export function ComputeAlerts() {
   useEffect(() => {
     if (!snapshot) return;
     const now = Date.now();
-    if (!navigator.onLine || now - last.current > RATE_LIMITED_STALE_MS) settledSince.current = now + SETTLE_AFTER_RESUME_MS;
+    if (!navigator.onLine || now - last.current > allowedGap.current) settledSince.current = now + SETTLE_AFTER_RESUME_MS;
     last.current = now;
+    const dcs = snapshot.providers.flatMap((provider) => provider.datacenters);
+    allowedGap.current = dcs.length && dcs.every((dc) => dc.status === 'unreachable') ? ENDPOINT_GAP_MS : RATE_LIMITED_STALE_MS;
     const next = nextComputeAlerts(readComputeAlerted(), snapshot, now, history.current, settledSince.current);
     history.current = next.history;
     // Kept with alerts off too, so turning them on doesn't alert everything that was already wrong.

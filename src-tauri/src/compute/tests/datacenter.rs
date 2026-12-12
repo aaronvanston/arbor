@@ -10,8 +10,16 @@ fn setup() -> (ProxmoxFakeHttp, Live) {
     let key = ComputeKey::new(&format!("{ORIGIN}|read@pve!local=SECRET_TOKEN|jobs"));
     let http = ProxmoxFakeHttp::new(&format!("{ORIGIN}/api2/json"), "PVEAPIToken=read@pve!local=SECRET_TOKEN", ComputeTlsMode::Strict);
     let policy = ProxmoxMonitoring { enabled: true, service_pools: vec!["core".into()], ..Default::default() };
-    let mut live = Live::new(key.clone());
-    live.cache.proxmox = Some(Box::new(proxmox::Observer::new(&key, policy)));
+    let live = Live::datacenter(
+        files::Datacenter {
+            dc_id: "lab".into(),
+            name: "Lab".into(),
+            cluster_id: None,
+            migrated: true,
+            endpoints: vec![files::Endpoint { id: "primary".into(), key }],
+        },
+        policy,
+    );
     http.answer(
         "/cluster/status",
         200,
@@ -48,6 +56,10 @@ fn config(http: &ProxmoxFakeHttp, id: u32, line: &str) {
     }}).to_string());
 }
 
+fn leased_config(http: &ProxmoxFakeHttp) {
+    config(http, 500, r#"pvebox-meta:{"created_at":1799980000,"expires_at":1800010000,"note":"SECRET"}"#);
+}
+
 #[test]
 fn a_standby_reads_only_its_environment_warm_marker_and_lease_from_the_description() {
     let (http, mut live) = setup();
@@ -69,7 +81,7 @@ pvebox-meta:{"created_at":1797046197,"expires_at":1797132597}"#,
     );
     let snap = round(&http, &mut live, 0);
     assert!(snap.sandboxes.is_empty());
-    let standby = &snap.inventory.as_ref().unwrap().guests[0];
+    let standby = &snap.datacenters[0].inventory.as_ref().unwrap().guests[0];
     assert_eq!(standby.role, ProxmoxRole::WarmStandby);
     assert_eq!(standby.environment.as_deref(), Some("demo"));
     assert_eq!(standby.expires_at_ms, Some(1_797_132_597_000));
@@ -93,12 +105,12 @@ fn contradictory_standby_fields_never_authorize_attribution_and_plain_fields_nev
     let snap = round(&http, &mut live, 0);
     assert_eq!(snap.sandboxes.len(), 1);
     let sandbox = &snap.sandboxes[0];
-    assert_eq!(sandbox.id, "pve:505");
+    assert_eq!(sandbox.id, "pve:lab:505");
     assert!(sandbox.ttl_unknown);
     assert_eq!(sandbox.forgotten, None);
     assert_eq!(sandbox.started_at_ms, NOW - 25_000_000);
     assert_eq!(sandbox.stops_at_ms, None);
-    let dc = snap.inventory.unwrap();
+    let dc = snap.datacenters[0].inventory.clone().unwrap();
     for guest in &dc.guests[..4] {
         assert_eq!(guest.warning, Some(ProxmoxWarning::ConflictingMetadata));
     }
@@ -141,7 +153,7 @@ fn one_projection_per_guest_and_nothing_private_in_the_snapshot_or_its_diagnosti
             template,
         ],
     );
-    config(&http, 500, r#"pvebox-meta:{"created_at":1799980000,"expires_at":1800010000,"note":"SECRET"}"#);
+    leased_config(&http);
     config(&http, 501, r#"pvebox-meta:{"created_at":1799980000,"expires_at":null}"#);
     http.answer("/nodes/node-a/lxc/502/config", 403, "SECRET_BODY");
     config(&http, 503, "pvebox-meta:{malformed SECRET");
@@ -159,14 +171,14 @@ fn one_projection_per_guest_and_nothing_private_in_the_snapshot_or_its_diagnosti
     assert_eq!(snap.sandboxes.len(), 3);
     assert_eq!(snap.limits[0].used, 3.);
     let ttl = |id: &str| snap.sandboxes.iter().find(|s| s.id == id).unwrap();
-    assert_eq!(ttl("pve:500").stops_at_ms, Some(1_800_010_000_000));
-    assert!(!ttl("pve:501").ttl_unknown);
-    assert_eq!(ttl("pve:501").forgotten, Some(ComputeForgotten::NoAutoStop));
-    assert!(ttl("pve:502").ttl_unknown);
-    assert_eq!(ttl("pve:502").forgotten, None);
-    let dc = snap.inventory.as_ref().unwrap();
+    assert_eq!(ttl("pve:lab:500").stops_at_ms, Some(1_800_010_000_000));
+    assert!(!ttl("pve:lab:501").ttl_unknown);
+    assert_eq!(ttl("pve:lab:501").forgotten, Some(ComputeForgotten::NoAutoStop));
+    assert!(ttl("pve:lab:502").ttl_unknown);
+    assert_eq!(ttl("pve:lab:502").forgotten, None);
+    let dc = snap.datacenters[0].inventory.as_ref().unwrap();
     assert_eq!((dc.clustered, dc.quorate), (Some(false), None));
-    assert_eq!(dc.cluster_id.as_deref(), Some("dc-a"));
+    assert_eq!(live.cache.proxmox.as_ref().unwrap().cluster_id.as_deref(), Some("dc-a"));
     let find = |id| dc.guests.iter().find(|g| g.target.vmid == id).unwrap();
     assert_eq!(find(201).role, ProxmoxRole::Service);
     assert_eq!(find(201).onboot, Some(true));
@@ -197,13 +209,13 @@ fn one_projection_per_guest_and_nothing_private_in_the_snapshot_or_its_diagnosti
     let wanted = wanted_links(ComputeProviderId::Proxmox, &live.sandboxes, &[]);
     assert_eq!(wanted.len(), 3);
     assert!(live.cache.incomplete());
-    for id in ["pve:201", "pve:9100", "pve:300"] {
+    for id in ["pve:lab:201", "pve:lab:9100", "pve:lab:300"] {
         assert!(live.cache.rejects_link(id));
     }
-    assert!(!live.cache.rejects_link("pve:500"));
-    assert!(!live.cache.rejects_link("pve:602"), "a just-claimed warm guest may have a pending link");
-    assert!(!live.cache.rejects_link("pve:999"));
-    assert!(wanted.iter().all(|w| matches!(w.id.as_str(), "pve:500" | "pve:501" | "pve:502")));
+    assert!(!live.cache.rejects_link("pve:lab:500"));
+    assert!(!live.cache.rejects_link("pve:lab:602"), "a just-claimed warm guest may have a pending link");
+    assert!(!live.cache.rejects_link("pve:lab:999"));
+    assert!(wanted.iter().all(|w| matches!(w.id.as_str(), "pve:lab:500" | "pve:lab:501" | "pve:lab:502")));
     let kept = format!("{snap:?}{}", serde_json::to_string(&snap).unwrap());
     for secret in ["SECRET", "192.0.2.", "lab.example.com", "arbitrary-", "pvebox-meta", "pvebox-env"] {
         assert!(!kept.contains(secret), "{secret}");
@@ -226,7 +238,7 @@ fn separate_clocks_limits_and_cache_invalidation() {
     http.answer("/cluster/backup", 200, r#"{"data":[]}"#);
     let first = round(&http, &mut live, 0);
     assert_eq!(first.can_start, None);
-    let dc = first.inventory.unwrap();
+    let dc = first.datacenters[0].inventory.clone().unwrap();
     let node = &dc.nodes[0];
     assert_eq!(
         (node.used_ram, node.available_ram, node.allocated_ram, node.running_guests),
@@ -237,32 +249,31 @@ fn separate_clocks_limits_and_cache_invalidation() {
     assert_eq!(dc.storage[0].available, Some(40.));
     assert_eq!(dc.guests[0].covered, Some(false));
     http.asked.lock().unwrap().clear();
-    let second = round(&http, &mut live, 1).inventory.unwrap();
+    let second = round(&http, &mut live, 1).datacenters[0].inventory.clone().unwrap();
     assert_eq!(http.asked(), ["/cluster/resources", "/cluster/status"]);
     assert_eq!(second.guests[0].points.len(), 2);
     assert_eq!(second.guests[0].config_at_ms, Some(NOW));
     assert_eq!(second.storage[0].thin_at_ms, Some(NOW));
     assert_eq!(second.resources_at_ms, NOW + MINUTE);
     http.answer("/nodes/node-a/disks/lvmthin", 500, "SECRET");
-    http.answer("/cluster/status", 403, "SECRET");
-    let later = round(&http, &mut live, 5).inventory.unwrap();
+
+    let later = round(&http, &mut live, 5).datacenters[0].inventory.clone().unwrap();
     assert_eq!(later.storage[0].metadata, None);
     assert_eq!(later.mapping_at_ms, Some(NOW));
-    assert_eq!(later.status_at_ms, None);
-    assert!(later.restricted);
+    assert_eq!(later.status_at_ms, Some(NOW + 5 * MINUTE));
     assert_eq!(later.backups_at_ms, Some(NOW));
     let mut replaced = guest(201, "core");
     replaced["rtime"] = json!(NOW);
     resources(&http, vec![replaced]);
     http.answer("/cluster/backup", 403, "SECRET");
-    let replacement = round(&http, &mut live, 6).inventory.unwrap();
+    let replacement = round(&http, &mut live, 6).datacenters[0].inventory.clone().unwrap();
     assert_eq!(replacement.guests[0].points.len(), 1);
     assert_eq!(replacement.guests[0].covered, None);
     assert_eq!(replacement.guests[0].config_at_ms, Some(NOW + 6 * MINUTE));
     http.answer("/cluster/resources", 595, "SECRET");
     let stale = round(&http, &mut live, 7);
     assert_eq!(stale.status, ComputeProviderStatus::Unreachable);
-    assert_eq!(stale.inventory.unwrap().resources_at_ms, NOW + 6 * MINUTE);
+    assert_eq!(stale.datacenters[0].inventory.clone().unwrap().resources_at_ms, NOW + 6 * MINUTE);
 }
 
 #[test]
@@ -272,7 +283,7 @@ fn clustered_members_and_shared_storage_are_not_summed_or_probed_when_unavailabl
     let store =
         |node, status| json!({"type":"storage","node":node,"storage":"nas-backup","shared":1,"status":status,"disk":15,"maxdisk":100});
     resources(&http, vec![store("node-a", "available"), store("node-b", "unavailable")]);
-    let dc = round(&http, &mut live, 0).inventory.unwrap();
+    let dc = round(&http, &mut live, 0).datacenters[0].inventory.clone().unwrap();
     assert_eq!((dc.clustered, dc.quorate), (Some(true), Some(false)));
     assert_eq!(dc.nodes[2].online, Some(false));
     assert_eq!(dc.storage.len(), 1);
@@ -292,7 +303,7 @@ fn rotating_configs_reach_services_templates_and_the_tail_even_with_failure() {
     resources(&http, rows);
     config(&http, 801, "");
     config(&http, 9100, r#"pvebox-env:{"name":"base","commit":"d00d123"}"#);
-    let dc = round(&http, &mut live, 0).inventory.unwrap();
+    let dc = round(&http, &mut live, 0).datacenters[0].inventory.clone().unwrap();
     assert_eq!(dc.guests[0].onboot, Some(true));
     assert_eq!(dc.guests[1].commit.as_deref(), Some("d00d123"));
     assert_eq!(http.asked().iter().filter(|p| p.ends_with("/config")).count(), 48);
@@ -308,16 +319,16 @@ fn only_new_enabled_scopes_need_an_immediate_read_and_retry_after_still_applies(
     resources(&http, vec![]);
     http.answer("/cluster/status", 429, "SECRET");
     round(&http, &mut live, 0);
-    let id = ComputeProviderId::Proxmox;
+    let id = Connection::Dc("lab".into());
     let mut saved = SavedMonitoring::new(&live.key, live.cache.monitoring().unwrap().clone());
     let state = ComputeState::default();
-    state.lock().providers.insert(id, live);
+    state.lock().providers.insert(id.clone(), live);
     assert!(!set_monitoring(&state, saved.clone()));
-    assert!(state.snapshot(NOW).providers[0].inventory.is_some());
+    assert!(state.snapshot(NOW).providers[0].datacenters[0].inventory.is_some());
 
     saved.policy.service_pools.push("web".into());
     assert!(set_monitoring(&state, saved.clone()));
-    assert!(state.snapshot(NOW).providers[0].inventory.is_none());
+    assert!(state.snapshot(NOW).providers[0].datacenters[0].inventory.is_none());
     assert!(RoundKind::Connect.wanted(Some(Duration::from_secs(1))));
     assert!(!state.lock().providers[&id].due(NOW + MINUTE - 1, true));
     assert!(state.lock().providers[&id].due(NOW + MINUTE, true));
@@ -355,15 +366,17 @@ fn failed_metadata_is_not_a_claim_and_a_real_claim_invalidates_a_standby_immedia
     http.answer("/nodes/node-a/lxc/500/config", 403, "SECRET");
     let failed = round(&http, &mut live, 2);
     assert_eq!(failed.sandboxes.len(), 1);
-    let dc = failed.inventory.unwrap();
+    let dc = failed.datacenters[0].inventory.clone().unwrap();
     assert_eq!(dc.guests[0].role, ProxmoxRole::WarmStandby);
     assert_eq!(dc.guests[0].config_at_ms, None);
     let pending = ComputeClaim {
         provider: ComputeProviderId::Proxmox,
-        sandbox_id: "pve:500".into(),
+        sandbox_id: "pve:lab:500".into(),
         machine: "cam-mbp".into(),
         session: None,
         linked_at_ms: NOW + 2 * MINUTE,
+        guest: None,
+        lease_ms: None,
     };
     let links = wanted_links(ComputeProviderId::Proxmox, &live.sandboxes, std::slice::from_ref(&pending));
     assert!(links.iter().all(|w| w.machine.is_none()));
@@ -372,7 +385,7 @@ fn failed_metadata_is_not_a_claim_and_a_real_claim_invalidates_a_standby_immedia
     resources(&http, vec![claimed]);
     config(&http, 500, r#"pvebox-meta:{"created_at":1800000120,"warm":false,"expires_at":1800003720}"#);
     let claim = round(&http, &mut live, 3);
-    assert!(claim.inventory.unwrap().guests.is_empty());
+    assert!(claim.datacenters[0].inventory.clone().unwrap().guests.is_empty());
     assert_eq!(claim.sandboxes[0].started_at_ms, 1_800_000_120_000);
     assert_eq!(claim.sandboxes[0].auto_stop_seconds, Some(3600));
     let links = wanted_links(ComputeProviderId::Proxmox, &live.sandboxes, &[pending]);
@@ -390,16 +403,16 @@ fn only_complete_enabled_job_scans_can_establish_coverage() {
         http.answer(&format!("/cluster/backup/job-{id}/included_volumes"), 200, r#"{"data":{"children":[]}}"#);
     }
     http.answer("/cluster/backup/job-5/included_volumes", 403, "SECRET_BACKUP_NOTES");
-    let initial = round(&http, &mut live, 0).inventory.unwrap();
+    let initial = round(&http, &mut live, 0).datacenters[0].inventory.clone().unwrap();
     assert_eq!(http.asked().iter().filter(|p| p.ends_with("/included_volumes")).count(), 4);
     assert_eq!(initial.guests[0].covered, None);
-    let failure = round(&http, &mut live, 1).inventory.unwrap();
+    let failure = round(&http, &mut live, 1).datacenters[0].inventory.clone().unwrap();
     assert_eq!(failure.backups_at_ms, None);
     assert_eq!(failure.guests[0].covered, None);
     assert!(!format!("{failure:?}").contains("SECRET"));
     http.answer("/cluster/backup/job-5/included_volumes", 200, r#"{"data":{"children":[]}}"#);
-    assert_eq!(round(&http, &mut live, 20).inventory.unwrap().backups_at_ms, None);
-    let complete = round(&http, &mut live, 21).inventory.unwrap();
+    assert_eq!(round(&http, &mut live, 20).datacenters[0].inventory.clone().unwrap().backups_at_ms, None);
+    let complete = round(&http, &mut live, 21).datacenters[0].inventory.clone().unwrap();
     assert_eq!(complete.backups_at_ms, Some(NOW + 21 * MINUTE));
     assert_eq!(complete.guests[0].covered, Some(false));
 }
@@ -408,17 +421,17 @@ fn only_complete_enabled_job_scans_can_establish_coverage() {
 fn an_unknown_storage_status_is_not_an_outage_and_cached_details_are_not_fresh_evidence() {
     let (http, mut live) = setup();
     resources(&http, vec![json!({"type":"storage","node":"node-a","storage":"nas","shared":1,"status":"unknown"})]);
-    let first = round(&http, &mut live, 0).inventory.unwrap();
+    let first = round(&http, &mut live, 0).datacenters[0].inventory.clone().unwrap();
     assert_eq!(first.storage[0].active, None);
     assert_eq!(first.storage[0].available, None);
     http.answer("/nodes/node-a/storage", 200, r#"{"data":[{"storage":"nas","enabled":1,"active":0,"shared":1,"avail":0}]}"#);
-    let second = round(&http, &mut live, 5).inventory.unwrap();
+    let second = round(&http, &mut live, 5).datacenters[0].inventory.clone().unwrap();
     assert_eq!(second.storage[0].active, None);
-    let down = round(&http, &mut live, 10).inventory.unwrap();
+    let down = round(&http, &mut live, 10).datacenters[0].inventory.clone().unwrap();
     assert_eq!(down.storage[0].active, Some(false));
     assert_eq!(down.storage[0].available, None);
     assert_eq!(down.storage[0].unavailable_nodes, ["node-a"]);
-    let same = round(&http, &mut live, 15).inventory.unwrap();
+    let same = round(&http, &mut live, 15).datacenters[0].inventory.clone().unwrap();
     assert_eq!(same.storage[0].status_at_ms, Some(NOW + 10 * MINUTE));
     assert_eq!(http.asked().iter().filter(|p| *p == "/nodes/node-a/storage").count(), 2);
 }
@@ -432,9 +445,34 @@ fn an_optional_rate_limit_preserves_the_list_and_stops_new_requests() {
     assert_eq!(snapshot.status, ComputeProviderStatus::RateLimited);
     assert_eq!(snapshot.sandboxes.len(), 1);
     assert!(snapshot.sandboxes[0].ttl_unknown);
-    assert!(snapshot.inventory.unwrap().restricted);
+    assert!(snapshot.datacenters[0].inventory.clone().unwrap().restricted);
     assert_eq!(http.asked(), ["/cluster/resources", "/cluster/status"]);
     assert!(!live.due(NOW + 1_000, true));
+}
+
+#[test]
+fn an_omitted_guest_pool_is_not_partial_visibility_but_a_malformed_one_is() {
+    for (pool, partial) in [(None, false), (Some("bad/pool"), true)] {
+        let (http, mut live) = setup();
+        let mut row = json!({"type":"lxc","vmid":201,"node":"node-a","status":"running","maxmem":100});
+        if let Some(pool) = pool {
+            row["pool"] = json!(pool);
+        }
+        http.answer("/cluster/resources?type=vm", 200, json!({"data":[row]}).to_string());
+        resources(&http, vec![row]);
+        let api = ProviderApi::new(&proxmox::Proxmox, &live.key, &http);
+        for monitored in [false, true] {
+            let check = tauri::async_runtime::block_on(proxmox::check_identity(&api, monitored)).unwrap();
+            assert_eq!(check, Some(("dc-a".into(), partial)));
+        }
+        let snapshot = round(&http, &mut live, 0);
+        assert_eq!(snapshot.list_partial, partial);
+        let dc = snapshot.datacenters[0].inventory.as_ref().unwrap();
+        assert_eq!(dc.restricted, partial);
+        assert_eq!(dc.guests[0].role, ProxmoxRole::Unclassified);
+        assert_eq!(dc.guests[0].warning, Some(ProxmoxWarning::MissingPool));
+        assert_eq!(dc.nodes[0].running_guests, (!partial).then_some(1));
+    }
 }
 
 #[test]
@@ -443,7 +481,7 @@ fn a_duplicate_locator_cannot_silently_win_a_role_or_a_link() {
     resources(&http, vec![guest(500, "jobs"), guest(500, "core")]);
     let snapshot = round(&http, &mut live, 0);
     assert!(snapshot.sandboxes.is_empty());
-    assert!(snapshot.inventory.unwrap().restricted);
+    assert!(snapshot.datacenters[0].inventory.clone().unwrap().restricted);
     assert!(live.cache.incomplete());
     assert!(!http.asked().iter().any(|p| p.ends_with("/500/config")));
 }
@@ -458,8 +496,323 @@ fn reserved_storage_space_keeps_its_own_observation_time() {
         r#"{"data":[{"storage":"nas","enabled":1,"active":1,"shared":1,"avail":12,"used":80,"total":100}]}"#,
     );
     round(&http, &mut live, 0);
-    let dc = round(&http, &mut live, 1).inventory.unwrap();
+    let dc = round(&http, &mut live, 1).datacenters[0].inventory.clone().unwrap();
     assert_eq!(dc.storage[0].available, Some(12.));
     assert_eq!(dc.storage[0].space_at_ms, Some(NOW));
     assert_eq!(dc.storage[0].status_at_ms, Some(NOW + MINUTE));
+}
+
+#[test]
+fn the_provider_reports_the_worst_failure_only_when_no_datacenter_can_list() {
+    use ComputeProviderStatus::{LimitsNeedScope, Ok, RateLimited, Refused, Unreachable};
+    for (east, west, expected) in [
+        (Unreachable, Unreachable, Unreachable),
+        (Unreachable, Refused, Refused),
+        (Refused, Unreachable, Refused),
+        (RateLimited, Unreachable, Unreachable),
+        (RateLimited, RateLimited, RateLimited),
+        (Ok, Unreachable, Ok),
+        (Refused, LimitsNeedScope, Ok),
+    ] {
+        let mut inner = Inner::default();
+        for (id, status) in [("east", east), ("west", west)] {
+            let (_, mut live) = setup();
+            live.dc.as_mut().unwrap().dc_id = id.into();
+            live.cache.proxmox.as_mut().unwrap().policy.enabled = false;
+            live.status = status;
+            inner.providers.insert(Connection::Dc(id.into()), live);
+        }
+        let provider = &inner.snapshot(NOW).providers[0];
+        assert_eq!(provider.status, expected);
+        assert_eq!(provider.datacenters[0].status, east);
+        assert_eq!(provider.datacenters[1].status, west);
+    }
+}
+
+#[test]
+fn overlapping_vmids_are_separate_namespaces_and_reuse_cannot_inherit_links() {
+    let mut inner = Inner::default();
+    let provider = ComputeProviderId::Proxmox;
+    for id in ["east", "west"] {
+        let (http, mut live) = setup();
+        live.dc.as_mut().unwrap().dc_id = id.into();
+        live.cache.proxmox.as_mut().unwrap().dc_id = id.into();
+        http.answer("/cluster/status", 200, json!({"data":[{"type":"node","name":"node-a","cluster-id":id,"online":1}]}).to_string());
+        resources(&http, vec![guest(500, "jobs")]);
+        leased_config(&http);
+        round(&http, &mut live, 0);
+        inner.providers.insert(Connection::Dc(id.into()), live);
+    }
+    let snap = inner.snapshot(NOW);
+    assert_eq!(snap.providers.len(), 1);
+    assert_eq!(snap.providers[0].datacenters.len(), 2);
+    assert_eq!(snap.providers[0].sandboxes.len(), 2);
+    assert!(inner.resolve(provider, "pve:500", NOW).unwrap_err().contains("Ambiguous"));
+    assert_eq!(inner.resolve(provider, "pve:east:500", NOW).unwrap(), "pve:east:500");
+    let mut claims: Vec<_> = ["east", "west"]
+        .into_iter()
+        .map(|id| ComputeClaim { provider, ..claim(&format!("pve:{id}:500"), "cam-mbp", Some("session"), NOW) })
+        .collect();
+    let mut east = inner.providers[&Connection::Dc("east".into())].sandboxes.clone();
+    assert!(connections::reconcile(&mut claims, "east", &east, NOW));
+    assert!(claims[0].matches(&east[0]));
+    for field in ["uid", "rtime", "lease"] {
+        let mut next = east[0].clone();
+        let target = next.proxmox_guest.as_mut().unwrap();
+        match field {
+            "uid" => target.uid = Some("new".into()),
+            "rtime" => target.rtime = Some(NOW + 1),
+            _ => next.created_at_ms = NOW + 1,
+        }
+        assert!(!claims[0].matches(&next));
+        let mut copy = claims.clone();
+        connections::reconcile(&mut copy, "east", &[next], NOW + 2);
+        assert_eq!(copy, claims[1..]);
+    }
+    east[0].ttl_unknown = true;
+    assert!(!claims[0].matches(&east[0]));
+    assert!(!connections::reconcile(&mut claims, "east", &east, NOW + CLAIM_GRACE_MS));
+    connections::reconcile(&mut claims, "east", &[], NOW + CLAIM_GRACE_MS);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].sandbox_id, "pve:west:500");
+    let east = inner.providers.get_mut(&Connection::Dc("east".into())).unwrap();
+    east.cache.proxmox.as_mut().unwrap().seen.clear();
+    assert_eq!(inner.resolve(provider, "pve:500", NOW).unwrap(), "pve:west:500");
+    assert!(inner.resolve(provider, "pve:500", NOW + 3 * MINUTE).is_err());
+    let east = inner.providers.get_mut(&Connection::Dc("east".into())).unwrap();
+    east.list_partial = true;
+    assert!(inner.resolve(provider, "pve:500", NOW).is_err());
+    let east = inner.providers.get_mut(&Connection::Dc("east".into())).unwrap();
+    east.list_partial = false;
+    east.rate_limited_until_ms = NOW + MINUTE;
+    assert!(!east.due(NOW, true));
+    east.status = ComputeProviderStatus::RateLimited;
+    assert!(inner.providers[&Connection::Dc("west".into())].due(NOW, true));
+    assert!(inner.resolve(provider, "pve:500", NOW).is_err());
+    inner.providers.remove(&Connection::Dc("east".into()));
+    assert_eq!(inner.resolve(provider, "pve:500", NOW).unwrap(), "pve:west:500");
+}
+
+#[test]
+fn endpoint_failover_never_sums_lists_or_merges_changed_clusters() {
+    struct Pair(ProxmoxFakeHttp, ProxmoxFakeHttp);
+    impl ComputeHttp for Pair {
+        fn get<'a>(
+            &'a self,
+            url: &'a reqwest::Url,
+            auth: &'a str,
+            tls: ComputeTlsMode,
+        ) -> BoxFuture<'a, Result<ComputeReply, ComputeFailure>> {
+            if url.host_str() == Some("lab.example.com") {
+                self.0.get(url, auth, tls)
+            } else {
+                self.1.get(url, auth, tls)
+            }
+        }
+    }
+    let (primary, mut live) = setup();
+    let backup =
+        ProxmoxFakeHttp::new("https://second.example.com/api2/json", "PVEAPIToken=read@lab!local=SECRET", ComputeTlsMode::Strict);
+    let alternate = ComputeKey::new("https://second.example.com|read@lab!local=SECRET|jobs");
+    let dc = live.dc.as_mut().unwrap();
+    dc.endpoints.push(files::Endpoint { id: "alt".into(), key: alternate.clone() });
+    dc.cluster_id = Some("lab-cluster".into());
+    assert!(connections::validate_identity(std::slice::from_ref(dc), None, "lab-cluster").is_err());
+    assert!(connections::validate_identity(&[], Some(dc), "other").is_err());
+    live.cache.proxmox.as_mut().unwrap().cluster_id = dc.cluster_id.clone();
+    primary.answer("/cluster/resources", 500, "SECRET");
+    backup.answer("/cluster/status", 200, r#"{"data":[{"type":"cluster","cluster-id":"lab-cluster"}]}"#);
+    resources(&backup, vec![guest(500, "jobs")]);
+    let http = Pair(primary, backup);
+    let run = |live: &mut Live| {
+        tauri::async_runtime::block_on(connections::read_connection(
+            &proxmox::Proxmox,
+            &live.endpoints(),
+            &http,
+            &live.load_read_at,
+            &mut live.cache,
+        ))
+    };
+    let (key, read) = run(&mut live);
+    assert_eq!(key, alternate);
+    assert_eq!(read.list.unwrap().sandboxes.len(), 1);
+    live.key = key;
+    http.0.asked.lock().unwrap().clear();
+    assert_eq!(run(&mut live).1.list.unwrap().sandboxes.len(), 1);
+    assert!(http.0.asked().is_empty());
+    http.1.answer("/cluster/resources", 429, "SECRET");
+    assert!(matches!(run(&mut live).1.list, Err(ComputeFailure::RateLimited { .. })));
+    assert!(http.0.asked().is_empty());
+    resources(&http.1, vec![guest(900, "jobs")]);
+    http.1.answer("/cluster/status", 200, r#"{"data":[{"type":"node","cluster-id":"other"}]}"#);
+    assert!(run(&mut live).1.list.is_err());
+    assert!(live.summary().unwrap().conflict);
+    assert!(!live.due(NOW, true));
+    assert!(!http.1.asked().iter().any(|p| p.ends_with("/900/config")));
+}
+
+#[test]
+fn a_backup_format_must_match_the_guest_even_without_a_subtype() {
+    let (http, mut live) = setup();
+    let mut vm = guest(202, "core");
+    vm["type"] = json!("qemu");
+    resources(&http, vec![guest(201, "core"), vm]);
+    http.answer("/nodes/node-a/storage", 200, r#"{"data":[{"storage":"vault","shared":1,"active":1,"enabled":1}]}"#);
+    http.answer("/cluster/backup", 200, r#"{"data":[{"id":"daily","enabled":1,"storage":"vault"}]}"#);
+    http.answer(
+        "/cluster/backup/daily/included_volumes",
+        200,
+        json!({"data":{"children":[
+            {"id":201,"type":"lxc","children":[{"included":1}]},
+            {"id":202,"type":"qemu","children":[{"included":1}]}
+        ]}}).to_string(),
+    );
+    for (id, kind, valid, other, pbs) in [
+        (201, "lxc", "tar.zst", "vma.zst", "pbs-vm"),
+        (202, "qemu", "vma.zst", "tar.zst", "pbs-ct"),
+    ] {
+        http.answer(
+            &format!("/nodes/node-a/storage/vault/content?content=backup&vmid={id}"),
+            200,
+            json!({"data":[
+                {"ctime":1799999000,"format":valid},
+                {"ctime":1799999100,"format":other},
+                {"ctime":1799999200,"format":other,"subtype":kind},
+                {"ctime":1799999300,"format":pbs}
+            ]}).to_string(),
+        );
+    }
+    let snapshot = round(&http, &mut live, 0);
+    let guests = &snapshot.datacenters[0].inventory.as_ref().unwrap().guests;
+    assert_eq!(guests.len(), 2);
+    for guest in guests {
+        assert_eq!(guest.backup.as_ref().unwrap().last_at_ms, Some(1_799_999_000_000));
+    }
+}
+
+#[test]
+fn retained_backups_are_scoped_to_registration_and_bulk_tasks_do_not_accuse_a_guest() {
+    let (http, mut live) = setup();
+    let store = |status| json!({"type":"storage","node":"node-a","storage":"vault","status":status,"shared":1});
+    resources(&http, vec![guest(201, "core"), store("available")]);
+    http.answer("/nodes/node-a/storage", 200, r#"{"data":[{"storage":"vault","shared":1,"active":1,"enabled":1}]}"#);
+    http.answer(
+        "/cluster/backup",
+        200,
+        r#"{"data":[{"id":"daily","schedule":"daily","enabled":1,"storage":"vault","notes":"SECRET"}]}"#,
+    );
+    http.answer(
+        "/cluster/backup/daily/included_volumes",
+        200,
+        r#"{"data":{"children":[{"id":201,"type":"lxc","children":[{"included":1}]}]}}"#,
+    );
+    let content = "/nodes/node-a/storage/vault/content?content=backup&vmid=201";
+    http.answer(
+        content,
+        200,
+        json!({"data":[
+            {"ctime":1600000000,"size":5},
+            {"ctime":1799999900,"subtype":"qemu","size":999},
+            {"ctime":1799999000,"size":45,"format":"tar.zst","subtype":"lxc","notes":"SECRET"}
+        ]}).to_string(),
+    );
+    let tasks =
+        |minutes| format!("/nodes/node-a/tasks?typefilter=vzdump&since={}&limit=200", (NOW + minutes * MINUTE) / 1000 - 259200);
+    http.answer(&tasks(0), 200, r#"{"data":[{"id":"","starttime":1799999800,"endtime":1799999900,"status":"SECRET"}]}"#);
+    let read = |live: &mut Live, minute| {
+        let snap = round(&http, live, minute);
+        assert!(!serde_json::to_string(&snap).unwrap().contains("SECRET"));
+        snap.datacenters[0].inventory.as_ref().unwrap().guests[0].backup.clone().unwrap()
+    };
+    let first = read(&mut live, 0);
+    assert_eq!(first.tasks_at_ms, Some(NOW));
+    assert_eq!(first.failed_at_ms, None);
+    assert_eq!(first.last_at_ms, Some(1799999000000));
+    assert_eq!(first.size, Some(45.));
+    assert!(first.daily);
+    read(&mut live, 1);
+    assert_eq!(http.asked().iter().filter(|s| *s == content).count(), 1);
+    http.answer(&tasks(10), 200, r#"{"data":[{"id":"201","starttime":1800000100,"endtime":1800000300,"status":"SECRET_FAILURE"}]}"#);
+    assert_eq!(read(&mut live, 10).failed_at_ms, Some(1800000300000));
+    assert_eq!(http.asked().iter().filter(|s| *s == content).count(), 2);
+    http.answer(&tasks(20),200,r#"{"data":[{"id":"201","starttime":1800000100,"endtime":1800000300,"status":"SECRET_FAILURE"},{"id":201,"starttime":1800000400,"endtime":1800000500,"status":"OK"}]}"#);
+    assert_eq!(read(&mut live, 20).failed_at_ms, None);
+    resources(&http, vec![guest(201, "core"), store("inactive")]);
+    let missing = read(&mut live, 65);
+    assert_eq!(missing.archives_at_ms, None);
+    assert_eq!(missing.tasks_at_ms, None);
+    assert_eq!(http.asked().iter().filter(|s| *s == content).count(), 3);
+    // After the failed task leaves the three-day window, even bulk-only or empty
+    // scans provide fresh evidence that there is no known failed run for this guest.
+    let later = 3 * 24 * 60 + 10;
+    http.answer(&tasks(later), 200, r#"{"data":[{"id":"","starttime":1800259200,"endtime":1800259300,"status":"OK"}]}"#);
+    http.answer(&tasks(later + 10), 200, r#"{"data":[]}"#);
+    for minute in [later, later + 10] {
+        let evidence = read(&mut live, minute);
+        assert_eq!(evidence.tasks_at_ms, Some(NOW + minute * MINUTE));
+        assert_eq!(evidence.failed_at_ms, None);
+    }
+    assert!(!http.asked().iter().any(|p| p.contains("/log")));
+}
+
+#[test]
+fn a_lost_identity_read_keeps_the_last_list_and_checks_only_the_chosen_scope() {
+    let (http, mut live) = setup();
+    resources(&http, vec![guest(500, "jobs")]);
+    let first = round(&http, &mut live, 0);
+    assert_eq!(first.sandboxes[0].id, "pve:lab:500");
+    http.answer("/cluster/status", 403, "SECRET");
+    resources(&http, vec![guest(501, "jobs")]);
+    let stale = round(&http, &mut live, 1);
+    assert_ne!(stale.status, ComputeProviderStatus::Ok);
+    assert_eq!(stale.checked_at_ms, Some(NOW));
+    assert_eq!(stale.sandboxes[0].id, first.sandboxes[0].id);
+    assert!(!http.asked().iter().any(|p| p.ends_with("501/config")));
+    let api = ProviderApi::new(&proxmox::Proxmox, &live.key, &http);
+    let check = |enabled| tauri::async_runtime::block_on(proxmox::check_identity(&api, enabled));
+    http.answer("/cluster/resources?type=vm", 200, r#"{"data":[]}"#);
+    assert_eq!(check(false).unwrap(), None);
+    http.answer("/cluster/status", 200, r#"{"data":[{"type":"node","cluster-id":"dc-a"}]}"#);
+    http.answer("/cluster/resources", 200, r#"{"data":[]}"#);
+    assert_eq!(check(false).unwrap(), Some(("dc-a".into(), false)));
+    assert_eq!(check(true).unwrap(), Some(("dc-a".into(), true)));
+    http.answer("/cluster/resources", 401, "SECRET");
+    assert!(matches!(check(true), Err(ComputeFailure::Refused)));
+}
+
+#[test]
+fn a_shared_backup_store_is_read_once_and_another_dc_never_supplies_evidence() {
+    for (index, time) in [1799999000, 1799999500].into_iter().enumerate() {
+        let (http, mut live) = setup();
+        let id = format!("dc-{index}");
+        live.dc.as_mut().unwrap().dc_id.clone_from(&id);
+        live.cache.proxmox.as_mut().unwrap().dc_id.clone_from(&id);
+        http.answer(
+            "/cluster/status",
+            200,
+            json!({"data":[{"type":"cluster","cluster-id":id},
+            {"type":"node","name":"node-a","online":1},{"type":"node","name":"node-b","online":1}]})
+            .to_string(),
+        );
+        resources(&http, vec![guest(500, "core"), json!({"type":"node","node":"node-b","status":"online"})]);
+        http.answer("/cluster/backup", 200, r#"{"data":[{"id":"day","storage":"vault","enabled":1}]}"#);
+        http.answer(
+            "/cluster/backup/day/included_volumes",
+            200,
+            r#"{"data":{"children":[{"id":500,"type":"lxc","children":[{"included":1}]}]}}"#,
+        );
+        for node in ["node-a", "node-b"] {
+            http.answer(&format!("/nodes/{node}/storage"), 200, r#"{"data":[{"storage":"vault","active":1,"enabled":1,"shared":1}]}"#);
+            http.answer(
+                &format!("/nodes/{node}/storage/vault/content?content=backup&vmid=500"),
+                200,
+                json!({"data":[{"ctime":time,"notes":"SECRET"}]}).to_string(),
+            );
+        }
+        let dc = round(&http, &mut live, 0).datacenters[0].inventory.clone().unwrap();
+        assert_eq!(dc.dc_id, id);
+        assert_eq!(dc.guests[0].backup.as_ref().unwrap().last_at_ms, Some(i64::from(time) * 1000));
+        assert_eq!(http.asked().iter().filter(|p| p.contains("/content?")).count(), 1);
+        assert!(!serde_json::to_string(&dc).unwrap().contains("SECRET"));
+    }
 }

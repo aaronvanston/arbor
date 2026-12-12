@@ -10,7 +10,7 @@ import { savedStore } from './savedStore';
  * names each of them in `accounts` or `machines`. `on` is the machine it happened on when that isn't what it's about
  * (a session's), so narrowing Alerts to a machine finds it without making it about two things.
  */
-export type InfrastructureSubject = { dcId: string; kind: 'dc' | 'service' | 'storage' | 'warm'; id: string };
+export type InfrastructureSubject = { dcId: string; kind: 'dc' | 'node' | 'service' | 'storage' | 'warm' | 'template' | 'environments'; id: string };
 export const infrastructureFocus = (resource: InfrastructureSubject) => `${resource.dcId}/${resource.kind}/${resource.id}`;
 
 export type AlertSubject = {

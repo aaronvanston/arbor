@@ -8,6 +8,7 @@ import { machinesView, sessionsView, type AppView } from '../../navigation';
 import type { ComputePoint, ComputeProviderId, ComputeSandbox } from '../../native/types';
 import { readCommandError } from '../../services/commandError';
 import {
+  ISSUE_LABEL,
   cpuTone,
   formatEndedAgo,
   formatHours,
@@ -26,7 +27,6 @@ import {
   unlinkComputeSandbox,
 } from '../../services/compute';
 import { computeProviderName } from '../../services/computeHint';
-import { ISSUE_LABEL } from '../../services/computeAlerts';
 import { cpuAtLimitForMs, relinkComputeSandbox, sandboxCommands, sessionEndedNoteAtMs } from '../../services/computePage';
 import { HarnessName } from '../identity/Harness';
 import { MachinePill } from '../identity/Identity';

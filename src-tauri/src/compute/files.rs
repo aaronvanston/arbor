@@ -16,7 +16,7 @@ use std::sync::Mutex;
 /// Not in the Keychain: every update re-signs the app, so macOS would ask again after each one and the background
 /// round would stop until someone answered.
 const SECRETS_FILE: &str = "compute-secrets.json";
-const CLAIMS_FILE: &str = "compute-claims.json";
+pub(super) const CLAIMS_FILE: &str = "compute-claims.json";
 static SECRETS_LOCK: Mutex<()> = Mutex::new(());
 static CLAIMS_LOCK: Mutex<()> = Mutex::new(());
 
@@ -41,11 +41,38 @@ impl std::fmt::Debug for ComputeKey {
     }
 }
 
-/// Each connected provider's key.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub(crate) struct ComputeSecrets {
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Endpoint {
+    pub id: String,
+    pub key: ComputeKey,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct Datacenter {
+    pub dc_id: String,
+    pub name: String,
+    pub cluster_id: Option<String>,
+    pub endpoints: Vec<Endpoint>,
     #[serde(default)]
-    pub(crate) keys: BTreeMap<ComputeProviderId, ComputeKey>,
+    pub migrated: bool,
+}
+
+pub(super) fn valid_display_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_alphanumeric() || " -_".contains(c))
+}
+
+pub(super) fn opaque_id() -> Result<String, String> {
+    let mut bytes = [0; 12];
+    getrandom::fill(&mut bytes).map_err(|_| "Couldn't create a connection ID.".to_string())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct ComputeSecrets {
+    version: u8,
+    pub(super) keys: BTreeMap<ComputeProviderId, ComputeKey>,
+    pub(super) datacenters: Vec<Datacenter>,
 }
 
 pub(crate) fn secrets_path() -> Result<PathBuf, String> {
@@ -58,33 +85,86 @@ pub(crate) fn claims_path() -> Result<PathBuf, String> {
 
 /// The saved keys, or none before the first is saved.
 pub(crate) fn read_secrets(path: &Path) -> Result<ComputeSecrets, String> {
-    let content = match fs::read(path) {
-        Ok(content) => content,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ComputeSecrets::default()),
-        Err(error) => return Err(format!("Couldn’t read the saved Compute keys in {}: {error}", path_to_string(path))),
-    };
-    // serde's reason can quote the file, so it's left out.
-    serde_json::from_slice(&content).map_err(|_| {
-        format!("The saved Compute keys in {} can’t be read. Delete the file and connect again.", path_to_string(path))
-    })
+    let _guard = SECRETS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (file, migrated) = load(path)?;
+    if migrated {
+        save(path, &file)?;
+    }
+    Ok(file)
 }
 
-/// Saves `key` for `provider`, or forgets it when `key` is None.
-pub(crate) fn save_key(path: &Path, provider: ComputeProviderId, key: Option<&ComputeKey>) -> Result<(), String> {
-    let _guard = SECRETS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut secrets = read_secrets(path)?;
-    match key {
-        Some(key) => {
-            secrets.keys.insert(provider, key.clone());
+// Allocate the legacy namespace once, under the same lock as every save. Never overwrite an
+// unknown future format, even when the only change requested is a Boat key rotation.
+fn load(path: &Path) -> Result<(ComputeSecrets, bool), String> {
+    let content = match fs::read(path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok((ComputeSecrets { version: 2, ..Default::default() }, false))
         }
-        None => {
-            if secrets.keys.remove(&provider).is_none() {
-                return Ok(());
-            }
+        Err(error) => return Err(format!("Couldn’t read the saved Compute keys in {}: {error}", path_to_string(path))),
+    };
+    let invalid = || format!("The saved Compute keys in {} can’t be read. Check the file version.", path_to_string(path));
+    let mut file: ComputeSecrets = serde_json::from_slice(&content).map_err(|_| invalid())?;
+    let migrated = file.version < 2;
+    if file.version > 2 || (migrated && !file.datacenters.is_empty()) {
+        return Err(invalid());
+    }
+    if let Some(key) = file.keys.remove(&ComputeProviderId::Proxmox) {
+        if !migrated {
+            return Err(invalid());
+        }
+        file.datacenters.push(Datacenter {
+            dc_id: opaque_id()?,
+            name: "Proxmox".into(),
+            cluster_id: None,
+            endpoints: vec![Endpoint { id: opaque_id()?, key }],
+            migrated: true,
+        });
+    }
+    for (i, dc) in file.datacenters.iter().enumerate() {
+        if dc.endpoints.is_empty()
+            || dc.endpoints.len() > 8
+            || dc.endpoints.iter().enumerate().any(|(j, endpoint)| {
+                !super::proxmox::valid_pool(&endpoint.id) || dc.endpoints[..j].iter().any(|e| e.id == endpoint.id)
+            })
+            || (dc.migrated && file.datacenters[..i].iter().any(|d| d.migrated))
+            || (dc.cluster_id.is_none() && (!dc.migrated || file.datacenters.len() != 1 || dc.endpoints.len() != 1))
+            || !valid_display_name(&dc.name)
+            || !super::proxmox::valid_pool(&dc.dc_id)
+            || file.datacenters[..i].iter().any(|d| d.dc_id == dc.dc_id || (d.cluster_id.is_some() && d.cluster_id == dc.cluster_id))
+        {
+            return Err(invalid());
         }
     }
-    let content = serde_json::to_vec_pretty(&secrets).map_err(|_| "Failed to serialize the Compute keys".to_string())?;
-    write_private(path, SECRETS_FILE, &content).map_err(|error| format!("Couldn't save the Compute keys to {}: {error}", path_to_string(path)))
+    file.version = 2;
+    Ok((file, migrated))
+}
+
+fn save(path: &Path, secrets: &ComputeSecrets) -> Result<(), String> {
+    let content = serde_json::to_vec_pretty(secrets).map_err(|_| "Failed to serialize the Compute keys".to_string())?;
+    write_private(path, SECRETS_FILE, &content)
+        .map_err(|error| format!("Couldn't save the Compute keys to {}: {error}", path_to_string(path)))
+}
+
+pub(super) fn update_secrets(path: &Path, change: impl FnOnce(&mut ComputeSecrets) -> Result<(), String>) -> Result<(), String> {
+    let _guard = SECRETS_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let (mut file, _) = load(path)?;
+    change(&mut file)?;
+    save(path, &file)
+}
+
+pub(crate) fn save_key(path: &Path, provider: ComputeProviderId, key: Option<&ComputeKey>) -> Result<(), String> {
+    update_secrets(path, |file| {
+        if provider == ComputeProviderId::Proxmox {
+            return Err("Choose a datacenter first.".into());
+        }
+        if let Some(key) = key {
+            file.keys.insert(provider, key.clone());
+        } else {
+            file.keys.remove(&provider);
+        }
+        Ok(())
+    })
 }
 
 /// A link an agent recorded: this machine, and maybe this session, started this sandbox.
@@ -97,6 +177,10 @@ pub(crate) struct ComputeClaim {
     #[serde(default)]
     pub(crate) session: Option<String>,
     pub(crate) linked_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) guest: Option<super::ProxmoxGuestRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) lease_ms: Option<i64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -117,10 +201,7 @@ pub(crate) fn read_claims(path: &Path) -> Result<Vec<ComputeClaim>, String> {
 }
 
 /// Changes the links under the lock and saves them when `change` says it changed something. Returns them as saved.
-pub(crate) fn update_claims(
-    path: &Path,
-    change: impl FnOnce(&mut Vec<ComputeClaim>) -> bool,
-) -> Result<Vec<ComputeClaim>, String> {
+pub(crate) fn update_claims(path: &Path, change: impl FnOnce(&mut Vec<ComputeClaim>) -> bool) -> Result<Vec<ComputeClaim>, String> {
     let _guard = CLAIMS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut claims = read_claims(path)?;
     if change(&mut claims) {
@@ -182,6 +263,49 @@ mod tests {
     }
 
     #[test]
+    fn legacy_file_migrates_once_without_losing_boat_or_exposing_endpoints() {
+        for version in ["", "\"version\":1,"] {
+            let dir = temp_dir("migration");
+            let path = dir.join(SECRETS_FILE);
+            fs::write(
+                &path,
+                format!(
+                    r#"{{{version}"keys":{{"boat":"SECRET_BOAT","proxmox":"https://a.example.com|reader@lab!audit=SECRET_PVE"}}}}"#
+                ),
+            )
+            .unwrap();
+            let first = read_secrets(&path).unwrap();
+            let dc = &first.datacenters[0];
+            assert!(dc.migrated && dc.cluster_id.is_none());
+            assert!(dc.endpoints[0].key.expose().ends_with("SECRET_PVE"));
+            assert_eq!(first.keys[&ComputeProviderId::Boat].expose(), "SECRET_BOAT");
+            assert!(!format!("{first:?}").contains("SECRET"));
+            assert!(!format!("{first:?}").contains("example.com"));
+            let raw: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            assert_eq!(raw["version"], 2);
+            assert!(raw["keys"].get("proxmox").is_none());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            }
+            let links = dir.join(CLAIMS_FILE);
+            fs::write(&links, r#"{"claims":[{"provider":"proxmox","sandboxId":"pve:500","machine":"cam-mbp","linkedAtMs":45}]}"#)
+                .unwrap();
+            let state = crate::compute::ComputeState::default();
+            state.load_saved_keys(&path).unwrap();
+            assert_eq!(read_claims(&links).unwrap()[0].sandbox_id, format!("pve:{}:500", dc.dc_id));
+            assert_eq!(state.snapshot(50).providers.len(), 2);
+            assert!(!serde_json::to_string(&state.snapshot(50)).unwrap().contains("SECRET"));
+            save_key(&path, ComputeProviderId::Boat, None).unwrap();
+            assert_eq!(&read_secrets(&path).unwrap().datacenters[0], dc);
+            fs::write(&path, r#"{"version":3,"keys":{}}"#).unwrap();
+            assert!(save_key(&path, ComputeProviderId::Boat, None).is_err());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
     fn the_key_file_is_only_yours_and_forgetting_a_key_removes_it() {
         let dir = temp_dir("secrets");
         let path = dir.join(SECRETS_FILE);
@@ -223,6 +347,8 @@ mod tests {
             machine: "cam-mbp".into(),
             session: Some("s-1".into()),
             linked_at_ms: 5,
+            guest: None,
+            lease_ms: None,
         };
         let saved = update_claims(&path, |claims| {
             claims.push(claim.clone());

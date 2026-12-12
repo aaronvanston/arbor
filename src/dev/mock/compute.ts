@@ -6,7 +6,7 @@
  */
 import { emit } from '@tauri-apps/api/event';
 import type { ComputeCommands } from '../../native/compute';
-import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot, ProxmoxMonitoring } from '../../native/types';
+import type { CommandError, ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot, ProxmoxDatacenter, ProxmoxMonitoring } from '../../native/types';
 import { COMPUTE_HINT_KEY, COMPUTE_PROVIDER_IDS, COMPUTE_UPDATED_EVENT, parseComputeHint } from '../../services/computeHint';
 import type { CommandAnswers } from './answers';
 import { computeScenarioSnapshot, isComputeScenario, mockDatacenter, mockHistory, mockProxmoxProvider, type ComputeScenario } from './computeScenarios';
@@ -25,7 +25,9 @@ export const computeFlagProviders = (scenario: ComputeScenario | null): ComputeP
   return ['boat'];
 };
 
-let monitoring: ProxmoxMonitoring | undefined;
+const monitoring = new Map<string, ProxmoxMonitoring>();
+let edited: ProxmoxDatacenter[] | undefined;
+let sequence = 0;
 let scenario: ComputeScenario | null = null;
 /** Providers connected in this load; overrides the initial scenario once Connect or Disconnect is used. */
 let connectedOverride: Set<ComputeProviderId> | null = null;
@@ -59,9 +61,13 @@ function activeProviders(now: number): ComputeProviderSnapshot[] {
 
 // Like a native snapshot, a link event or a second get carries the same observation clock.
 let observedAt = Date.now();
-function monitoredInventory(provider: ComputeProviderSnapshot, policy: ProxmoxMonitoring) {
+function monitoredInventory(provider: ProxmoxDatacenter, policy: ProxmoxMonitoring) {
   if (!policy.enabled) return null;
-  const inventory = provider.inventory ?? mockDatacenter('dc', observedAt).inventory;
+  const inventory = provider.inventory ?? mockDatacenter('dc', observedAt).datacenters[0]?.inventory ?? null;
+  if (inventory) {
+    inventory.dcId = provider.dcId;
+    for (const guest of inventory.guests) guest.target.dcId = provider.dcId;
+  }
   if (inventory && !policy.servicePools.includes('core')) {
     for (const guest of inventory.guests) {
       if (guest.role === 'service') {
@@ -79,10 +85,11 @@ function snapshot(): ComputeSnapshot {
   return {
     providers: activeProviders(now).map((provider) => ({
       ...provider,
-      ...(provider.id === 'proxmox' && monitoring ? {
-        monitoring, inventory: monitoredInventory(provider, monitoring),
-      } : {}),
-      sandboxes: provider.sandboxes.map((sandbox) => (unlinked.has(`${provider.id}/${sandbox.id}`) ? { ...sandbox, machine: null, session: null, linkedBy: null, linkProblem: 'notLinked', forgotten: null, forgottenHeld: false } : sandbox)),
+      datacenters: (provider.id === 'proxmox' && edited ? edited : provider.datacenters).map((dc) => {
+        const policy = monitoring.get(dc.dcId);
+        return policy ? { ...dc, monitoring: policy, inventory: monitoredInventory(structuredClone(dc), policy) } : dc;
+      }),
+      sandboxes: provider.sandboxes.filter((s) => provider.id !== 'proxmox' || !edited || edited.some((dc) => s.id.startsWith(`pve:${dc.dcId}:`))).map((sandbox) => (unlinked.has(`${provider.id}/${sandbox.id}`) ? { ...sandbox, machine: null, session: null, linkedBy: null, linkProblem: 'notLinked', forgotten: null, forgottenHeld: false } : sandbox)),
     })),
   };
 }
@@ -150,9 +157,35 @@ export const computeAnswers: CommandAnswers<ComputeCommands> = {
     announce();
     return snapshot();
   },
-  set_proxmox_monitoring: ({ policy }) => {
+  configure_proxmox: ({ change }) => {
+    if (connectFlag === 'refused' || connectFlag === 'unreachable') throw { kind: connectFlag, message: 'Connection failed.' };
+    if (connectFlag === 'duplicate') throw { kind: 'changed', message: 'This cluster is already connected.' };
+    if (connectFlag === 'partial') throw { kind: 'failed', message: 'Partial visibility. Check token permissions.' };
+    edited ??= snapshot().providers.find((p) => p.id === 'proxmox')?.datacenters ?? [];
+    if (change.kind === 'add') {
+      const dc = mockProxmoxProvider(observedAt).datacenters[0];
+      if (dc) edited.push({ ...dc, name: change.name, dcId: edited.length ? `new-${++sequence}` : dc.dcId });
+    } else {
+      const dc = edited.find((d) => d.dcId === change.dcId);
+      if (!dc) throw { kind: 'changed', message: 'Datacenter disconnected.' };
+      if (change.kind === 'alternate') dc.endpointIds.push(`endpoint-${++sequence}`);
+      if (change.kind === 'replace') { dc.conflict = false; dc.status = 'ok'; }
+      if (change.kind === 'check' && dc.inventory?.restricted) throw { kind: 'failed', message: 'Partial visibility. Check token permissions.' };
+      if (change.kind === 'check' && dc.conflict) throw { kind: 'changed', message: 'Cluster ID changed.' };
+      if (change.kind === 'disconnect') {
+        dc.endpointIds = dc.endpointIds.filter((id) => change.endpointId && id !== change.endpointId);
+        if (!dc.endpointIds.length) edited = edited.filter((d) => d !== dc);
+        else dc.activeEndpoint = dc.endpointIds[0] ?? dc.activeEndpoint;
+      }
+    }
+    if (edited.length) ensureOverride().add('proxmox'); else ensureOverride().delete('proxmox');
+    followRounds();
+    announce();
+    return snapshot();
+  },
+  set_proxmox_monitoring: ({ dcId, policy }) => {
     if (params.get('dcerror') === 'save') throw { kind: 'failed' };
-    monitoring = policy;
+    monitoring.set(dcId, policy);
     announce();
     return snapshot();
   },

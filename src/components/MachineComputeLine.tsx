@@ -1,8 +1,7 @@
 import { useI18n } from '../i18n';
 import { computeByMachineView, type AppView } from '../navigation';
-import { useComputeSelect } from '../services/compute';
+import { useComputeSelect, sandboxesStartedOn } from '../services/compute';
 import { useConnectedComputeProviders } from '../services/computeHint';
-import { sandboxesStartedOn } from '../services/computeHome';
 import { ArrowUpRight, Cloud } from './ui/icons';
 
 /**

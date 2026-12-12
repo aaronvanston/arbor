@@ -3,6 +3,7 @@ import { useI18n } from '../../i18n';
 import { cn } from '../../lib/utils';
 import type { ComputePoint, ComputeSandbox } from '../../native/types';
 import {
+  ISSUE_LABEL,
   formatEndedAgo,
   sandboxFlags,
   sandboxTone,
@@ -10,7 +11,6 @@ import {
   type ComputeTone,
   type SandboxFlag,
 } from '../../services/compute';
-import { ISSUE_LABEL } from '../../services/computeAlerts';
 import { HarnessName } from '../identity/Harness';
 import { MachinePill } from '../identity/Identity';
 import { Badge } from '../ui/badge';

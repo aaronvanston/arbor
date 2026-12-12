@@ -1,17 +1,34 @@
-import type { ComputeProviderSnapshot, ComputeSnapshot } from '../native/types';
+import type { ProxmoxDatacenter, ComputeSnapshot } from '../native/types';
 import type { InfrastructureSubject } from './alertHistory';
 import { providerStale, RATE_LIMITED_STALE_MS } from './compute';
-import { backupExempt, memoryShare, serviceId, storageId, warmCapacity } from './proxmox';
+import { backupExempt, memoryShare, serviceId, storageId, staleBackup, templateParity, warmCapacity } from './proxmox';
 
 const MINUTE = 60_000;
 const PREFIX = 'proxmox:infrastructure:';
+// Failure backoff reaches ten minutes; identical snapshots in between don't wake the alert engine.
+export const ENDPOINT_GAP_MS = 11 * MINUTE;
 
-type Condition = 'stopped' | 'memory' | 'data' | 'metadata' | 'space' | 'unavailable' | 'warm' | 'backup' | 'quorum';
+type Condition =
+  | 'stopped'
+  | 'memory'
+  | 'data'
+  | 'metadata'
+  | 'space'
+  | 'unavailable'
+  | 'warm'
+  | 'backup'
+  | 'quorum'
+  | 'backupFailed'
+  | 'backupStale'
+  | 'parity'
+  | 'offline'
+  | 'endpoint';
 type Level = 'warning' | 'critical';
 export type InfrastructureProblem = {
   kind: 'infrastructure';
   provider: 'proxmox';
   condition: Condition;
+  runAtMs?: number;
   level: Level;
   resource: InfrastructureSubject;
   name: string;
@@ -19,6 +36,7 @@ export type InfrastructureProblem = {
 
 type Reading = {
   condition: Condition;
+  runAtMs?: number;
   resource: InfrastructureSubject;
   name: string;
   at: number;
@@ -36,25 +54,41 @@ export type InfrastructureHistory = Map<string, Streak>;
 
 const identity = (resource: InfrastructureSubject, condition: Condition) =>
   `${PREFIX}${resource.dcId}:${resource.kind}:${resource.id}:${condition}`;
-export const infrastructureKey = (problem: InfrastructureProblem) => `${identity(problem.resource, problem.condition)}:${problem.level}`;
+const incident = (problem: Pick<InfrastructureProblem, 'resource' | 'condition' | 'runAtMs'>) =>
+  identity(problem.resource, problem.condition) + (problem.runAtMs ? `:${problem.runAtMs}` : '');
+export const infrastructureKey = (problem: InfrastructureProblem) => `${incident(problem)}:${problem.level}`;
 export const infrastructureAlert = (key: string) => key.startsWith(PREFIX);
 
 /** Each reading has the clock of the source it judges. An unavailable source gives no reading,
  * including no recovery. Local link/unlink events carry the same clocks as the previous round. */
-function readings(provider: ComputeProviderSnapshot, now: number): Reading[] {
+function readings(provider: ProxmoxDatacenter, now: number): Reading[] {
   const dc = provider.inventory;
   const policy = provider.monitoring;
-  if (!dc || !policy?.enabled || providerStale(provider, now) || now - dc.resourcesAtMs > RATE_LIMITED_STALE_MS) return [];
   const result: Reading[] = [];
+  if (!policy.enabled) return result;
+  if (provider.attemptedAtMs && (provider.status === 'ok' || provider.status === 'unreachable')) {
+    result.push({
+      resource: { dcId: provider.dcId, kind: 'dc', id: provider.dcId },
+      name: provider.name,
+      condition: 'endpoint',
+      at: provider.attemptedAtMs,
+      maxGap: ENDPOINT_GAP_MS,
+      warning: provider.status === 'unreachable',
+      warnMinutes: 5,
+      critical: false,
+      clear: provider.status === 'ok',
+    });
+  }
+  if (!dc || provider.conflict || providerStale(provider, now) || now - dc.resourcesAtMs > RATE_LIMITED_STALE_MS) return result;
   const at = dc.resourcesAtMs;
   const status = dc.statusAtMs;
   const resource = (kind: InfrastructureSubject['kind'], id: string): InfrastructureSubject => ({ dcId: dc.dcId, kind, id });
   const maxGap = RATE_LIMITED_STALE_MS;
-  if (status === null || now - status > maxGap) return [];
+  if (status === null || now - status > maxGap) return result;
   if (dc.clustered && dc.quorate !== null) {
     result.push({
       resource: resource('dc', dc.dcId),
-      name: dc.name ?? dc.dcId,
+      name: provider.name,
       condition: 'quorum',
       at: status,
       maxGap,
@@ -66,6 +100,34 @@ function readings(provider: ComputeProviderSnapshot, now: number): Reading[] {
   }
   if (dc.clustered && dc.quorate === false) return result;
   const online = new Set(dc.nodes.filter((node) => node.online === true).map((node) => node.name));
+  for (const node of dc.nodes) {
+    if (node.online === null || !dc.clustered) continue;
+    result.push({
+      resource: resource('node', node.name),
+      name: node.name,
+      condition: 'offline',
+      at: status,
+      maxGap,
+      warning: false,
+      critical: !node.online,
+      criticalMinutes: 5,
+      clear: node.online,
+    });
+  }
+  for (const group of templateParity(dc)) {
+    if (!group.nodes.length || group.nodes.some((n) => n.status === 'unknown') || online.size !== dc.nodes.length) continue;
+    result.push({
+      resource: resource('template', group.id),
+      name: group.id,
+      condition: 'parity',
+      at: Math.min(...group.nodes.map((n) => n.at)),
+      maxGap: 65 * MINUTE,
+      warning: group.degraded,
+      critical: false,
+      clear: !group.degraded,
+      twice: true,
+    });
+  }
   for (const guest of dc.guests) {
     if (guest.role !== 'service' || !guest.node || !online.has(guest.node)) continue;
     const base = { resource: resource('service', serviceId(guest)), name: guest.name, at, maxGap };
@@ -86,6 +148,40 @@ function readings(provider: ComputeProviderSnapshot, now: number): Reading[] {
       });
     }
     if (guest.covered !== null && dc.backupsAtMs !== null && !backupExempt(guest, policy)) {
+      const evidence = guest.backup;
+      if (guest.covered && evidence?.tasksAtMs) {
+        result.push({
+          ...base,
+          condition: 'backupFailed',
+          runAtMs: evidence.failedAtMs ?? undefined,
+          at: evidence.tasksAtMs,
+          maxGap: 16 * MINUTE,
+          warning: !!evidence.failedAtMs,
+          critical: false,
+          clear: !evidence.failedAtMs,
+          twice: true,
+        });
+      }
+      const stale = staleBackup(guest);
+      if (
+        stale !== null &&
+        evidence?.archivesAtMs &&
+        evidence.stores.length &&
+        evidence.stores.every((name) =>
+          dc.storage.some((s) => s.name === name && s.enabled && s.active && (s.shared || s.nodes.includes(guest.node ?? ''))),
+        )
+      ) {
+        result.push({
+          ...base,
+          condition: 'backupStale',
+          at: evidence.archivesAtMs,
+          maxGap: 65 * MINUTE,
+          warning: !!stale,
+          critical: stale === 'critical',
+          clear: !stale,
+          twice: true,
+        });
+      }
       result.push({
         ...base,
         at: dc.backupsAtMs,
@@ -166,14 +262,14 @@ function readings(provider: ComputeProviderSnapshot, now: number): Reading[] {
 
 /** A replaced service or removed target is no longer monitored. Missing evidence (including
  * a lost storage read) is different: keep those incidents through outages and restarts. */
-function openIncidents(provider: ComputeProviderSnapshot | undefined, alerted: readonly string[], now: number) {
-  const policy = provider?.monitoring;
+function openIncidents(provider: ProxmoxDatacenter, alerted: readonly string[], now: number) {
+  const policy = provider.monitoring;
   const open = new Set<string>();
-  if (!provider || !policy?.enabled) return open;
+  if (!policy.enabled) return open;
   const dc = provider.inventory;
   const complete = dc && !dc.restricted && !providerStale(provider, now) && now - dc.resourcesAtMs <= RATE_LIMITED_STALE_MS;
   for (const key of alerted) {
-    if (!infrastructureAlert(key)) continue;
+    if (!key.startsWith(`${PREFIX}${provider.dcId}:`)) continue;
     if (!dc) {
       open.add(key);
       continue;
@@ -185,7 +281,7 @@ function openIncidents(provider: ComputeProviderSnapshot | undefined, alerted: r
     if (complete && rest.startsWith('service:')) {
       const guest = dc.guests.find((g) => rest.startsWith(`service:${serviceId(g)}:`));
       if (!guest || (guest.role !== 'service' && guest.role !== 'unclassified')) continue;
-      if (rest.endsWith(':backup:warning') && backupExempt(guest, policy)) continue;
+      if (/:backup(?:Stale|Failed)?:/.test(rest) && backupExempt(guest, policy)) continue;
     }
     open.add(key);
   }
@@ -204,12 +300,12 @@ export function nextInfrastructure(
   const history: InfrastructureHistory = new Map();
   const alert: InfrastructureProblem[] = [];
   const provider = snapshot.providers.find((p) => p.id === 'proxmox');
-  const open = openIncidents(provider, alerted, now);
-  if (!provider) return { history, alert, open };
-  for (const sample of readings(provider, now)) {
+  const dcs = provider?.datacenters ?? [];
+  const open = new Set(dcs.flatMap((dc) => [...openIncidents(dc, alerted, now)]));
+  for (const sample of dcs.flatMap((dc) => readings(dc, now))) {
     const { resource, condition, name, at, maxGap } = sample;
     if (at < settledSince || at > now || now - at > maxGap) continue;
-    const id = identity(resource, condition);
+    const id = incident(sample);
     const last = previous.get(id);
     if (last && at <= last.at) {
       history.set(id, last);
@@ -222,14 +318,30 @@ export function nextInfrastructure(
     if (sample.clear && before?.good) {
       open.delete(`${id}:warning`);
       open.delete(`${id}:critical`);
+      if (condition === 'backupFailed') {
+        for (const key of open) if (key.startsWith(`${id}:`)) open.delete(key);
+      }
     }
     const sustained = (start: number | undefined, minutes = 0) =>
       start !== undefined && (sample.twice ? at > start : at - start >= minutes * MINUTE);
     const level = sustained(critical, sample.criticalMinutes) ? 'critical' : sustained(warning, sample.warnMinutes) ? 'warning' : null;
     if (!level || open.has(`${id}:critical`) || open.has(`${id}:${level}`)) continue;
     open.delete(`${id}:warning`);
+    // A new confirmed failure replaces the previous run for this service, not another DC's.
+    if (sample.runAtMs) {
+      const prefix = `${identity(resource, condition)}:`;
+      for (const key of open) if (key.startsWith(prefix)) open.delete(key);
+    }
     open.add(`${id}:${level}`);
-    alert.push({ kind: 'infrastructure', provider: 'proxmox', resource, condition, name, level });
+    alert.push({
+      kind: 'infrastructure',
+      provider: 'proxmox',
+      resource,
+      condition,
+      name,
+      level,
+      ...(sample.runAtMs ? { runAtMs: sample.runAtMs } : {}),
+    });
   }
   return { history, alert, open };
 }

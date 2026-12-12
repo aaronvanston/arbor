@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { providerTone } from '../src/services/computeGlance';
 import { emit } from '@tauri-apps/api/event';
 import { clearMocks } from '@tauri-apps/api/mocks';
 import { mockCommands } from '../src/dev/mock/answers';
@@ -17,7 +18,6 @@ import {
   planHoursGone,
   planHoursGoneLastSaid,
   planHoursTone,
-  providerTone,
   startsBlockedNow,
   resetComputeStore,
   runningCount,

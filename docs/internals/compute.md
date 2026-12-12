@@ -51,17 +51,23 @@ volume is evidence of coverage, not of a successful backup. An incomplete scan c
 
 ## Proxmox scope
 
-The sandbox-only connection reads no infrastructure. Monitor infrastructure is a local policy in config.toml, bound to
-a fingerprint of the origin so changing servers doesn't carry consent across. With it on, one resource list supplies
+One sidebar provider can have several datacenters. Each has its own scheduler state, observation clocks, claims and
+monitoring policy in config.toml. The old origin fingerprint applies only to the migrated connection. Sandbox-only
+reads check cluster identity but don’t collect infrastructure. An alternate must match the pinned cluster ID and pool.
+A changed identity pauses the connection until the user removes or replaces the endpoint; never guess continuity from
+names or VMIDs. Only one endpoint supplies a list; a rate limit applies across all of them. With monitoring on, one resource list supplies
 both projections. Only the sandbox pool can supply sandboxes, never templates, warm standbys or ambiguous guests. The
 separate inventory can't enter counts, ownership or forgotten checks. A missing lease read isn't disabled auto-stop.
 Headroom reports observed memory, not a promise that placement will succeed.
 
 The list, membership, configs, thin pools, storage and backup jobs have independent observation times. Storage details
 can activate a store, so known outages aren't probed. Reused readings and link events don't advance an incident or
-clear it. The window measures sustained conditions between distinct successes from the relevant source, suppresses
-descendant failures during a parent outage and requires two good readings for recovery. Missing backup coverage is
-history-only.
+clear it. The background monitor measures sustained conditions between distinct successes from the relevant source,
+suppresses descendant failures during a parent outage and requires two good readings for recovery. Missing backup
+coverage and template parity are history-only. A task with no single guest ID can invalidate cached archive evidence
+but cannot identify a failed service. Storage content reads require positive availability and use only archives from
+the current registration. A complete scan with no matching archive counts from registration for daily jobs; an
+incomplete scan says nothing about lateness.
 
 ## What's kept
 
@@ -70,7 +76,10 @@ dropped when a sandbox leaves the list or its provider is disconnected, so a res
 sit beside config.toml (`compute/files.rs`): `compute-secrets.json`, the keys, and `compute-claims.json`, the links.
 Both are written like the phone alert secrets, 0600 and atomically under a lock. The keys aren't in the Keychain
 because every update re-signs the app and macOS would ask again, stopping the background round until someone answered.
-Disconnecting forgets the key and the snapshot but keeps the links.
+Disconnecting forgets the key and the snapshot but keeps the links. Version 2 keeps Boat’s key and assigns opaque
+IDs to Proxmox datacenters and endpoints. The original datacenter alone inherits unqualified links. New links use
+`pve:<dc-id>:<vmid>`; only link and unlink resolve a short ID, and only if unambiguous. A pending link needs a known lease
+and cannot predate the registration or the lease. A changed incarnation cannot inherit attribution or load history.
 
 ## Linking a sandbox to what started it
 
@@ -92,19 +101,17 @@ still run. Busy means the newest 15 readings from the last 20 minutes, at least 
 vCPUs. With fewer readings (monitoring off, a key that can't read load, just started) Arbor can't tell, and the rules
 apply as they are.
 
-## Alerts are the window's, from Rust's round
+## Alerts run independently of the window
 
-Rust reads the providers whether or not the window is open, and the window, which is the background service even when
-closed (see [the hidden window](overview.md#the-hidden-window)), turns each snapshot into alerts:
-`services/computeAlerts.ts` is a pure function of the snapshot, and `components/ComputeAlerts.tsx` runs it through
-`notify()`, like every other alert, so they reach the Mac, the phone and the alert history with the same folding and
-preferences. Which problems were alerted is kept in localStorage, so a restart or a background reload doesn't alert
-them again. A provider whose round can't judge a problem keeps what was alerted for it: one not read yet since launch
+Rust sends `compute-updated` to the background service even with the window closed. `ComputeMonitor` uses the
+bundled `ComputeAlerts` there, not the lazy import the browser mock uses. Both run the same rules and deliver through
+`notify()`. The service saves incident keys across restarts, not observation streaks: time away can't count toward a
+sustained failure. A provider whose round can't judge a problem keeps what was alerted for it: one not read yet since launch
 (Rust lists it `ok` with nothing in it until its first round), one not answering, or one whose asking Arbor to slow
 down has kept its list from being read for more than a couple of rounds. Otherwise the first real round after a
 restart or a blip would alert every lasting problem again. A slow-down over CPU and memory reads alone, with the list
 fresh, judges everything: only the busy exception leans on those reads, and it lapses by itself once they're twenty
-minutes old. Rust marks a sandbox that busy alone keeps from looking forgotten (`forgottenHeld`), and the window keeps
+minutes old. Rust marks a sandbox that busy alone keeps from looking forgotten (`forgottenHeld`), and the monitor keeps
 what was alerted for it while that holds, so one whose CPU hovers at the busy line is said once and not each time it
 goes quiet. Anything else that clears the flag ends the alert.
 

@@ -38,8 +38,11 @@
  * `?page=automation:arbor:sentry-watch` starts on one automation's page (any id the Automations list has);
  * `?page=pool:mock-builds` starts on one pool's page (with `?runs=failed`, its runs that went wrong);
  * `?page=compute` starts on Compute, `?page=compute:boat` or `?page=compute:proxmox` on one provider's sandboxes and
- * `?page=compute:boat:bx_4k2m9xqa` or `?page=compute:proxmox:pve:500` on one sandbox's page (with a `?compute=` scenario that has a provider connected);
+ * `?page=compute:boat:bx_4k2m9xqa` or `?page=compute:proxmox:pve:dc-a:500` on one sandbox's page (with a `?compute=` scenario that has a provider connected);
  * `?dcerror=save|open` fails a monitoring save or opening a guest. `dc-restricted` also leaves sandbox auto-stop unknown.
+ * `?compute=dc-multi` has two standalone datacenters with VMID 500. `dc-failed-backup`, `dc-stale-backup`, `dc-no-archives`, `dc-parity`,
+ * `dc-offline`, `dc-failover` and `dc-conflict` exercise evidence, rollout and endpoint states. `?computeconnect=duplicate`
+ * or `?computeconnect=partial` exercises connection errors.
  * `?compute=dc` enables Proxmox infrastructure. `dc-pending` waits for its first read. `dc-warm`, `dc-stopped`, `dc-thin`, `dc-restricted`, `dc-empty`,
  * `dc-stale`, `dc-quorum`, `dc-backup`, `dc-memory` and `dc-nas` show a shortfall, stopped service, metadata pressure,
  * limited visibility, no guests, a failed round, quorum loss, no coverage, memory pressure and unavailable storage.

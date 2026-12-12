@@ -1724,8 +1724,7 @@ export type ComputeProviderSnapshot = {
    */
   listPartial: boolean,
   sandboxes: Array<ComputeSandbox>,
-  monitoring: ProxmoxMonitoring | null,
-  inventory: ProxmoxInventory | null,
+  datacenters: Array<ProxmoxDatacenter>,
 };
 
 /**
@@ -1737,6 +1736,7 @@ export type ComputeProviderStatus = "ok" | "refused" | "limitsNeedScope" | "unre
  * One sandbox. Its id, name and size name cross; nothing else of the provider's text does. Times are unix ms.
  */
 export type ComputeSandbox = {
+  node?: string,
   id: string,
   name: string,
   /**
@@ -4541,6 +4541,34 @@ export type ProjectsDrift = {
   machines: Array<DriftMachine>,
 };
 
+export type ProxmoxBackup = {
+  stores: Array<string>,
+  lastAtMs: number | null,
+  size: number | null,
+  archivesAtMs: number | null,
+  tasksAtMs: number | null,
+  failedAtMs: number | null,
+  expectedAtMs: number | null,
+  daily: boolean,
+};
+
+export type ProxmoxChange = { "kind": "add", name: string, } | { "kind": "alternate", dcId: string, } | { "kind": "replace", dcId: string, endpointId: string, } | { "kind": "check", dcId: string, endpointId: string, } | { "kind": "disconnect", dcId: string, endpointId: string | null, };
+
+export type ProxmoxDatacenter = {
+  dcId: string,
+  name: string,
+  endpointIds: Array<string>,
+  activeEndpoint: string,
+  conflict: boolean,
+  identityConfirmed: boolean,
+  status: ComputeProviderStatus,
+  attemptedAtMs: number | null,
+  checkedAtMs: number | null,
+  listPartial: boolean,
+  monitoring: ProxmoxMonitoring,
+  inventory: ProxmoxInventory | null,
+};
+
 export type ProxmoxGuest = {
   target: ProxmoxGuestRef,
   name: string,
@@ -4562,6 +4590,8 @@ export type ProxmoxGuest = {
   commit: string | null,
   expiresAtMs: number | null,
   covered: boolean | null,
+  backup: ProxmoxBackup | null,
+  templateStore: string | null,
 };
 
 export type ProxmoxGuestKind = "lxc" | "qemu";
@@ -4576,7 +4606,6 @@ export type ProxmoxGuestRef = {
 
 export type ProxmoxInventory = {
   dcId: string,
-  clusterId: string | null,
   name: string | null,
   clustered: boolean | null,
   quorate: boolean | null,

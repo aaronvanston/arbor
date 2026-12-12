@@ -135,6 +135,7 @@ fn live() -> Live {
 fn listed(id: &str, state: ComputeSandboxState) -> ListedSandbox {
     ListedSandbox {
         proxmox_guest: None,
+        node: None,
         ttl_unknown: false,
         id: id.into(),
         name: id.into(),
@@ -485,6 +486,8 @@ fn claim(sandbox_id: &str, machine: &str, session: Option<&str>, linked_at_ms: i
         machine: machine.into(),
         session: session.map(String::from),
         linked_at_ms,
+        guest: None,
+        lease_ms: None,
     }
 }
 
@@ -582,17 +585,17 @@ fn the_snapshot_says_whether_a_link_or_a_label_linked_it() {
 #[test]
 fn links_read_from_an_older_links_file_never_overwrite_newer_ones() {
     let mut inner = Inner::default();
-    inner.providers.insert(ComputeProviderId::Boat, live());
+    inner.providers.insert(Connection::Boat, live());
     let links = |machine: &str| {
         let link = Link { machine: Some(machine.into()), by: Some(ComputeLinkedBy::Link), ..Link::default() };
-        BTreeMap::from([(ComputeProviderId::Boat, HashMap::from([("bx_23456789".to_string(), link)]))])
+        BTreeMap::from([(Connection::Boat, HashMap::from([("bx_23456789".to_string(), link)]))])
     };
     // A round reads the file, then a link is saved and its own refresh reads the file again and lands first.
     let round = inner.take_links_ticket();
     let after_link = inner.take_links_ticket();
     assert!(inner.land_links(after_link, links("cam-mbp")));
     assert!(!inner.land_links(round, links("stale")), "the round's older read lands late and is dropped");
-    let machine = |inner: &Inner| inner.providers[&ComputeProviderId::Boat].links["bx_23456789"].machine.clone();
+    let machine = |inner: &Inner| inner.providers[&Connection::Boat].links["bx_23456789"].machine.clone();
     assert_eq!(machine(&inner).as_deref(), Some("cam-mbp"));
     let next = inner.take_links_ticket();
     assert!(inner.land_links(next, links("ci-01")));
@@ -906,9 +909,9 @@ impl ComputeHttp for ProxmoxFakeHttp {
 #[test]
 fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credentials() {
     let pve = provider_by_id(ComputeProviderId::Proxmox).unwrap();
-    let key = ComputeKey::new("https://10.0.0.10:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
+    let key = ComputeKey::new("https://lab.example.lan:8006|auditor@pve!arbor=FAKE_PVE_SECRET");
     let http = ProxmoxFakeHttp::new(
-        "https://10.0.0.10:8006/api2/json",
+        "https://lab.example.lan:8006/api2/json",
         "PVEAPIToken=auditor@pve!arbor=FAKE_PVE_SECRET",
         ComputeTlsMode::SelfSignedLan,
     );
@@ -918,22 +921,22 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
         serde_json::json!({
             "data": [
                 {
-                    "vmid": 500, "type": "lxc", "node": "pve-01", "name": "cam-mbp-feat",
+                    "vmid": 500, "type": "lxc", "node": "node-a", "name": "cam-mbp-feat",
                     "status": "running", "pool": "sandboxes", "template": 0,
                     "maxcpu": 8, "cpu": 0.30, "mem": 4294967296_u64, "maxmem": 17179869184_u64, "uptime": 300
                 },
                 {
-                    "vmid": 501, "type": "qemu", "node": "pve-02", "name": "ci-01-build",
+                    "vmid": 501, "type": "qemu", "node": "node-b", "name": "ci-01-build",
                     "status": "stopped", "pool": "sandboxes", "template": 0,
                     "maxcpu": 4, "cpu": 0.0, "mem": 0, "maxmem": 8589934592_u64, "uptime": 0
                 },
                 {
-                    "vmid": 9001, "type": "lxc", "node": "pve-01", "name": "sandbox-ubuntu-2404",
+                    "vmid": 9001, "type": "lxc", "node": "node-a", "name": "sandbox-ubuntu-2404",
                     "status": "stopped", "pool": "templates", "template": 1,
                     "maxcpu": 4, "cpu": 0.0, "mem": 0, "maxmem": 4294967296_u64, "uptime": 0
                 },
                 {
-                    "vmid": 205, "type": "lxc", "node": "pve-02", "name": "backup",
+                    "vmid": 205, "type": "lxc", "node": "node-b", "name": "backup",
                     "status": "running", "pool": "infra", "template": 0,
                     "maxcpu": 2, "cpu": 0.01, "mem": 536870912_u64, "maxmem": 2147483648_u64, "uptime": 86400
                 }
@@ -942,7 +945,7 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
         .to_string(),
     );
     http.answer(
-        "/nodes/pve-01/lxc/500/config",
+        "/nodes/node-a/lxc/500/config",
         200,
         serde_json::json!({
             "data": {
@@ -955,12 +958,13 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
         .to_string(),
     );
     http.answer(
-        "/nodes/pve-02/qemu/501/config",
+        "/nodes/node-b/qemu/501/config",
         500,
         r#"{"message":"SECRET_IN_500_BODY"}"#,
     );
 
     let mut state = Live::new(key.clone());
+    state.cache.proxmox.get_or_insert_with(Default::default).dc_id = "lab".into();
     let api = ProviderApi::new(pve, &state.key, &http);
     let read = tauri::async_runtime::block_on(read_provider(pve, &api, &state.load_read_at, &mut state.cache));
     let read_debug = format!("{read:?}");
@@ -969,7 +973,7 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
     // `/cluster/resources?type=vm` is read once per round (shared with limits), never fetched twice.
     let asked = http.asked();
     assert_eq!(asked.iter().filter(|path| path.as_str() == "/cluster/resources?type=vm").count(), 1);
-    assert!(!asked.iter().any(|path| path == "/cluster/resources?type=node" || path == "/cluster/status"));
+    assert!(!asked.iter().any(|path| path == "/cluster/resources?type=node"));
 
     let snap = provider_snapshot(pve, &state, NOW);
     assert_eq!(snap.id, ComputeProviderId::Proxmox);
@@ -977,17 +981,17 @@ fn proxmox_round_lists_sandboxes_pool_once_with_load_limits_and_hides_credential
     assert_eq!(snap.can_start, None);
     assert_eq!(snap.limits, [ComputeLimit { kind: ComputeLimitKind::ActiveSandboxes, used: 1.0, max: None, resets_at_ms: None }]);
     assert_eq!(snap.sandboxes.len(), 2, "only non-template guests in the sandboxes pool");
-    let running = snap.sandboxes.iter().find(|s| s.id == "pve:500").unwrap();
-    assert_eq!(running.size, "lxc · pve-01");
+    let running = snap.sandboxes.iter().find(|s| s.id == "pve:lab:500").unwrap();
+    assert_eq!(running.size, "lxc · node-a");
     assert!(matches!(running.load, ComputeLoad::Read { cpu, memory, .. } if (cpu - 0.30).abs() < 1e-6 && (memory - 0.25).abs() < 1e-6));
     assert_eq!(running.stops_at_ms, Some(1_800_006_900_000));
 
     // Direct guest URLs when listed, falling back to pool view when unlisted.
-    let lxc = state.sandboxes.iter().find(|s| s.id == "pve:500");
-    let kvm = state.sandboxes.iter().find(|s| s.id == "pve:501");
-    assert_eq!(pve.dashboard_url_for_key("pve:500", Some(&key), lxc), "https://10.0.0.10:8006/#v1:0:=lxc/500");
-    assert_eq!(pve.dashboard_url_for_key("pve:501", Some(&key), kvm), "https://10.0.0.10:8006/#v1:0:=qemu/501");
-    assert_eq!(pve.dashboard_url_for_key("pve:999", Some(&key), None), "https://10.0.0.10:8006/#v1:0:=pool/sandboxes");
+    let lxc = state.sandboxes.iter().find(|s| s.id == "pve:lab:500");
+    let kvm = state.sandboxes.iter().find(|s| s.id == "pve:lab:501");
+    assert_eq!(pve.dashboard_url_for_key("pve:lab:500", Some(&key), lxc), "https://lab.example.lan:8006/#v1:0:=lxc/500");
+    assert_eq!(pve.dashboard_url_for_key("pve:lab:501", Some(&key), kvm), "https://lab.example.lan:8006/#v1:0:=qemu/501");
+    assert_eq!(pve.dashboard_url_for_key("pve:999", Some(&key), None), "https://lab.example.lan:8006/#v1:0:=pool/sandboxes");
 
     let json = serde_json::to_string(&snap).unwrap();
     let kept = format!("{:?}{:?}{:?}{read_debug}", state.sandboxes, state.key, state.loads);
@@ -1020,8 +1024,8 @@ fn proxmox_sandbox_only_needs_no_node_access_and_respects_http_errors_and_strict
     assert_eq!(snap.can_start, None);
     assert_eq!(snap.start_block, None);
 
-    assert_eq!(pub_http.asked(), ["/cluster/resources?type=vm"]);
-    assert!(snap.inventory.is_none());
+    assert_eq!(pub_http.asked(), ["/cluster/resources?type=vm", "/cluster/status"]);
+    assert!(snap.datacenters.is_empty());
 
     // 401 on list marks Refused; 595 (Proxmox node proxy error) marks Unreachable.
     pub_http.answer("/cluster/resources?type=vm", 401, r#"{"message":"No ticket"}"#);

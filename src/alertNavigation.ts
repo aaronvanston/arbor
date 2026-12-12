@@ -1,6 +1,6 @@
 import { invokeCommand } from './native/commands';
 import { requestFocus, type FocusTarget } from './focusRequests';
-import { accountLimitsView, automationView, computeSandboxView, computeView, machinesView, movedSetupView, sessionsView, setupChecksView, setupView, usageView, type AppView } from './navigation';
+import { accountLimitsView, automationView, computeSandboxView, computeView, infrastructureView, machinesView, movedSetupView, sessionsView, setupChecksView, setupView, usageView, type AppView } from './navigation';
 import { infrastructureFocus, type AlertDestination } from './services/alertHistory';
 import { isComputeProviderId } from './services/computeHint';
 import { settingEntry } from './services/settingsIndex';
@@ -14,6 +14,7 @@ export function alertDestinationView(destination: AlertDestination): AppView | n
     case 'automation': return automationView(destination.automation);
     // A provider that's since been disconnected opens Compute, which shows what's connected now.
     case 'compute': {
+      if (destination.infrastructure) return infrastructureView(destination.infrastructure);
       const provider = isComputeProviderId(destination.provider) ? destination.provider : undefined;
       if (provider && destination.sandbox) return computeSandboxView(provider, destination.sandbox);
       return computeView(provider);

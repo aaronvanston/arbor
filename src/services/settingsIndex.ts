@@ -142,6 +142,8 @@ export const SETTINGS_INDEX: readonly SettingEntry[] = [
   row('compute', 'check', 'compute.settings.providers.title', 'compute.settings.check.title', { description: 'compute.settings.check.description', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES, fallback: 'compute.providers' }),
   row('compute', 'disconnect', 'compute.settings.providers.title', 'compute.settings.disconnect.title', { description: 'compute.settings.disconnect.description', keywords: 'settingsSearch.keywords.compute', names: COMPUTE_NAMES, fallback: 'compute.providers' }),
   ...([
+    ['datacenters', 'compute.dc.add'],
+    ['endpoints', 'compute.dc.alternate'],
     ['monitor', 'compute.monitoring.monitor'],
     ['service-pools', 'compute.monitoring.pools'],
     ['warm-targets', 'compute.monitoring.targets'],

@@ -1,5 +1,6 @@
+import { infrastructureIssue, type InfrastructureIssue } from './proxmox';
 import type { ComputeProviderSnapshot, ComputeSandbox, ComputeStartBlock } from '../native/types';
-import { isActiveSandbox, sandboxFlags, startsBlockedNow } from './compute';
+import { sandboxFlags, startsBlockedNow } from './compute';
 
 /**
  * The one line Home's Compute card puts under a provider, for the thing most worth a look: the provider's own trouble
@@ -8,6 +9,7 @@ import { isActiveSandbox, sandboxFlags, startsBlockedNow } from './compute';
  * theirs to look after, so they never take the line. Null when nothing needs a look.
  */
 export type HomeComputeLine =
+  | InfrastructureIssue
   | { kind: 'keyRefused' }
   | { kind: 'startsBlocked'; block: ComputeStartBlock | null }
   | { kind: 'unreachable' }
@@ -18,6 +20,8 @@ export type HomeComputeLine =
 const SANDBOX_ORDER = ['error', 'forgotten', 'degraded', 'cpuAtLimit'] as const;
 
 export function homeComputeLine(provider: ComputeProviderSnapshot, nowMs: number): HomeComputeLine | null {
+  const issue = infrastructureIssue(provider);
+  if (issue) return issue;
   if (provider.status === 'refused') return { kind: 'keyRefused' };
   if (startsBlockedNow(provider, nowMs)) return { kind: 'startsBlocked', block: provider.startBlock };
   if (provider.status === 'unreachable') return { kind: 'unreachable' };
@@ -38,8 +42,4 @@ export function homeComputeLine(provider: ComputeProviderSnapshot, nowMs: number
 
 /** Whether a line is the kind that stops agents' work now, which reads as an error rather than a warning. */
 export const homeComputeLineUrgent = (line: HomeComputeLine) =>
-  line.kind === 'keyRefused' || line.kind === 'startsBlocked' || line.kind === 'error';
-
-/** How many of the user's running sandboxes name `machine` as where they were started. */
-export const sandboxesStartedOn = (providers: readonly ComputeProviderSnapshot[], machine: string) =>
-  providers.reduce((count, provider) => count + provider.sandboxes.filter((sandbox) => sandbox.mine && isActiveSandbox(sandbox) && sandbox.machine === machine).length, 0);
+  (line.kind === 'infrastructure' && line.urgent) || line.kind === 'keyRefused' || line.kind === 'startsBlocked' || line.kind === 'error';

@@ -122,7 +122,7 @@ Other changes (a cap, routing on or off, a saved setting) happen straight away; 
 | Install, remove or pick the default of Node's versions with a machine's version managers | `arbor call change_node_versions machine=<name> --args '{"changes":[{"manager":"nvm","version":"22","action":"install"}]}'` (needs `--yes`; `uninstall` and `setDefault` take a version the last scan found the manager keeping) |
 | Proxy core | `arbor core start`, `arbor core stop`, `arbor core restart`, `arbor core install [version]` |
 | Mark every alert seen | `arbor alerts seen` |
-| Link a sandbox to the machine and session that made it, so Compute shows where it came from | `arbor call link-compute-sandbox provider=boat sandboxId=<sandbox id> machine=<machine name> session=<session id>` (or `provider=proxmox sandboxId=pve:<vmid>`; see "Sandboxes"); `arbor call unlink-compute-sandbox provider=boat sandboxId=<sandbox id>` drops the link |
+| Link a sandbox to the machine and session that made it, so Compute shows where it came from | `arbor call link-compute-sandbox provider=boat sandboxId=<sandbox id> machine=<machine name> session=<session id>` (or `provider=proxmox sandboxId=pve:<dc-id>:<vmid>`; see "Sandboxes"); `arbor call unlink-compute-sandbox provider=boat sandboxId=<sandbox id>` drops the link |
 | Disconnect a Compute provider: Arbor forgets its key and stops reading it. It can't be undone; connecting again needs the key pasted in the window | `arbor call disconnect_compute_provider provider=<boat\|proxmox>` (needs `--yes`) |
 | Pause or resume an automation | `arbor call set_automation_enabled id=<id> enabled=false` (or `true`) |
 | Run an automation now, precheck first | `arbor call run_automation_now id=<id>` |
@@ -153,7 +153,7 @@ When you make a sandbox at a provider Arbor reads (Boat, Proxmox), link it strai
 
 ```sh
 arbor call link-compute-sandbox provider=boat sandboxId=bx_23456789 machine=cam-mbp session=<your session id>
-arbor call link-compute-sandbox provider=proxmox sandboxId=pve:500 machine=cam-mbp session=<your session id>
+arbor call link-compute-sandbox provider=proxmox sandboxId=pve:<dc-id>:500 machine=cam-mbp session=<your session id>
 ```
 
 - `machine` is the machine you're on: its name as `arbor machines` lists it, or its SSH host, in any case (on the
@@ -164,8 +164,12 @@ arbor call link-compute-sandbox provider=proxmox sandboxId=pve:500 machine=cam-m
   dropped by itself.
 - The provider's key goes in only through Arbor's window (Settings › Compute), and Arbor never shows it back.
 
-With **Monitor infrastructure** enabled in Settings › Compute, `arbor call get_compute --json` also returns the
-Proxmox provider's `inventory`. It is read-only. Only link sandboxes, never services, warm standbys or templates.
+`arbor call get_compute --json` returns the Proxmox provider's `datacenters`, each with its own monitoring policy,
+status and read time. `inventory` requires **Monitor infrastructure** in Settings › Compute. Use the
+exact `pve:<dc-id>:<vmid>` ID from the provider’s `sandboxes` for links, unlinking and history. Only link and unlink
+accept `pve:<vmid>` when unambiguous. With multiple datacenters, disconnect one in Settings, not via the CLI.
+`backup.lastAtMs` is the last retained archive observed for this registration, not proof of recoverability.
+This inventory is read-only. Only link sandboxes, never services, warm standbys or templates.
 Check the observation times: a missing value means unknown, `ttlUnknown` is not disabled auto-stop, available RAM
 isn't a placement guarantee, and `covered` means inclusion in an enabled backup job, not a successful restore.
 Monitoring preferences and opening a guest in Proxmox are window-only.

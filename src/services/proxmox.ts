@@ -1,9 +1,23 @@
 import { invokeCommand } from '../native/commands';
-import type { ProxmoxGuest, ProxmoxGuestRef, ProxmoxInventory, ProxmoxMonitoring, ProxmoxStorage } from '../native/types';
+import type {
+  ComputeProviderSnapshot,
+  ProxmoxChange,
+  ProxmoxGuest,
+  ProxmoxGuestRef,
+  ProxmoxInventory,
+  ProxmoxMonitoring,
+  ProxmoxStorage,
+} from '../native/types';
 import { takeComputeSnapshot } from './compute';
 
-export async function saveMonitoring(policy: ProxmoxMonitoring) {
-  takeComputeSnapshot(await invokeCommand('set_proxmox_monitoring', { policy }));
+export async function configureProxmox(change: ProxmoxChange, key?: string) {
+  const snapshot = await invokeCommand('configure_proxmox', { change, key });
+  takeComputeSnapshot(snapshot);
+  return snapshot;
+}
+
+export async function saveMonitoring(dcId: string, policy: ProxmoxMonitoring) {
+  takeComputeSnapshot(await invokeCommand('set_proxmox_monitoring', { dcId, policy }));
 }
 
 export const openGuest = (target: ProxmoxGuestRef) => invokeCommand('open_proxmox_guest', { target });
@@ -49,7 +63,7 @@ export const serviceAttention = (guest: ProxmoxGuest, policy: ProxmoxMonitoring)
   guest.role === 'service' &&
   ((guest.onboot && guest.power === 'stopped') ||
     (guest.power === 'running' && (memoryShare(guest) ?? 0) >= 0.85) ||
-    (guest.covered === false && !backupExempt(guest, policy)));
+    (!backupExempt(guest, policy) && (guest.covered === false || !!guest.backup?.failedAtMs || !!staleBackup(guest))));
 
 /** A running guest isn't a claimability guarantee. Unidentified standbys make a shortfall uncertain. */
 export function warmCapacity(dc: ProxmoxInventory, policy: ProxmoxMonitoring) {
@@ -74,3 +88,102 @@ export function warmCapacity(dc: ProxmoxInventory, policy: ProxmoxMonitoring) {
     degraded: running < target,
   };
 }
+
+const HOUR = 3_600_000;
+
+/** Compare with the archive observation, not wall time. A missed next-run needs six hours
+ * of grace. Only a known daily schedule gets the 36/60 hour fallback. */
+export function staleBackup(guest: ProxmoxGuest) {
+  const evidence = guest.backup;
+  if (!guest.covered || !evidence || evidence.archivesAtMs === null) return null;
+  const { archivesAtMs, expectedAtMs, lastAtMs, daily } = evidence;
+  // A complete but empty scan starts the first daily window at registration.
+  const since = lastAtMs ?? guest.target.rtime;
+  const dailyAge = daily && since !== null ? archivesAtMs - since : 0;
+  if (dailyAge >= 60 * HOUR) return 'critical';
+  if (expectedAtMs !== null && (lastAtMs === null || expectedAtMs > lastAtMs) && archivesAtMs >= expectedAtMs + 6 * HOUR) return 'warning';
+  if (dailyAge >= 36 * HOUR) return 'warning';
+  return daily || expectedAtMs !== null ? false : null;
+}
+
+type Parity = 'current' | 'different' | 'missing' | 'stale' | 'unknown';
+
+/** VMIDs are local locators. Compare the newest dated build for each logical image,
+ * and count shared images only on nodes that can actually see their store. */
+export function templateParity(dc: ProxmoxInventory) {
+  const templates = dc.guests.filter((g) => g.role === 'template');
+  const groups = new Map<string, ProxmoxGuest[]>();
+  for (const guest of templates) {
+    if (!guest.environment) continue;
+    const key = `${guest.target.kind}/${guest.environment}`;
+    const group = groups.get(key) ?? [];
+    group.push(guest);
+    groups.set(key, group);
+  }
+  return Array.from(groups, ([id, builds]) => {
+    const latest = builds
+      .filter((g) => dc.nodes.some((n) => n.online && n.name === g.node) && g.commit && g.builtAtMs && g.builtAtMs <= dc.resourcesAtMs)
+      .sort((a, b) => (b.builtAtMs ?? 0) - (a.builtAtMs ?? 0))[0];
+    const rolling = !!latest?.builtAtMs && dc.resourcesAtMs - latest.builtAtMs < 2 * HOUR;
+    const nodes = dc.nodes
+      .filter((n) => n.online)
+      .map(({ name }) => {
+        const visible = builds.filter((g) => {
+          const shared = dc.storage.find((s) => s.shared && s.name === g.templateStore);
+          return shared
+            ? shared.active === true && shared.enabled === true && shared.nodes.includes(name) && !shared.unavailableNodes.includes(name)
+            : g.node === name;
+        });
+        const [build] = visible;
+        let status: Parity = 'unknown';
+        if (!dc.restricted && (dc.clustered || dc.nodes.length === 1) && latest && !rolling) {
+          if (
+            !build &&
+            !builds.some((g) => g.templateStore && !dc.storage.some((s) => s.name === g.templateStore && s.shared === false)) &&
+            !templates.some((g) => g.node === name && g.target.kind === latest.target.kind && !g.environment)
+          )
+            status = 'missing';
+          if (visible.length === 1 && build?.commit && build.builtAtMs && build.builtAtMs <= dc.resourcesAtMs) {
+            // PVE build metadata may abbreviate the same commit to different lengths.
+            const a = latest.commit?.toLowerCase();
+            const b = build.commit.toLowerCase();
+            const same = a && (a.startsWith(b) || b.startsWith(a));
+            status = !same ? 'different' : dc.resourcesAtMs - build.builtAtMs > 30 * 24 * HOUR ? 'stale' : 'current';
+          }
+        }
+        return { name, status, commit: build?.commit, at: build?.configAtMs ?? dc.resourcesAtMs };
+      });
+    return { id, nodes, rolling, degraded: nodes.some((n) => n.status !== 'unknown' && n.status !== 'current') };
+  });
+}
+
+/** One highest-priority issue across DCs, shared by Home and the sidebar. */
+export function infrastructureIssue(provider: ComputeProviderSnapshot) {
+  let warning;
+  for (const connection of provider.datacenters) {
+    const { dcId, name, monitoring, inventory: dc, conflict, status } = connection;
+    const issue = (urgent: boolean) => ({ kind: 'infrastructure' as const, dcId, name, urgent });
+    if (conflict || status === 'refused') return issue(true);
+    if (status !== 'ok') {
+      warning ??= issue(false);
+      continue;
+    }
+    if (!monitoring.enabled || !dc) continue;
+    if (
+      dc.quorate === false ||
+      dc.nodes.some((n) => n.online === false) ||
+      dc.guests.some((g) => g.role === 'service' && g.onboot && g.power === 'stopped')
+    )
+      return issue(true);
+    const warm = warmCapacity(dc, monitoring);
+    if (
+      dc.storage.some(storageAttention) ||
+      dc.guests.some((g) => serviceAttention(g, monitoring)) ||
+      (!warm.uncertain && warm.degraded) ||
+      templateParity(dc).some((group) => group.degraded)
+    )
+      warning ??= issue(false);
+  }
+  return warning;
+}
+export type InfrastructureIssue = NonNullable<ReturnType<typeof infrastructureIssue>>;

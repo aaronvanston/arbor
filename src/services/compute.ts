@@ -4,6 +4,7 @@ import type { MessageKey } from '../i18n/resources';
 import { formatAgo, formatDuration } from '../lib/format';
 import { invokeCommand } from '../native/commands';
 import type {
+  ComputeIssue,
   ComputeLimit,
   ComputeLimitKind,
   ComputePoint,
@@ -181,8 +182,13 @@ export const shownProviders = (snapshot: ComputeSnapshot | null, provider?: Comp
 export const findProvider = (snapshot: ComputeSnapshot | null, provider: ComputeProviderId) =>
   snapshot?.providers.find((entry) => entry.id === provider);
 
-export const findSandbox = (snapshot: ComputeSnapshot | null, provider: ComputeProviderId, sandboxId: string) =>
-  findProvider(snapshot, provider)?.sandboxes.find((sandbox) => sandbox.id === sandboxId);
+export function findSandbox(snapshot: ComputeSnapshot | null, provider: ComputeProviderId, sandboxId: string) {
+  const source = findProvider(snapshot, provider);
+  // Only redirect old views with a single namespace. Always open the canonical current locator.
+  const legacy = provider === 'proxmox' && /^pve:\d+$/.test(sandboxId) && source?.datacenters.length === 1;
+  const id = legacy ? `pve:${source.datacenters[0]?.dcId}:${sandboxId.slice(4)}` : sandboxId;
+  return source?.sandboxes.find((sandbox) => sandbox.id === id);
+}
 
 /**
  * How old a rate-limited provider's list may be and still count as current. A provider can ask Arbor to slow down over
@@ -523,9 +529,6 @@ export const formatHours = (hours: number) => String(Math.round(hours * 10) / 10
 /** What a sandbox's row and page flag, in the order they show. */
 export type SandboxFlag = 'starting' | 'stopping' | 'error' | 'cpuAtLimit' | 'degraded' | 'forgotten';
 
-/** Flags that say what a sandbox is doing, not that it wants a look. */
-const PASSING_FLAGS: ReadonlySet<SandboxFlag> = new Set<SandboxFlag>(['starting', 'stopping']);
-
 export function sandboxFlags(sandbox: ComputeSandbox): SandboxFlag[] {
   if (!isActiveSandbox(sandbox)) return [];
   const flags: SandboxFlag[] = [];
@@ -552,27 +555,14 @@ export function sandboxTone(sandbox: ComputeSandbox): ComputeTone | 'changing' {
   return 'primary';
 }
 
-/** The flag that stops work in a sandbox now: red on its row, so red wherever it's counted. */
-const URGENT_FLAG: SandboxFlag = 'error';
+/** How many of the user's running sandboxes name `machine` as where they were started. */
+export const sandboxesStartedOn = (providers: readonly ComputeProviderSnapshot[], machine: string) =>
+  providers.reduce((count, provider) => count + provider.sandboxes.filter((sandbox) => sandbox.mine && isActiveSandbox(sandbox) && sandbox.machine === machine).length, 0);
 
-/**
- * A provider's leaf dot in the sidebar: error for a refused key, blocked starts or a sandbox of one's own in error,
- * warning while it isn't answering or one wants a look, success with something running, muted with
- * nothing. The same colors Home and the rows give the same things, and like them a teammate's sandbox never counts.
- */
-export function providerTone(provider: ComputeProviderSnapshot, nowMs: number): 'success' | 'warning' | 'error' | 'muted' {
-  if (provider.status === 'refused' || startsBlockedNow(provider, nowMs)) return 'error';
-  const flags = provider.sandboxes.filter((sandbox) => sandbox.mine).flatMap(sandboxFlags).filter((flag) => !PASSING_FLAGS.has(flag));
-  if (provider.status === 'ok' || provider.status === 'limitsNeedScope') {
-    if (flags.includes(URGENT_FLAG)) return 'error';
-  }
-  if (provider.status !== 'ok' && provider.status !== 'limitsNeedScope') return 'warning';
-  if (flags.length) return 'warning';
-  return runningCount(provider) ? 'success' : 'muted';
-}
-
-/** What the sidebar draws for each provider read: its running count and its dot. */
-export type ComputeTreeRead = { id: ComputeProviderId; running: number; tone: ReturnType<typeof providerTone> };
-
-export const computeTreeReads = (state: ComputeState, nowMs: number): ComputeTreeRead[] =>
-  (state.snapshot?.providers ?? []).map((provider) => ({ id: provider.id, running: runningCount(provider), tone: providerTone(provider, nowMs) }));
+export const ISSUE_LABEL: Record<ComputeIssue, MessageKey> = {
+  diskPressure: 'compute.issue.diskPressure',
+  memoryPressure: 'compute.issue.memoryPressure',
+  crashed: 'compute.issue.crashed',
+  setupFailed: 'compute.issue.setupFailed',
+  other: 'compute.issue.other',
+};

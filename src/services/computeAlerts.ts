@@ -4,6 +4,7 @@ import { formatDuration, formatWhen } from '../lib/format';
 import type { ComputeForgotten, ComputeIssue, ComputeProviderId, ComputeProviderSnapshot, ComputeSandbox, ComputeSnapshot, ComputeStartBlock } from '../native/types';
 import type { AlertSubject } from './alertHistory';
 import {
+  ISSUE_LABEL,
   findLimit,
   formatHours,
   isActiveSandbox,
@@ -33,7 +34,7 @@ export const KEY_EXPIRY_WARNING_MS = 7 * DAY_MS;
 
 export type ComputeProblem =
   | InfrastructureProblem
-  | { kind: 'key'; provider: ComputeProviderId; expired: boolean }
+  | { kind: 'key'; provider: ComputeProviderId; expired: boolean; dcId?: string; name?: string }
   | { kind: 'keyExpiring'; provider: ComputeProviderId; expiresAtMs: number }
   | { kind: 'planHours'; provider: ComputeProviderId; hours: PlanHours }
   | { kind: 'startsBlocked'; provider: ComputeProviderId; block: ComputeStartBlock | null }
@@ -58,6 +59,7 @@ const planHoursKey = (provider: ComputeProviderId, resetsAtMs: number | null) =>
 /** What makes a problem the same one as before: its provider, its kind, and for a sandbox's, the sandbox. */
 export function computeProblemKey(problem: ComputeProblem): string {
   if (problem.kind === 'infrastructure') return infrastructureKey(problem);
+  if (problem.kind === 'key' && problem.dcId) return `${problem.provider}:key:pve:${problem.dcId}:`;
   if (problem.kind === 'planHours') return planHoursKey(problem.provider, problem.hours.resetsAtMs);
   const sandbox = 'sandbox' in problem ? `:${problem.sandbox.id}` : '';
   return `${problem.provider}:${problem.kind}${sandbox}`;
@@ -116,7 +118,17 @@ function providerProblems(provider: ComputeProviderSnapshot, nowMs: number): Com
 
 /** Every problem in the snapshot now. */
 export const computeProblems = (snapshot: ComputeSnapshot, nowMs: number): ComputeProblem[] =>
-  snapshot.providers.flatMap((provider) => providerProblems(provider, nowMs));
+  snapshot.providers.flatMap((provider) => {
+    if (!provider.datacenters.length) return providerProblems(provider, nowMs);
+    return provider.datacenters.flatMap((dc) => {
+      const scoped = {
+        ...provider, status: dc.status, checkedAtMs: dc.checkedAtMs,
+        sandboxes: provider.sandboxes.filter((s) => s.id.startsWith(`pve:${dc.dcId}:`)),
+      };
+      return providerProblems(scoped, nowMs).map((problem) =>
+        problem.kind === 'key' ? { ...problem, dcId: dc.dcId, name: dc.name } : problem);
+    });
+  });
 
 /**
  * Whether a round says nothing new about plan hours already alerted: with nothing running there's no run-out time, so
@@ -156,7 +168,8 @@ export function nextComputeAlerts(alerted: readonly string[], snapshot: ComputeS
     const provider = snapshot.providers.find((entry) => entry.id === keyProvider(key));
     const kind = keyKind(key);
     if (provider === undefined || kind === undefined) return false;
-    return unjudged(provider, nowMs)(kind)
+    const dc = provider.datacenters.find((d) => key.includes(`:pve:${d.dcId}:`));
+    return unjudged(dc ? { ...provider, status: dc.status, checkedAtMs: dc.checkedAtMs } : provider, nowMs)(kind)
       || (kind === 'planHours' && planHoursQuiet(provider, key))
       || (kind === 'forgotten' && forgottenStillOpen(provider, key));
   });
@@ -186,14 +199,6 @@ export function parseComputeSandboxSubject(subject: string): { provider: string;
 /** The setting a key problem is fixed on: the provider's card on Settings › Compute. */
 export const COMPUTE_KEY_SETTING = 'compute.providers';
 
-export const ISSUE_LABEL: Record<ComputeIssue, MessageKey> = {
-  diskPressure: 'compute.issue.diskPressure',
-  memoryPressure: 'compute.issue.memoryPressure',
-  crashed: 'compute.issue.crashed',
-  setupFailed: 'compute.issue.setupFailed',
-  other: 'compute.issue.other',
-};
-
 function sandboxSubject(problem: { provider: ComputeProviderId; sandbox: ComputeSandbox }): AlertSubject {
   return {
     sandbox: computeSandboxSubject(problem.provider, problem.sandbox.id),
@@ -210,16 +215,16 @@ export function computeAlertNotification(problem: ComputeProblem, t: Translate, 
   // One sandbox or provider can have several problems at once, so each is its own alert to fold repeats into.
   if (problem.kind === 'infrastructure') {
     return {
-      kind: 'computeInfrastructure', urgent: problem.level === 'critical', quiet: problem.condition === 'backup',
-      subject: { infrastructure: problem.resource }, topic: problem.condition,
+      kind: 'computeInfrastructure', urgent: problem.level === 'critical', quiet: problem.condition === 'backup' || problem.condition === 'parity',
+      subject: { infrastructure: problem.resource }, topic: problem.runAtMs ? `${problem.condition}:${problem.runAtMs}` : problem.condition,
       title: t(`compute.infrastructureAlert.${problem.level}`, { name: problem.name }), body: t(`compute.infrastructureAlert.${problem.condition}`),
     };
   }
-  return { ...problemNotification(problem, t, nowMs), topic: problem.kind };
+  return { ...problemNotification(problem, t, nowMs), topic: problem.kind === 'key' && problem.dcId ? computeProblemKey(problem) : problem.kind };
 }
 
 function problemNotification(problem: Exclude<ComputeProblem, InfrastructureProblem>, t: Translate, nowMs: number): SystemNotification {
-  const provider = computeProviderName(problem.provider);
+  const provider = problem.kind === 'key' && problem.name ? problem.name : computeProviderName(problem.provider);
   const when = (ms: number) => formatWhen(ms, { now: nowMs });
   switch (problem.kind) {
     case 'key':

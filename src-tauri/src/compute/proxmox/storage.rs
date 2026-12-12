@@ -145,6 +145,8 @@ impl Stores {
                 let mut store = ProxmoxStorage {
                     name: name.to_string(),
                     nodes: vec![node.clone()],
+                    read_node: (active == Some(true) && detail.is_some_and(|d| d.active == Some(true) && d.enabled == Some(true)))
+                        .then(|| node.clone()),
                     unavailable_nodes: if active == Some(false) { vec![node.clone()] } else { Vec::new() },
                     shared,
                     active,
@@ -172,6 +174,9 @@ impl Stores {
                     let rank = |s: &ProxmoxStorage| (s.active != Some(false), s.active.is_some(), s.available.is_none());
                     if rank(&previous) <= rank(&store) {
                         std::mem::swap(&mut previous, &mut store);
+                    }
+                    if store.read_node.is_none() {
+                        store.read_node = previous.read_node;
                     }
                     store.unavailable_nodes.extend(previous.unavailable_nodes);
                     store.unavailable_nodes.sort();

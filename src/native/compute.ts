@@ -1,4 +1,4 @@
-import type { ComputePoint, ComputeProviderId, ComputeSnapshot, ProxmoxGuestRef, ProxmoxMonitoring } from './types';
+import type { ComputePoint, ComputeProviderId, ComputeSnapshot, ProxmoxChange, ProxmoxGuestRef, ProxmoxMonitoring } from './types';
 
 /**
  * Compute: cloud sandboxes from the providers the user connected. `get_compute` reads what Arbor holds and never the
@@ -12,7 +12,8 @@ export type ComputeCommands = {
   disconnect_compute_provider: { args: { provider: ComputeProviderId }; result: ComputeSnapshot };
   open_compute_sandbox: { args: { provider: ComputeProviderId; sandboxId: string }; result: void };
   open_proxmox_guest: { args: { target: ProxmoxGuestRef }; result: void };
-  set_proxmox_monitoring: { args: { policy: ProxmoxMonitoring }; result: ComputeSnapshot };
+  configure_proxmox: { args: { change: ProxmoxChange; key?: string | null }; result: ComputeSnapshot };
+  set_proxmox_monitoring: { args: { dcId: string; policy: ProxmoxMonitoring }; result: ComputeSnapshot };
   link_compute_sandbox: { args: { provider: ComputeProviderId; sandboxId: string; machine: string; session?: string | null }; result: void };
   unlink_compute_sandbox: { args: { provider: ComputeProviderId; sandboxId: string }; result: void };
 };

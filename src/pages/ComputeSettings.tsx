@@ -17,7 +17,7 @@ import { useAgo, useNow } from '../hooks/useNow';
 import { useI18n } from '../i18n';
 import { formatDate } from '../lib/format';
 import type { AppView } from '../navigation';
-import type { ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot } from '../native/types';
+import type { ComputeProviderId, ComputeProviderSnapshot, ComputeSnapshot, ProxmoxChange, ProxmoxDatacenter } from '../native/types';
 import { readCommandError } from '../services/commandError';
 import {
   activeSandboxes,
@@ -28,6 +28,7 @@ import {
   refreshCompute,
   useCompute,
 } from '../services/compute';
+import { configureProxmox } from '../services/proxmox';
 import { COMPUTE_PROVIDER_IDS, COMPUTE_PROVIDERS } from '../services/computeHint';
 
 /**
@@ -35,7 +36,7 @@ import { COMPUTE_PROVIDER_IDS, COMPUTE_PROVIDERS } from '../services/computeHint
  * commands` lists it, the way the CLI's skill and docs/internals/compute.md write it too.
  */
 export const linkCommand = (provider: ComputeProviderId) =>
-  `arbor call link-compute-sandbox provider=${provider} sandboxId=<sandbox id> machine=<machine name> session=<session id>`;
+  `arbor call link-compute-sandbox provider=${provider} sandboxId=${provider === 'proxmox' ? 'pve:<dc-id>:<vmid>' : '<sandbox id>'} machine=<machine name> session=<session id>`;
 
 /**
  * The command for a key that can also read CPU and memory, where the provider won't give those to a key that can only
@@ -50,7 +51,7 @@ export const LOAD_KEY_COMMANDS: Readonly<Record<ComputeProviderId, string | null
 
 /** The command that drops a link made with `linkCommand`; labels at the provider are the provider's to change. */
 export const unlinkCommand = (provider: ComputeProviderId) =>
-  `arbor call unlink-compute-sandbox provider=${provider} sandboxId=<sandbox id>`;
+  `arbor call unlink-compute-sandbox provider=${provider} sandboxId=${provider === 'proxmox' ? 'pve:<dc-id>:<vmid>' : '<sandbox id>'}`;
 
 /** The labels that link a sandbox where its provider lets them be set as it's created. Any provider, so not one's own. */
 export const LINK_LABELS = 'arbor.machine=<machine name>  arbor.session=<session id>';
@@ -113,7 +114,7 @@ export function parseProxmoxPipeString(raw: string): { host: string; tokenId: st
  * The token secret is cleared from its input before any async work runs (and if a raw pipe string was pasted into Host
  * URL, Host URL is cleared immediately too), so no secret lingers in React state, storage, logs or the DOM.
  */
-export async function submitProxmoxConnection(fields: ProxmoxConnectionFields): Promise<KeyOutcome> {
+export async function submitProxmoxConnection(fields: ProxmoxConnectionFields, change?: ProxmoxChange): Promise<KeyOutcome> {
   const rawHost = fields.host.value.trim();
   const rawTokenId = fields.tokenId.value.trim().replace(/^PVEAPIToken=/, '');
   const rawSecret = fields.secret.value.trim();
@@ -132,7 +133,7 @@ export async function submitProxmoxConnection(fields: ProxmoxConnectionFields): 
   }
   if (!key) return { ok: false, kind: 'refused', message: '' };
 
-  const outcome = await connectWithKey('proxmox', key);
+  const outcome = await connectWithKey('proxmox', key, change);
   if (outcome.ok) {
     fields.host.value = '';
     fields.tokenId.value = '';
@@ -141,9 +142,10 @@ export async function submitProxmoxConnection(fields: ProxmoxConnectionFields): 
   return outcome;
 }
 
-async function connectWithKey(provider: ComputeProviderId, key: string): Promise<KeyOutcome> {
+async function connectWithKey(provider: ComputeProviderId, key: string, change?: ProxmoxChange): Promise<KeyOutcome> {
   try {
-    await connectComputeProvider(provider, key);
+    if (change) await configureProxmox(change, key);
+    else await connectComputeProvider(provider, key);
     return { ok: true };
   } catch (error) {
     const failure = readCommandError(error);
@@ -186,6 +188,7 @@ export function ComputeSettingsPage(_props: { onNavigate: (view: AppView) => voi
         >
           {orderedIds.map((id) => {
             const connected = snapshot?.providers.find((provider) => provider.id === id);
+            if (connected && id === 'proxmox') return <ProxmoxCard key={id} provider={connected} />;
             return connected ? (
               <ConnectedProvider key={id} provider={connected} connectedCount={connectedIds.length} />
             ) : (
@@ -406,6 +409,7 @@ function KeyField({
  * emptied immediately on submit whether connection succeeds or fails.
  */
 function ProxmoxConnectionForm({
+  change,
   title,
   description,
   done,
@@ -413,6 +417,7 @@ function ProxmoxConnectionForm({
   settingId,
   onCancel,
 }: {
+  change?: Extract<ProxmoxChange, { kind: 'alternate' | 'replace' }>;
   title: string;
   description: string;
   done: string;
@@ -423,6 +428,7 @@ function ProxmoxConnectionForm({
   const { t } = useI18n();
   const info = COMPUTE_PROVIDERS.proxmox;
   const idPrefix = useId();
+  const nameRef = useRef<HTMLInputElement>(null);
   const hostRef = useRef<HTMLInputElement>(null);
   const poolRef = useRef<HTMLInputElement>(null);
   const tokenIdRef = useRef<HTMLInputElement>(null);
@@ -458,10 +464,10 @@ function ProxmoxConnectionForm({
     if (!host || !tokenId || !secret || !pool || busy) return;
     setBusy(true);
     setProblem(null);
-    const outcome = await submitProxmoxConnection({ host, tokenId, secret, pool });
+    const outcome = await submitProxmoxConnection({ host, tokenId, secret, pool }, change ?? { kind: 'add', name: nameRef.current?.value.trim() || info.name });
     syncReady();
     setBusy(false);
-    if (outcome.ok) toast({ title: done, kind: 'success' });
+    if (outcome.ok) { toast({ title: done, kind: 'success' }); onCancel?.(); }
     else setProblem(outcome);
   };
 
@@ -483,6 +489,10 @@ function ProxmoxConnectionForm({
           <h3 className="text-sm font-medium tracking-title text-foreground">{title}</h3>
           <p className="max-w-2xl text-xs leading-[1.45] text-muted-foreground">{description}</p>
         </div>
+        {!change && <div className="space-y-1.5">
+          <Label htmlFor={`${idPrefix}-name`}>{t('compute.dc.displayName')}</Label>
+          <Input id={`${idPrefix}-name`} ref={nameRef} disabled={busy} maxLength={64} placeholder={info.name} autoComplete="off" required />
+        </div>}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
           <div className="space-y-1.5">
             <Label htmlFor={`${idPrefix}-host`} className="text-xs text-muted-foreground">{t('compute.settings.proxmox.host')}</Label>
@@ -599,7 +609,7 @@ function outcomeProblemText(
 }
 
 /** The provider card's status pill: Connected, Key refused, Not answering, or Slowed down. */
-function ProviderStatusPill({ provider }: { provider: ComputeProviderSnapshot }) {
+function ProviderStatusPill({ provider }: { provider: Pick<ComputeProviderSnapshot, 'status'> }) {
   const { t } = useI18n();
   const [tone, label]: [StatusTone, string] = provider.status === 'refused'
     ? ['error', t('compute.settings.status.refused')]
@@ -673,7 +683,7 @@ function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProv
       setChecking(false);
     }
   };
-  const credentialTitle = provider.id === 'proxmox' ? t('compute.settings.proxmox.title') : t('compute.settings.key.title');
+  const credentialTitle = t('compute.settings.key.title');
   return (
     <SettingsCard data-provider={provider.id}>
       <SettingsRow
@@ -696,16 +706,6 @@ function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProv
       />
       {/* A refused key can only be fixed with a new one, so the field is open from the start. */}
       {replacing || refused ? (
-        provider.id === 'proxmox' ? (
-          <ProxmoxConnectionForm
-            settingId="compute.key"
-            title={credentialTitle}
-            description={refused ? t('compute.settings.proxmox.refused') : t('compute.settings.proxmox.replaceHint')}
-            done={t('compute.settings.key.replaced', { provider: info.name })}
-            submit={t('compute.settings.key.replace')}
-            onCancel={refused ? undefined : () => setReplacing(false)}
-          />
-        ) : (
           <KeyField
             provider={provider.id}
             title={credentialTitle}
@@ -715,7 +715,6 @@ function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProv
             submit={t('compute.settings.key.replace')}
             onCancel={refused ? undefined : () => setReplacing(false)}
           />
-        )
       ) : (
         <SettingsRow
           settingId="compute.key"
@@ -724,9 +723,6 @@ function ConnectedProvider({ provider, connectedCount }: { provider: ComputeProv
           status={provider.keyExpiresAtMs === null ? null : <KeyExpiry atMs={provider.keyExpiresAtMs} />}
           control={<Button variant="outline" size="sm" onClick={() => setReplacing(true)}>{t('compute.settings.key.replace')}</Button>}
         />
-      )}
-      {provider.id === 'proxmox' && provider.monitoring && (
-        <MonitoringSettings key={JSON.stringify(provider.monitoring)} policy={provider.monitoring} restricted={provider.inventory?.restricted ?? false} />
       )}
       {loadKeyCommand !== null && loadHeldBack(provider) ? (
         <CommandRow caption={t('compute.settings.key.loadHeldBack', { provider: info.name })} command={loadKeyCommand} />
@@ -772,5 +768,141 @@ function CommandRow({ caption, command }: { caption: string; command: string }) 
     >
       <pre className="overflow-x-auto rounded-md border border-border/60 bg-muted/60 px-3 py-2 font-mono text-xs leading-5 text-foreground dark:bg-input/16">{command}</pre>
     </SettingsRow>
+  );
+}
+
+function ProxmoxCard({ provider }: { provider: ComputeProviderSnapshot }) {
+  const { t } = useI18n();
+  const [adding, setAdding] = useState(false);
+  return (
+    <SettingsCard data-provider="proxmox">
+      <SettingsRow
+        settingId="compute.datacenters"
+        title={<ProviderTitle provider="proxmox" />}
+        description={t('compute.settings.check.descriptionNoCost')}
+        control={
+          <Button size="sm" variant="outline" onClick={() => setAdding(!adding)}>
+            {t(adding ? 'common.cancel' : 'compute.dc.add')}
+          </Button>
+        }
+      />
+      {adding && (
+        <ProxmoxConnectionForm
+          title={t('compute.dc.add')}
+          description={t('compute.settings.proxmox.hint')}
+          submit={t('compute.settings.connect')}
+          done={t('compute.dc.saved')}
+          onCancel={() => setAdding(false)}
+        />
+      )}
+      {provider.datacenters.map((dc) => (
+        <DatacenterSettings key={dc.dcId} dc={dc} only={provider.datacenters.length === 1} />
+      ))}
+    </SettingsCard>
+  );
+}
+
+function DatacenterSettings({ dc, only }: { dc: ProxmoxDatacenter; only: boolean }) {
+  const { t } = useI18n();
+  const { askConfirmation } = useConfirmation();
+  const { dcId, endpointIds, activeEndpoint, monitoring, inventory } = dc;
+  const [form, setForm] = useState<Extract<ProxmoxChange, { kind: 'replace' | 'alternate' }>>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const update = async (change: Extract<ProxmoxChange, { kind: 'disconnect' | 'check' }>) => {
+    if (
+      change.kind === 'disconnect' &&
+      !(await askConfirmation({
+        title: t('compute.settings.disconnect.confirmTitle', { provider: dc.name }),
+        message: t(change.endpointId ? 'compute.dc.forgetEndpoint' : 'compute.dc.forget'),
+        confirmText: t('compute.settings.disconnect.button'),
+        variant: 'danger',
+      }))
+    )
+      return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await configureProxmox(change);
+      toast({ title: change.kind === 'check' ? t('compute.checked', { provider: dc.name }) : t('compute.dc.saved'), kind: 'success' });
+      setForm(undefined);
+    } catch (failure) {
+      const problem = readCommandError(failure);
+      setError(
+        problem.kind === 'refused'
+          ? t('compute.settings.proxmox.refused')
+          : problem.kind === 'unreachable'
+            ? t('compute.settings.connectUnreachable', { provider: dc.name })
+            : problem.message,
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+  const button = (label: string, onClick: () => void) => (
+    <Button size="sm" variant="outline" disabledReason={busy ? t('compute.settings.check.busy') : undefined} onClick={onClick}>
+      {label}
+    </Button>
+  );
+  return (
+    <>
+      <SettingsRow
+        settingId="compute.endpoints"
+        title={dc.name}
+        description={<code>{dcId}</code>}
+        status={<ProviderStatusPill provider={dc} />}
+        control={button(t('compute.dc.alternate'), () => setForm({ kind: 'alternate', dcId }))}
+      />
+      {(dc.conflict || dc.status === 'refused' || !dc.identityConfirmed || error) && (
+        <SettingsBlock>
+          <p className="text-xs text-error-foreground">
+            {error ??
+              t(
+                dc.conflict
+                  ? 'compute.dc.conflict'
+                  : dc.status === 'refused'
+                    ? 'compute.settings.proxmox.refused'
+                    : 'compute.dc.unconfirmed',
+              )}
+          </p>
+        </SettingsBlock>
+      )}
+      {endpointIds.map((endpointId, i) => (
+        <SettingsRow
+          key={endpointId}
+          settingId="compute.check"
+          title={t('compute.dc.endpoint', { number: i + 1 })}
+          description={endpointId === activeEndpoint ? t(i ? 'compute.dc.failover' : 'compute.dc.active') : undefined}
+          control={
+            <div className="flex flex-wrap justify-end gap-2">
+              {button(t('compute.dc.check'), () => void update({ kind: 'check', dcId, endpointId }))}
+              {button(t('compute.dc.replace'), () => setForm({ kind: 'replace', dcId, endpointId }))}
+              {endpointIds.length > 1 && button(t('compute.dc.remove'), () => void update({ kind: 'disconnect', dcId, endpointId }))}
+            </div>
+          }
+        />
+      ))}
+      {form && (
+        <ProxmoxConnectionForm
+          key={form.kind === 'replace' ? form.endpointId : form.kind}
+          change={form}
+          settingId="compute.key"
+          title={t(form.kind === 'replace' ? 'compute.dc.replace' : 'compute.dc.alternate')}
+          description={t('compute.settings.proxmox.replaceHint')}
+          submit={t('compute.settings.connect')}
+          done={t('compute.dc.saved')}
+          onCancel={() => setForm(undefined)}
+        />
+      )}
+      <MonitoringSettings key={JSON.stringify(monitoring)} dcId={dcId} policy={monitoring} restricted={inventory?.restricted ?? false} />
+      <SettingsRow
+        settingId="compute.disconnect"
+        title={t('compute.settings.disconnect.confirmTitle', { provider: dc.name })}
+        description={
+          only ? t('compute.settings.disconnect.descriptionOther', { provider: COMPUTE_PROVIDERS.proxmox.name }) : t('compute.dc.forget')
+        }
+        control={button(t('compute.settings.disconnect.button'), () => void update({ kind: 'disconnect', dcId, endpointId: null }))}
+      />
+    </>
   );
 }

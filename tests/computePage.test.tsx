@@ -413,7 +413,7 @@ describe('Fleet › Compute', () => {
     const pveOnly = overview('proxmox');
     expect(pveOnly).toContain('Proxmox');
     expect(pveOnly).toContain('cam-mbp-pve-feat');
-    expect(pveOnly).toContain('lxc · pve-01');
+    expect(pveOnly).toContain('lxc · node-a');
     expect(pveOnly).toContain('2 · no limit');
     expect(pveOnly).not.toContain('Plan hours left');
     expect(pveOnly).not.toContain('Plan hours this month');

@@ -256,7 +256,8 @@ describe('the commands between the webview and the native side', () => {
     });
 
     test('Proxmox monitoring takes a policy and dashboard links take an identity, never URLs or credentials', () => {
-      expect(signatures.get('set_proxmox_monitoring')?.args).toEqual(new Map([['policy', 'ProxmoxMonitoring']]));
+      expect(signatures.get('set_proxmox_monitoring')?.args).toEqual(new Map([['dcId', 'string'], ['policy', 'ProxmoxMonitoring']]));
+      expect(signatures.get('configure_proxmox')?.args).toEqual(new Map([['change', 'ProxmoxChange'], ['key', 'null | string']]));
       expect(signatures.get('open_proxmox_guest')?.args).toEqual(new Map([['target', 'ProxmoxGuestRef']]));
     });
 

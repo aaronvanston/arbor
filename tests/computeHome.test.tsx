@@ -8,8 +8,8 @@ import { I18nProvider } from '../src/i18n';
 import { canOpenView, computeByMachineView, computeView } from '../src/navigation';
 import type { ComputeProviderSnapshot } from '../src/native/types';
 import { alertDestination } from '../src/services/alertHistory';
-import { resetComputeStore, takeComputeSnapshot } from '../src/services/compute';
-import { homeComputeLine, homeComputeLineUrgent, sandboxesStartedOn } from '../src/services/computeHome';
+import { resetComputeStore, sandboxesStartedOn, takeComputeSnapshot } from '../src/services/compute';
+import { homeComputeLine, homeComputeLineUrgent } from '../src/services/computeHome';
 import { present } from './support/items';
 
 const NOW = Date.parse('2026-11-17T15:52:00Z');

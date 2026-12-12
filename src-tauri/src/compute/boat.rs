@@ -238,6 +238,7 @@ impl WireSandbox {
         let run_started_at_ms = (!restoring).then(|| created_at_ms.max(self.hydrated_at.unwrap_or(0)));
         Some(ListedSandbox {
             proxmox_guest: None,
+            node: None,
             ttl_unknown: false,
             name: self.name.unwrap_or_else(|| self.id.clone()),
             id: self.id,

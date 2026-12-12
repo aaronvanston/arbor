@@ -3,9 +3,12 @@
 use super::*;
 use std::collections::VecDeque;
 
+const START_MS: i64 = 1_736_503_200_000;
+
 struct Harness {
     engine: engine::Engine,
     files: Vec<Value>,
+    compute: Value,
     calls: Vec<(String, Value)>,
     updates: Vec<Value>,
     replies: Vec<u64>,
@@ -14,12 +17,13 @@ struct Harness {
 impl Harness {
     fn new() -> Self {
         let bundle = std::fs::read_to_string("target/test-monitors.js").unwrap();
-        let clock = "let now = 1736503200000; Date.now = () => now;";
+        let clock = format!("let now = {START_MS}; Date.now = () => now;");
         let tick = "const run = arborMonitors.turn; arborMonitors = {turn(input) { if (input) now += JSON.parse(input).advance || 0; return run(input); }};";
         let engine = engine::Engine::new(&format!("{clock}\n{bundle}\n{tick}")).unwrap();
         Self {
             engine,
             files: vec![],
+            compute: json!({"providers":[]}),
             calls: vec![],
             updates: vec![],
             replies: vec![],
@@ -60,7 +64,7 @@ impl Harness {
                                 json!({"revision":1,"thisMachine":"cam-mbp","t3Enabled":true,"t3Found":true,"t3":[],"sessions":[],"attention":{"items":[],"reporting":[]}})
                             }
                             "list_automations" => json!({"automations":[],"scans":[]}),
-                            "get_compute" => json!({"providers":[],"sandboxes":[]}),
+                            "get_compute" => self.compute.clone(),
                             "management_request" => {
                                 let request = &args["request"];
                                 if request["method"] == "PATCH"
@@ -162,6 +166,49 @@ fn packaged_policies_keep_working_across_cold_windows() {
         !h.updates.iter().any(|u| u["alerts"].is_array()),
         "no duplicate on reopen"
     );
+}
+
+#[test]
+fn a_windowless_compute_monitor_distinguishes_network_resume_from_endpoint_backoff() {
+    if std::env::var_os("ARBOR_TEST_MONITORS").is_none() {
+        return;
+    }
+    let mut h = Harness::new();
+    let snapshot = |at: i64| {
+        json!({"providers":[{
+            "id":"proxmox", "status":"unreachable", "limits":[], "sandboxes":[],
+            "checkedAtMs":null, "keyExpiresAtMs":null, "datacenters":[{
+                "dcId":"lab", "name":"Lab", "status":"unreachable", "attemptedAtMs":at,
+                "checkedAtMs":null, "inventory":null, "monitoring":{"enabled":true}
+            }]
+        }]})
+    };
+    let mut now = START_MS + 1600;
+    h.compute = snapshot(now);
+    h.drive(json!({"settings":{"arbor.compute.connected.v1":"[\"proxmox\"]"}}));
+    h.drive(json!({"advance":1600}));
+    assert_eq!(h.answers("get_compute").len(), 1);
+
+    // Neither the offline attempt nor the first one on reconnect starts the five-minute
+    // streak. A normal endpoint backoff, even ten minutes, must not reset it like sleep.
+    for (minutes, online, alerts) in [
+        (5, false, 0),
+        (5, true, 0),
+        (1, true, 0),
+        (4, true, 0),
+        (10, true, 1),
+        (10, true, 1),
+    ] {
+        let advance = minutes * 60_000;
+        now += advance;
+        h.drive(json!({"advance":advance, "network":online, "event":"compute-updated", "payload":snapshot(now)}));
+        assert_eq!(h.answers("notification_send").len(), alerts, "at {now}");
+    }
+    assert!(h.updates.is_empty());
+    assert!(h.answers("saved_store_set").iter().any(|args| {
+        args["name"] == "arbor.compute.alerted.v1"
+            && args["value"] == r#"["proxmox:infrastructure:lab:dc:lab:endpoint:warning"]"#
+    }));
 }
 
 #[test]

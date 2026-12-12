@@ -3,7 +3,6 @@ import { ComputeLimits } from '../components/compute/ComputeLimits';
 import { ComputeMix } from '../components/compute/ComputeMix';
 import { ComputeStats } from '../components/compute/ComputeStats';
 import { SandboxTable } from '../components/compute/SandboxTable';
-import { SandboxView } from '../components/compute/SandboxView';
 import { Page, PageBody, PageBreadcrumb, PageCrumbButton, PageTopbar } from '../components/layout/page';
 import { Alert, AlertDescription } from '../components/ui/alert';
 import { Button } from '../components/ui/button';
@@ -16,7 +15,7 @@ import { requestFocus } from '../focusRequests';
 import { useAgo } from '../hooks/useNow';
 import { useI18n } from '../i18n';
 import { cn } from '../lib/utils';
-import { computeSandboxView, computeView, type AppView, type ComputeParams } from '../navigation';
+import { computeSandboxView, computeView, infrastructureView, type AppView, type ComputeParams } from '../navigation';
 import type { ComputeProviderSnapshot } from '../native/types';
 import { readCommandError } from '../services/commandError';
 import {
@@ -36,7 +35,9 @@ import { COMPUTE_PROVIDERS, computeProviderName, useConnectedComputeProviders } 
 import { agentsFigure, loadNeedsKey } from '../services/computePage';
 import { useQuotaClock } from '../services/quotaTime';
 
-const Infrastructure = lazy(() => import('../components/compute/Datacenter').then((module) => ({ default: module.Infrastructure })));
+const SandboxView = lazy(() => import('../components/compute/SandboxView').then((m) => ({ default: m.SandboxView })));
+const DatacenterPage = lazy(() => import('../components/compute/DatacenterPage'));
+const Summaries = lazy(() => import('../components/compute/DatacenterPage').then((m) => ({ default: m.Summaries })));
 
 type Navigate = (view: AppView) => void;
 
@@ -78,16 +79,23 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
     const provider = params.provider;
     const providerSnapshot = findProvider(snapshot, provider);
     const sandbox = findSandbox(snapshot, provider, params.sandbox);
+    const owner = providerSnapshot?.datacenters.find((dc) => sandbox?.id.startsWith(`pve:${dc.dcId}:`));
     return (
       <Page width="main">
         <PageTopbar>
           <PageBreadcrumb
-            segments={[home, <PageCrumbButton key="provider" onClick={() => onNavigate(computeView(provider))}>{computeProviderName(provider)}</PageCrumbButton>, sandbox?.name ?? params.sandbox]}
+            segments={[home, <PageCrumbButton key="provider" onClick={() => onNavigate(computeView(provider))}>{computeProviderName(provider)}</PageCrumbButton>,
+              ...(owner ? [<PageCrumbButton key="dc" onClick={() => onNavigate(infrastructureView({ dcId: owner.dcId, kind: 'dc', id: owner.dcId }))}>{owner.name}</PageCrumbButton>] : []), sandbox?.name ?? params.sandbox]}
           />
         </PageTopbar>
         <PageBody gap="gap-6">
           {/* Keyed, so going straight from one sandbox to another never draws the first one's readings under the second's name. */}
-          {sandbox ? <SandboxView key={`${provider}/${sandbox.id}`} provider={provider} sandbox={sandbox} hasCost={providerSnapshot?.capabilities.cost ?? true} nowMs={nowMs} onNavigate={onNavigate} /> : (
+          {sandbox ? (
+            <Suspense fallback={<Skeleton className="h-64 rounded-xl" aria-label={t('compute.page.loading')} />}>
+              <SandboxView key={`${provider}/${sandbox.id}`} provider={provider} sandbox={sandbox}
+                hasCost={providerSnapshot?.capabilities.cost ?? true} nowMs={nowMs} onNavigate={onNavigate} />
+            </Suspense>
+          ) : (
             <Empty>
               <EmptyTitle>{t('compute.sandbox.gone')}</EmptyTitle>
               <Button variant="outline" size="sm" onClick={() => onNavigate(computeView(provider))}>{t('compute.sandbox.back')}</Button>
@@ -100,6 +108,22 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
 
   const providers = shownProviders(snapshot, params?.provider);
   const one = params?.provider ? findProvider(snapshot, params.provider) : undefined;
+  if (one?.id === 'proxmox') {
+    return (
+      <Suspense fallback={<Skeleton className="h-64 rounded-xl" aria-label={t('compute.page.loading')} />}>
+        <DatacenterPage
+          provider={one}
+          resource={params?.dcId && params.resource && params.resourceId
+            ? { dcId: params.dcId, kind: params.resource, id: params.resourceId }
+            : undefined}
+          nowMs={nowMs}
+          onNavigate={onNavigate}
+          home={home}
+          actions={<CheckNow providers={providers} />}
+          sandboxes={(scoped) => <ComputeOverview providers={[scoped]} nowMs={nowMs} onNavigate={onNavigate} hideInfrastructure />} />
+      </Suspense>
+    );
+  }
   return (
     <Page width="main">
       <PageTopbar actions={<CheckNow providers={providers} />}>
@@ -112,7 +136,7 @@ export function ComputePage({ params, onNavigate }: { params?: ComputeParams; on
             <Button variant="outline" size="sm" onClick={() => onNavigate(computeView())}>{t('compute.sandbox.back')}</Button>
           </Empty>
         ) : (
-          <ComputeOverview datacenter={one?.id === 'proxmox'} providers={providers} grouping={params?.group} machine={params?.machine} nowMs={nowMs} onNavigate={onNavigate} />
+          <ComputeOverview providers={providers} grouping={params?.group} machine={params?.machine} nowMs={nowMs} onNavigate={onNavigate} />
         )}
       </PageBody>
     </Page>
@@ -170,8 +194,8 @@ function CheckNow({ providers }: { providers: readonly ComputeProviderSnapshot[]
 }
 
 /** Every provider shown, or one: what's wrong with reading them, the figures, the table, the limits and the mix. */
-export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigate, datacenter = false }: {
-  datacenter?: boolean;
+export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigate, hideInfrastructure = false }: {
+  hideInfrastructure?: boolean;
   providers: ComputeProviderSnapshot[];
   /** The table's grouping the view asks for; without one it keeps the one it was left on. */
   grouping?: ComputeGrouping;
@@ -183,8 +207,7 @@ export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigat
   const { t } = useI18n();
   const sandboxes = allSandboxes(providers);
   const agents = agentsFigure(sandboxes);
-  const pve = providers.find((provider) => provider.id === 'proxmox' && provider.monitoring?.enabled);
-  const dc = pve?.inventory && pve.monitoring ? { dc: pve.inventory, policy: pve.monitoring, nowMs, stale: providerStale(pve, nowMs) } : null;
+  const pve = !hideInfrastructure && providers.find((p) => p.datacenters.some((dc) => dc.monitoring.enabled));
   const stale = providers.length > 0 && providers.every((provider) => providerStale(provider, nowMs));
   return (
     <>
@@ -194,12 +217,11 @@ export function ComputeOverview({ providers, grouping, machine, nowMs, onNavigat
           {provider.listPartial ? <ListPartialNote provider={provider} /> : null}
         </Fragment>
       ))}
-      {dc && (
+      {pve && (
         <Suspense fallback={<Skeleton className="h-12 rounded-xl" aria-label={t('compute.page.loading')} />}>
-          <Infrastructure {...dc} open={datacenter ? undefined : () => onNavigate(computeView('proxmox'))} />
+          <Summaries provider={pve} nowMs={nowMs} onNavigate={onNavigate} />
         </Suspense>
       )}
-      {datacenter && pve && !dc && <p className="text-sm text-muted-foreground">{t('compute.page.dcPending')}</p>}
       {agents.own > 0 && agents.notLinked === agents.own ? (
         <Alert
           icon={<Info />}

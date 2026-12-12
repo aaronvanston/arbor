@@ -29,7 +29,7 @@ mod model;
 mod storage;
 
 use config::PveBoxMeta;
-pub(super) use inventory::Observer;
+pub(super) use inventory::{check_identity, Observer};
 pub(crate) use model::*;
 
 const MINUTE: i64 = 60_000;
@@ -105,7 +105,7 @@ fn domain_is_lan(domain: &str) -> bool {
     LAN_SUFFIXES.iter().any(|suffix| name.len() > suffix.len() && name[name.len() - suffix.len()..].eq_ignore_ascii_case(suffix))
 }
 
-fn valid_pool(pool: &str) -> bool {
+pub(super) fn valid_pool(pool: &str) -> bool {
     !pool.is_empty() && pool.len() <= 64 && pool.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
@@ -180,9 +180,21 @@ fn parse_key(raw: &str) -> Option<ParsedKey<'_>> {
     Some(ParsedKey { origin, token, pool, tls_mode })
 }
 
-/// Proxmox sandbox ids in Arbor: `pve:<vmid>` where `<vmid>` is 1–9 ASCII digits.
+pub(super) fn locator(id: &str) -> Option<(Option<&str>, u32)> {
+    let tail = id.strip_prefix("pve:")?;
+    let (dc, number) = match tail.split_once(':') {
+        Some((dc, number)) if valid_pool(dc) => (Some(dc), number),
+        Some(_) => return None,
+        None => (None, tail),
+    };
+    if !digits(number, 9) || number.starts_with('0') {
+        return None;
+    }
+    Some((dc, number.parse().ok()?))
+}
+
 pub(crate) fn is_sandbox_id(id: &str) -> bool {
-    id.strip_prefix("pve:").is_some_and(|rest| !rest.is_empty() && rest.len() <= 9 && rest.bytes().all(|b| b.is_ascii_digit()))
+    locator(id).is_some()
 }
 
 /// Strictly read-only Proxmox endpoints Arbor may GET.
@@ -195,12 +207,29 @@ pub(crate) fn allows(path: &str) -> bool {
     }
     match path.split('/').collect::<Vec<_>>().as_slice() {
         ["", "cluster", "backup", id, "included_volumes"] => identifier(id),
+        ["", "nodes", node, query] if query.starts_with("tasks?") => {
+            valid_node(node)
+                && query.strip_prefix("tasks?typefilter=vzdump&since=").and_then(|q| q.split_once("&limit=")).is_some_and(
+                    |(since, limit)| {
+                        digits(since, 11) && digits(limit, 3) && limit.parse::<u32>().is_ok_and(|n| (1..=200).contains(&n))
+                    },
+                )
+        }
+        ["", "nodes", node, "storage", store, query] => {
+            valid_node(node)
+                && identifier(store)
+                && query.strip_prefix("content?content=backup&vmid=").is_some_and(|id| digits(id, 9) && !id.starts_with('0'))
+        }
         ["", "nodes", node, "storage"] | ["", "nodes", node, "disks", "lvmthin"] => valid_node(node),
         ["", "nodes", node, "lxc" | "qemu", vmid, "config"] => {
             valid_node(node) && !vmid.is_empty() && vmid.len() <= 9 && vmid.bytes().all(|b| b.is_ascii_digit())
         }
         _ => false,
     }
+}
+
+fn digits(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 fn identifier(s: &str) -> bool {
@@ -336,7 +365,7 @@ fn vcpus_of(value: Option<f64>) -> u32 {
     value.filter(|v| v.is_finite() && *v >= 0.0).map_or(0, |v| v.round().min(f64::from(u32::MAX)) as u32)
 }
 
-fn listed_from(row: &WireResource, meta: &PveBoxMeta, now_ms: i64) -> Option<ListedSandbox> {
+fn listed_from(dc_id: &str, row: &WireResource, meta: &PveBoxMeta, now_ms: i64) -> Option<ListedSandbox> {
     let vmid = row.vmid?;
     let kind = row.kind.as_deref()?;
     if !matches!(kind, "lxc" | "qemu") {
@@ -381,8 +410,9 @@ fn listed_from(row: &WireResource, meta: &PveBoxMeta, now_ms: i64) -> Option<Lis
 
     Some(ListedSandbox {
         proxmox_guest: None,
+        node: row.node.clone().filter(|s| valid_node(s)),
         ttl_unknown: meta_created_ms.is_none(),
-        id: format!("pve:{vmid}"),
+        id: format!("pve:{dc_id}:{vmid}"),
         name: row.name.clone().filter(|n| identifier(n)).unwrap_or_else(|| format!("sb-{vmid}")),
         size: format!("{kind_label} · {node}"),
         vcpus: vcpus_of(row.maxcpu),
@@ -577,6 +607,8 @@ mod tests {
             "/storage?type=lvmthin",
             "/cluster/backup",
             "/cluster/backup/job-1/included_volumes",
+            "/nodes/node-a/tasks?typefilter=vzdump&since=1723321000&limit=200",
+            "/nodes/node-a/storage/vault/content?content=backup&vmid=500",
             "/nodes/node-a/storage",
             "/nodes/node-a/disks/lvmthin",
             "/nodes/pve-01/lxc/500/config",
@@ -590,6 +622,14 @@ mod tests {
             "/cluster/backup/%2f/included_volumes",
             "/cluster/backup/job/included_volumes?x",
             "/nodes/node-a/storage/nas/content",
+            "/nodes/node-a/storage/../content?content=backup&vmid=500",
+            "/nodes/node-a/storage/nas/content?content=backup&vmid=500&notes=1",
+            "/nodes/node-a/storage/nas/content?content=backup&vmid=-5",
+            "/nodes/node-a/tasks/123/log",
+            "/nodes/node-a/tasks?typefilter=vzdump&since=0&limit=201",
+            "/nodes/node-a/tasks?typefilter=vzdump&since=-1&limit=2",
+            "/nodes/node-a/tasks?typefilter=all&since=10&limit=1",
+            "/nodes/node-a/tasks?typefilter=vzdump&since=1&limit=1&start=5",
             "/storage/fast",
             "/nodes/node-a/disks/lvmthin/",
             "/access/users",
@@ -606,11 +646,15 @@ mod tests {
 
     #[test]
     fn sandbox_id_shape_accepts_only_pve_vmids() {
+        assert!(is_sandbox_id("pve:lab:500"));
+        assert!(!is_sandbox_id("pve:lab:500:extra"));
         assert!(is_sandbox_id("pve:500"));
         assert!(is_sandbox_id("pve:9001"));
         assert!(!is_sandbox_id("500"));
         assert!(!is_sandbox_id("bx_23456789"));
         assert!(!is_sandbox_id("pve:"));
+        assert!(!is_sandbox_id("pve:0"));
+        assert!(!is_sandbox_id("pve:lab:0500"));
         assert!(!is_sandbox_id("pve:500/stop"));
         assert!(!is_sandbox_id("pve:1234567890"));
     }
@@ -637,8 +681,8 @@ mod tests {
         )
         .unwrap();
         let meta = PveBoxMeta { created_at: Some(1_799_999_400), expires_at: Some(1_800_006_600), ..Default::default() };
-        let sb = listed_from(&row, &meta, 1_800_000_000_000).unwrap();
-        assert_eq!(sb.id, "pve:500");
+        let sb = listed_from("lab", &row, &meta, 1_800_000_000_000).unwrap();
+        assert_eq!(sb.id, "pve:lab:500");
         assert_eq!(sb.name, "cam-mbp-feat");
         assert_eq!(sb.size, "lxc · pve-01");
         assert_eq!(sb.vcpus, 8);
@@ -656,7 +700,7 @@ mod tests {
                 "pool":"sandboxes","template":0,"maxcpu":4,"cpu":0.0,"mem":0,"maxmem":8589934592,"uptime":0}"#,
         )
         .unwrap();
-        let stopped = listed_from(&stopped_row, &meta, 1_800_000_000_000).unwrap();
+        let stopped = listed_from("lab", &stopped_row, &meta, 1_800_000_000_000).unwrap();
         assert_eq!(stopped.state, ComputeSandboxState::Stopped);
         assert_eq!(stopped.size, "kvm · pve-02");
         assert_eq!(stopped.run_started_at_ms, Some(1_799_999_400_000));
@@ -665,7 +709,7 @@ mod tests {
 
         // Non-positive created_at never produces a bogus auto_stop_seconds.
         let bad_meta = PveBoxMeta { created_at: Some(0), expires_at: Some(1_800_006_600), ..Default::default() };
-        assert_eq!(listed_from(&row, &bad_meta, 1_800_000_000_000).unwrap().auto_stop_seconds, None);
+        assert_eq!(listed_from("lab", &row, &bad_meta, 1_800_000_000_000).unwrap().auto_stop_seconds, None);
     }
 
     #[test]
@@ -685,7 +729,7 @@ mod tests {
         let now = 1_800_000_000_000_i64;
         let claim_sec = 1_799_999_990_i64;
         let meta = PveBoxMeta { created_at: Some(claim_sec), expires_at: Some(claim_sec + 900), ..Default::default() };
-        let sb = listed_from(&claimed_row, &meta, now).unwrap();
+        let sb = listed_from("lab", &claimed_row, &meta, now).unwrap();
         assert_eq!(sb.run_started_at_ms, Some(claim_sec * 1000));
         assert_eq!(sb.auto_stop_seconds, Some(900));
     }

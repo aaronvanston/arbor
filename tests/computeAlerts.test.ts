@@ -133,24 +133,24 @@ describe('Compute’s alert rules', () => {
   it('keeps a forgotten Proxmox sandbox alert open even though its id contains a colon', () => {
     const pve = scenario('proxmox');
     const first = nextComputeAlerts([], pve, NOW);
-    expect(first.alert.map(computeProblemKey)).toEqual(['proxmox:forgotten:pve:501']);
-    expect(first.alerted).toContain('proxmox:forgotten:pve:501');
+    expect(first.alert.map(computeProblemKey)).toEqual(['proxmox:forgotten:pve:dc-a:501']);
+    expect(first.alerted).toContain('proxmox:forgotten:pve:dc-a:501');
 
-    // Busy for a round: forgotten clears temporarily, and forgottenStillOpen must match `pve:501` in full.
+    // Busy for a round: forgotten clears temporarily, and forgottenStillOpen must match `pve:dc-a:501` in full.
     const busy: ComputeSnapshot = {
       providers: pve.providers.map((provider) => ({
         ...provider,
-        sandboxes: provider.sandboxes.map((sandbox) => (sandbox.id === 'pve:501' ? { ...sandbox, forgotten: null, forgottenHeld: true } : sandbox)),
+        sandboxes: provider.sandboxes.map((sandbox) => (sandbox.id === 'pve:dc-a:501' ? { ...sandbox, forgotten: null, forgottenHeld: true } : sandbox)),
       })),
     };
     const during = nextComputeAlerts(first.alerted, busy, NOW + MINUTE);
     expect(during.alert).toEqual([]);
-    expect(during.alerted).toContain('proxmox:forgotten:pve:501');
+    expect(during.alerted).toContain('proxmox:forgotten:pve:dc-a:501');
     expect(nextComputeAlerts(during.alerted, pve, NOW + 2 * MINUTE).alert).toEqual([]);
 
-    // Alert navigation opens the Proxmox sandbox page with `pve:501` intact.
+    // Alert navigation opens the Proxmox sandbox page with `pve:dc-a:501` intact.
     const note = computeAlertNotification(present(first.alert[0]), t, NOW);
-    expect(alertDestinationView(present(alertDestination({ kind: note.kind, subject: note.subject })))).toEqual(computeSandboxView('proxmox', 'pve:501'));
+    expect(alertDestinationView(present(alertDestination({ kind: note.kind, subject: note.subject })))).toEqual(computeSandboxView('proxmox', 'pve:dc-a:501'));
   });
 
   it('gives each of a sandbox’s problems its own topic, so their repeats fold apart', () => {

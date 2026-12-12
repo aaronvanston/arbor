@@ -1958,6 +1958,7 @@ fn main() {
             compute::open_compute_sandbox,
             compute::open_proxmox_guest,
             compute::set_proxmox_monitoring,
+            compute::configure_proxmox,
             compute::link_compute_sandbox,
             compute::unlink_compute_sandbox,
             usage::machine_health::agents::update_machine_agent,

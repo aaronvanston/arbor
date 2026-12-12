@@ -4,14 +4,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use ts_rs::TS;
 
-/// Bind consent to the origin, not the token. Replacing a key on the same endpoint keeps the
-/// policy; pointing the connection at a different server never broadens its reads by default.
+/// New consent is keyed by stable DC ID. The legacy origin fingerprint applies only to the
+/// migrated DC, never to another connection that happens to reuse its hostname.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct SavedMonitoring {
     endpoint: String,
     #[serde(flatten)]
     pub(crate) policy: ProxmoxMonitoring,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub(crate) datacenters: std::collections::BTreeMap<String, ProxmoxMonitoring>,
 }
 
 pub(super) fn endpoint(key: &ComputeKey) -> String {
@@ -20,8 +22,9 @@ pub(super) fn endpoint(key: &ComputeKey) -> String {
 }
 
 impl SavedMonitoring {
+    #[cfg(test)]
     pub(crate) fn new(key: &ComputeKey, policy: ProxmoxMonitoring) -> Self {
-        Self { endpoint: endpoint(key), policy }
+        Self { endpoint: endpoint(key), policy, ..Default::default() }
     }
 
     pub(crate) fn for_key(self, key: &ComputeKey) -> ProxmoxMonitoring {
@@ -144,6 +147,8 @@ pub(crate) struct ProxmoxGuest {
     #[ts(type = "number | null")]
     pub expires_at_ms: Option<i64>,
     pub covered: Option<bool>,
+    pub backup: Option<ProxmoxBackup>,
+    pub template_store: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, TS)]
@@ -165,6 +170,9 @@ pub(crate) struct ProxmoxStorage {
     pub backend: Option<String>,
     pub nodes: Vec<String>,
     pub unavailable_nodes: Vec<String>,
+    /// A shared row may include nodes whose status we couldn't read. Never pick one by position.
+    #[serde(skip)]
+    pub read_node: Option<String>,
     pub shared: Option<bool>,
     pub enabled: Option<bool>,
     pub active: Option<bool>,
@@ -185,7 +193,6 @@ pub(crate) struct ProxmoxStorage {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ProxmoxInventory {
     pub dc_id: String,
-    pub cluster_id: Option<String>,
     pub name: Option<String>,
     pub clustered: Option<bool>,
     pub quorate: Option<bool>,
@@ -202,4 +209,51 @@ pub(crate) struct ProxmoxInventory {
     pub storage: Vec<ProxmoxStorage>,
     /// Sandboxes have a single projection: the existing Compute list.
     pub guests: Vec<ProxmoxGuest>,
+}
+
+#[derive(Clone, Debug, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxmoxDatacenter {
+    pub dc_id: String,
+    pub name: String,
+    pub endpoint_ids: Vec<String>,
+    pub active_endpoint: String,
+    pub conflict: bool,
+    pub identity_confirmed: bool,
+    pub status: crate::compute::ComputeProviderStatus,
+    #[ts(type = "number | null")]
+    pub attempted_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub checked_at_ms: Option<i64>,
+    pub list_partial: bool,
+    pub monitoring: ProxmoxMonitoring,
+    pub inventory: Option<ProxmoxInventory>,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub(crate) enum ProxmoxChange {
+    Add { name: String },
+    Alternate { dc_id: String },
+    Replace { dc_id: String, endpoint_id: String },
+    Check { dc_id: String, endpoint_id: String },
+    Disconnect { dc_id: String, endpoint_id: Option<String> },
+}
+
+#[derive(Clone, Debug, Default, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxmoxBackup {
+    pub stores: Vec<String>,
+    #[ts(type = "number | null")]
+    pub last_at_ms: Option<i64>,
+    pub size: Option<f64>,
+    #[ts(type = "number | null")]
+    pub archives_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub tasks_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub failed_at_ms: Option<i64>,
+    #[ts(type = "number | null")]
+    pub expected_at_ms: Option<i64>,
+    pub daily: bool,
 }

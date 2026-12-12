@@ -32,9 +32,30 @@ pub(super) struct WireGuestConfig {
     description: Description,
     #[serde(default, deserialize_with = "flag")]
     pub onboot: Option<bool>,
+    #[serde(default, deserialize_with = "store_name")]
+    rootfs: Option<String>,
+    #[serde(default, deserialize_with = "store_name")]
+    scsi0: Option<String>,
+    #[serde(default, deserialize_with = "store_name")]
+    virtio0: Option<String>,
+    #[serde(default, deserialize_with = "store_name")]
+    sata0: Option<String>,
+}
+
+// Keep only the storage ID, never a volume path, mount options or guest configuration.
+fn store_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.and_then(|v| {
+        let (name, _) = v.split_once(':')?;
+        identifier(name).then(|| name.to_string())
+    }))
 }
 
 impl WireGuestConfig {
+    pub fn template_store(&self) -> Option<String> {
+        let mut stores = [&self.rootfs, &self.scsi0, &self.virtio0, &self.sata0].into_iter().flatten();
+        let first = stores.next()?;
+        stores.all(|s| s == first).then(|| first.clone())
+    }
     pub fn meta(&self) -> Option<&PveBoxMeta> {
         self.description.meta.as_ref()
     }
