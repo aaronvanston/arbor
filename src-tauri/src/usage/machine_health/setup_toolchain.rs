@@ -404,6 +404,8 @@ tool() {
       probed=$(sed -n 's/.*"runtime"[[:space:]]*:[[:space:]]*"\([0-9][0-9A-Za-z.+-]*\)".*/\1/p' "$HOME/.volta/tools/user/platform.json" 2>/dev/null | head -n 1)
       ;;
     *:*/.volta/bin/*) ;;
+    # Even --version can create a gh device id. Keep its state with the temporary probe output.
+    gh:*) probe env XDG_STATE_HOME="$work/state" "$bin" "$@" ;;
     git:/usr/bin/*|git:*/shims/*|python:/usr/bin/*|python:*/shims/*) [ "$clt" = 1 ] && probe "$bin" "$@" ;;
     *) probe "$bin" "$@" ;;
   esac
@@ -1582,6 +1584,7 @@ mod tests {
                 fake(&bin.join("bun"), "cat >/dev/null; echo 1.3.2");
                 fake(&bin.join("pnpm"), "sleep 30; echo 10.0.0");
                 fake(&bin.join("python3"), "echo Python 3.13.5 >&2");
+                fake(&bin.join("gh"), r#"state=${XDG_STATE_HOME:-$HOME/.local/state}/gh; mkdir -p "$state"; touch "$state/device-id"; echo 'gh version 2.74.0'"#);
                 // A check that fails says nothing, even when its error has a version in it.
                 fake(&bin.join("deno"), "echo 'mise use -g deno@2.4.0'; exit 1");
                 // Go's version comes from its VERSION file: running go writes telemetry.
@@ -1632,6 +1635,7 @@ mod tests {
                 assert_eq!(tool("bun").and_then(|found| found.1).as_deref(), Some("1.3.2"));
                 assert_eq!(tool("pnpm").map(|found| found.1), Some(None));
                 assert_eq!(tool("python").and_then(|found| found.1).as_deref(), Some("3.13.5"));
+                assert_eq!(tool("gh").and_then(|found| found.1).as_deref(), Some("2.74.0"));
                 assert_eq!(tool("deno").map(|found| found.1), Some(None));
                 assert_eq!(tool("go").and_then(|found| found.1).as_deref(), Some("1.24.4"));
                 assert_eq!(tool("yarn").map(|found| found.1), Some(None));
