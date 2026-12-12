@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import type { MessageKey, MessageVariables } from '../i18n/resources';
-import { getFleetSources, type T3SkipReason } from './fleetSources';
+import { getFleetPulse, getFleetSources, type T3SkipReason } from './fleetSources';
 import { LIVE_ACTIVE_MS, liveSessionName } from './liveSessions';
 import { useQuotaClock } from './quotaTime';
 import { savedStore } from './savedStore';
@@ -809,6 +809,7 @@ export function setFleetSources(next: FleetSources) {
     emit(changeListeners);
   }
   emit(readListeners);
+  return board;
 }
 
 /** The sources as last read, or null before the first read. */
@@ -828,12 +829,47 @@ export function setFleetFailure(error: string) {
   emit(readListeners);
 }
 
-/** Reads the sources again, for the monitor and a Retry. */
-export async function loadFleetSources() {
+// The native revision catches lost events. Also rebuild periodically for changes that have
+// no event, such as requests aging out of the six-hour window. A pulse never extends this age.
+const FULL_READ_MS = 15 * 60_000;
+
+async function readFleet(quiet: boolean) {
+  const last = sources;
+  const now = Date.now();
+  if (quiet && !failure && last && now >= last.nowMs && now - last.nowMs < FULL_READ_MS
+    && !last.attention.items.some((item) => now - item.sinceMs > FLEET_WINDOW_MS)) {
+    const times = await getFleetPulse(last.revision);
+    if (times && times.length === last.t3.length) {
+      const t3: T3Channel[] = [];
+      for (const channel of last.t3) {
+        const time = times.find((c) => c.machine === channel.machine && c.channel === channel.channel);
+        if (!time) return getFleetSources();
+        t3.push({ ...channel, readAtMs: time.readAtMs });
+      }
+      // Even with unchanged rows, a wait can mature, a snooze can end or a machine go quiet.
+      return { ...last, t3 };
+    }
+  }
+  return getFleetSources();
+}
+
+/** A failure keeps the old board, but forces the next check to fetch a full snapshot.
+ * A manual retry or focus refresh takes precedence over an older read still in flight. */
+let lastRead = 0;
+let retry = false;
+export async function loadFleetSources(quiet = false) {
+  const id = ++lastRead;
   try {
-    setFleetSources(await getFleetSources());
+    const next = await readFleet(quiet && !retry);
+    if (id !== lastRead) return null;
+    retry = false;
+    return setFleetSources(next);
   } catch (error) {
-    setFleetFailure(String(error));
+    if (id === lastRead) {
+      retry = true;
+      setFleetFailure(String(error));
+    }
+    return null;
   }
 }
 

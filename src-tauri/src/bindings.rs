@@ -105,6 +105,7 @@ mod tests {
         types.visit::<crate::usage::limit_history::LimitAccountRename>();
         types.visit::<crate::usage::limit_trend::LimitTrendAccount>();
         types.visit::<crate::usage::fleet::FleetSources>();
+        types.visit::<crate::usage::fleet::FleetReadTime>();
         types.visit::<crate::usage::fleet::FleetTrayCounts>();
         types.visit::<crate::usage::antiburn::AntiburnStatus>();
         types.visit::<crate::usage::work::WorkCounter>();

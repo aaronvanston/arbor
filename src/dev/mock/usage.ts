@@ -47,6 +47,7 @@ import { sessionClient, sessionPlace, sessionRepository } from '../../services/u
 import type { CommandAnswers } from './answers';
 import bundledPriceCatalog from '../../../src-tauri/resources/model_prices.json';
 import { coreStatus, heavyScenario } from './core';
+import { trayWaiting } from './app';
 import { freshInstall, iso, later, mockLog, now, params, realSize } from './scenario';
 import { PARTIAL_ACCOUNT_INDEX, PARTIAL_MODEL } from './core';
 
@@ -1322,7 +1323,7 @@ const mockFleetSources = (): FleetSources => {
   const nowMs = Date.now();
   const attention = mockAgentAttention();
   if (fleetScenario === 'empty') {
-    return { nowMs, thisMachine: 'cam-mbp', t3Enabled: mockT3Enabled, t3Found: mockT3Found, t3: [], attention: { items: [], reporting: attention.reporting }, sessions: [] };
+    return { revision: 0, nowMs, thisMachine: 'cam-mbp', t3Enabled: mockT3Enabled, t3Found: mockT3Found, t3: [], attention: { items: [], reporting: attention.reporting }, sessions: [] };
   }
   const t3 = !mockT3Enabled || !mockT3Found ? [] : (fleetScenario === 'many' || realSize ? manyT3Channels() : defaultT3Channels()).map((channel): T3Channel => {
     const { machine, threads } = channel;
@@ -1342,7 +1343,7 @@ const mockFleetSources = (): FleetSources => {
     .filter((session) => session.lastActiveAtMs >= nowMs - 6 * 3_600_000)
     .sort((a, b) => b.lastActiveAtMs - a.lastActiveAtMs)
     .map((session) => ({ session, lastRequestFailed: session.id === '0199a0f4-6e21-7c3d-9a8b-1c2d3e4f5a6b' }));
-  return { nowMs, thisMachine: 'cam-mbp', t3Enabled: mockT3Enabled, t3Found: mockT3Found, t3, attention, sessions };
+  return { revision: 0, nowMs, thisMachine: 'cam-mbp', t3Enabled: mockT3Enabled, t3Found: mockT3Found, t3, attention, sessions };
 };
 
 // The sessions a query's requests belong to, and those the Sessions page's own filters leave.
@@ -1787,7 +1788,8 @@ export const usageAnswers: CommandAnswers<UsageCommands> = {
   has_active_sessions: () => mockLiveSessions().running > 0,
   get_live_sessions: () => mockLiveSessions(),
   get_fleet_sources: () => mockFleetSources(),
-  get_fleet_tray_counts: () => ({ waiting: mockFleetSources().attention.items.length }),
+  get_fleet_pulse: () => mockFleetSources().t3.map(({ machine, channel, readAtMs }) => ({ machine, channel, readAtMs })),
+  get_fleet_tray_counts: () => ({ waiting: trayWaiting }),
   // ?antiburn=missing: a Mac without Antiburn.
   get_antiburn: () => ({ installed: params.get('antiburn') !== 'missing' && !freshInstall, thisMachine: 'cam-mbp' }),
   open_antiburn: () => { mockLog('open_antiburn', null); return null; },

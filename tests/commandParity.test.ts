@@ -167,6 +167,7 @@ function listedCommands() {
 
 /** Commands only `arbor` reaches, each with why the window has no use for it yet. */
 const CLI_ONLY: Record<string, string> = {
+  get_fleet_tray_counts: 'the window owns the count; the CLI reads the last value it published',
   get_work_counters: 'measure a closed window from the command line without waking its UI',
   export_session_archive: 'exporting sessions is asked for on the command line; the window has no export yet',
   read_session_analytics: 'its rows can hold what was said in a session, which never reaches the window',

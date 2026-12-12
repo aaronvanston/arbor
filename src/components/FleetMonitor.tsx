@@ -2,11 +2,9 @@ import { useEffect, useRef } from 'react';
 import type { RunHarness } from '../native/types';
 import { liveRefresh } from '../services/liveRefresh';
 import { useAppPreferences } from '../appPreferences';
-import { currentFleetBoard, currentFleetSources, loadFleetSources, recentSessionIds, useFleetBoard, waitingCount, workingByMachine } from '../services/fleetBoard';
-import { ATTENTION_ALERT_AFTER_MS } from '../services/agentAttention';
-import { isWindowHidden } from '../services/hiddenPace';
+import { loadFleetSources, recentSessionIds, useFleetBoard, waitingCount, workingByMachine } from '../services/fleetBoard';
 import { reportWorkingSessions } from '../services/pools';
-import { getFleetTrayCounts, setT3ThreadsEnabled, setT3ThreadTitles, setTrayWaiting, T3_THREADS_UPDATED_EVENT } from '../services/fleetSources';
+import { setT3ThreadsEnabled, setT3ThreadTitles, setTrayWaiting, T3_THREADS_UPDATED_EVENT } from '../services/fleetSources';
 import { runHarnessesOff, setRunHarnessesOff } from '../services/runs';
 
 /** New events from a machine's reporter, and new requests, which can end a wait or start work. */
@@ -37,16 +35,9 @@ export function FleetMonitor() {
 
   useEffect(() => {
     const watch = liveRefresh(async (changed) => {
-      // A count alone can't refresh pool slots or mature a reporter's Needs you alert.
-      const previous = currentFleetSources();
-      const waitingForAlert = previous?.attention.items.some((item) => previous.nowMs - item.sinceMs < ATTENTION_ALERT_AFTER_MS[item.kind]);
-      if (document.hidden && !changed && previous && !waitingForAlert) {
-        trayWaitingRef.current = (await getFleetTrayCounts()).waiting;
-      } else {
-        await loadFleetSources();
-        const next = currentFleetBoard();
-        if (next) await updateTrayWaiting(waitingCount(next));
-      }
+      const next = await loadFleetSources(document.hidden && !changed);
+      // Retry a failed tray write even when the board itself hasn't changed.
+      if (next) await updateTrayWaiting(waitingCount(next));
     }, SOURCE_EVENTS, CHECK_THROTTLE_MS, CHECK_INTERVAL_MS);
     checkRef.current = watch.check;
     return () => {
@@ -80,7 +71,7 @@ export function FleetMonitor() {
   // Snoozing, seeing a row and time passing change the count as much as a new read does.
   const waiting = board ? waitingCount(board) : null;
   useEffect(() => {
-    if (!isWindowHidden() && waiting !== null) void updateTrayWaiting(waiting);
+    if (waiting !== null) void updateTrayWaiting(waiting);
   }, [waiting]);
 
   // Pools count a machine's agents as its sessions working now, so they read the same as the sidebar and Home; the

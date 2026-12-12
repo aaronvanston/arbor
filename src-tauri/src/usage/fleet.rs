@@ -5,6 +5,7 @@
 
 use super::machine_health::attention::{self, AgentAttentionReport};
 use ts_rs::TS;
+use std::sync::atomic::{AtomicU32, Ordering};
 use super::machine_health::t3_threads::{self, ArborSession, T3Channel};
 use super::machine_health::MachineHealthState;
 use super::*;
@@ -17,6 +18,7 @@ const SESSION_LIMIT: usize = 200;
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FleetSources {
+    revision: u32,
     now_ms: i64,
     /// This Mac, as the Machines page names it.
     this_machine: String,
@@ -50,11 +52,13 @@ pub(crate) async fn get_fleet_sources(
     state: tauri::State<'_, MachineHealthState>,
     gui_config_state: tauri::State<'_, GuiConfigState>,
 ) -> Result<FleetSources, String> {
+    // Read the revision first: a change racing this snapshot must invalidate it, not be lost.
+    let revision = REVISION.load(Ordering::Acquire);
     let config = gui_config_state.snapshot()?;
     let waits = attention::pending_waits(&state);
     let t3 = t3_threads::snapshot(&state);
     let now_ms = Local::now().timestamp_millis();
-    run_usage_task(move || fleet_sources(&*open_usage_database()?, &config, waits, t3, now_ms)).await
+    run_usage_task(move || fleet_sources(&*open_usage_database()?, &config, waits, t3, now_ms, revision)).await
 }
 
 pub(super) fn fleet_sources(
@@ -63,6 +67,7 @@ pub(super) fn fleet_sources(
     waits: attention::PendingWaits,
     t3: t3_threads::T3Snapshot,
     now_ms: i64,
+    revision: u32,
 ) -> Result<FleetSources, String> {
     let _work = work::Job::Fleet.start();
     let attention = attention::attention_report(connection, config, waits, now_ms)?;
@@ -70,6 +75,7 @@ pub(super) fn fleet_sources(
     let mut channels = t3.channels;
     link_t3_threads(connection, &mut channels)?;
     Ok(FleetSources {
+        revision,
         now_ms,
         this_machine: t3.this_machine,
         t3_enabled: t3.enabled,
@@ -104,25 +110,33 @@ pub(super) fn bench_channels(agent_ids: &[String]) -> t3_threads::T3Snapshot {
     }
 }
 
-/// The tray badge's one count, without reading proxy sessions or serializing
-/// T3 threads. The full fleet source remains for the visible board.
+// Events wake the board, but a missed event must not strand an alert. A quiet minute
+// checks this number independently without opening usage.db or copying any threads.
+static REVISION: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn changed() {
+    REVISION.fetch_add(1, Ordering::Release);
+}
+
 #[tauri::command]
-pub(crate) async fn get_fleet_tray_counts(
-    app: tauri::AppHandle,
-    state: tauri::State<'_, MachineHealthState>,
-) -> Result<FleetTrayCounts, String> {
-    let now_ms = Local::now().timestamp_millis();
-    let t3 = t3_threads::waiting_ids(&state, now_ms);
-    let pending = attention::pending_waits(&state);
-    let counts = run_usage_task(move || {
-        let _work = work::Job::Tray.start();
-        let mut waiting = t3;
-        waiting.extend(attention::pending_waiting_ids(&*open_usage_database()?, pending, now_ms)?);
-        Ok(FleetTrayCounts { waiting: waiting.len().min(u32::MAX as usize) as u32 })
-    })
-    .await?;
-    crate::tray::set_tray_waiting(app, counts.waiting).await?;
-    Ok(counts)
+pub(crate) fn get_fleet_pulse(state: tauri::State<'_, MachineHealthState>, revision: u32) -> Option<Vec<FleetReadTime>> {
+    let _work = work::Job::Tray.start();
+    let times = t3_threads::read_times(&state);
+    (revision == REVISION.load(Ordering::Acquire)).then_some(times)
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct FleetReadTime {
+    pub(super) machine: String,
+    pub(super) channel: t3_threads::T3ChannelKind,
+    pub(super) read_at_ms: i64,
+}
+
+/// The fleet board's last tray count, including its snoozes. Reading it never changes the badge.
+#[tauri::command]
+pub(crate) fn get_fleet_tray_counts() -> FleetTrayCounts {
+    FleetTrayCounts { waiting: crate::tray::tray_waiting() }
 }
 
 /// Each thread's latest request: when it was made, and whether it failed without being canceled. One statement for

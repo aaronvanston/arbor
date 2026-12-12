@@ -472,6 +472,10 @@ static TRAY_BADGE: Mutex<TrayBadge> = Mutex::new(TrayBadge {
     unread: 0,
 });
 
+pub(crate) fn tray_waiting() -> u32 {
+    TRAY_BADGE.lock().unwrap_or_else(std::sync::PoisonError::into_inner).waiting
+}
+
 /// The count beside the menu bar icon: the sessions waiting on their user when there are any, since
 /// those need an answer, otherwise the unread alerts. Nothing at zero, and capped so the icon
 /// doesn't grow wide.

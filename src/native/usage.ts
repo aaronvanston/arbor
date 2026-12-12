@@ -4,6 +4,7 @@ import type {
   CacheMisses,
   CapacityQuery,
   CapacityReport,
+  FleetReadTime,
   FleetSources,
   FleetTrayCounts,
   LimitAccountRename,
@@ -54,6 +55,7 @@ export type UsageCommands = {
   get_work_counters: { result: WorkCounter[] };
   has_active_sessions: { result: boolean };
   get_live_sessions: { result: LiveSessionsReport };
+  get_fleet_pulse: { args: { revision: number }; result: FleetReadTime[] | null };
   get_fleet_sources: { result: FleetSources };
   get_fleet_tray_counts: { result: FleetTrayCounts };
   get_antiburn: { result: AntiburnStatus };

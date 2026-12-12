@@ -1,7 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
+import { clearMocks } from '@tauri-apps/api/mocks';
+import { mockCommands } from '../src/dev/mock/answers';
+import { nextAttentionAlerts } from '../src/services/agentAttention';
 import { translate } from '../src/i18n';
 import {
   boardForMachine,
+  currentFleetBoard,
+  currentFleetSources,
+  loadFleetSources,
   buildFleetBoard,
   effectiveSnooze,
   FLEET_STATUS_ORDER,
@@ -87,7 +93,7 @@ const wait = (fields: Partial<AttentionItem> = {}): AttentionItem => ({
 });
 
 const sources = (fields: Partial<FleetSources> = {}): FleetSources => ({
-  nowMs: NOW, thisMachine: 'cam-mbp', t3Enabled: true, t3Found: true, t3: [], attention: { items: [], reporting: ['cam-mbp'] }, sessions: [], ...fields,
+  revision: 0, nowMs: NOW, thisMachine: 'cam-mbp', t3Enabled: true, t3Found: true, t3: [], attention: { items: [], reporting: ['cam-mbp'] }, sessions: [], ...fields,
 });
 const board = (input: Partial<FleetSources>, options: { now?: number; snoozes?: FleetSnoozes; seen?: Record<string, number>; asked?: Record<string, number> } = {}) =>
   buildFleetBoard(sources(input), { now: NOW, ...options });
@@ -752,6 +758,68 @@ describe('the snooze and seen stores', () => {
     stopChanges();
     stopReads();
     setFleetSources(sources());
+  });
+
+  it('retries a failed full read on the next quiet minute and checks the wait exactly once', async () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { value: {}, configurable: true });
+    const now = Date.now();
+    let reads = 0;
+    const calls = mockCommands({
+      get_fleet_sources: () => {
+        if (!reads++) throw new Error('temporarily busy');
+        return sources({ nowMs: now, attention: { reporting: [], items: [wait({ sinceMs: now - MINUTE })] } });
+      },
+      get_fleet_pulse: () => [],
+    });
+    try {
+      setFleetSources(sources({ nowMs: now - MINUTE }));
+      await loadFleetSources();
+      await loadFleetSources(true);
+      const check = (state = {}) => nextAttentionAlerts(state, present(currentFleetSources()).attention.items, now, { permission: true, waiting: true });
+      const first = check();
+      expect(first.due).toHaveLength(1);
+      await loadFleetSources(true);
+      expect(check(first.state).due).toHaveLength(0);
+      expect(calls.map(({ command }) => command)).toEqual(['get_fleet_sources', 'get_fleet_sources', 'get_fleet_pulse']);
+    } finally {
+      setFleetSources(sources());
+      clearMocks();
+      if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
+  });
+
+  it('uses real channel heartbeats and the same badge rules while hidden, even after a missed event', async () => {
+    const originalWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+    Object.defineProperty(globalThis, 'window', { value: {}, configurable: true });
+    const now = Date.now();
+    const remote = channel('cedar-02', [thread({ pendingApprovals: 1 })], { readAtMs: now - 3 * MINUTE });
+    let changed = false;
+    const calls = mockCommands({
+      get_fleet_pulse: () => changed ? null : [{ machine: 'cedar-02', channel: 'userdata', readAtMs: now }],
+      get_fleet_sources: () => sources({ nowMs: now, attention: { reporting: [], items: [wait({ kind: 'waiting', sinceMs: now })] } }),
+    });
+    try {
+      setFleetSources(sources({ nowMs: now - 3 * MINUTE, t3: [remote] }));
+      const count = () => waitingCount(present(currentFleetBoard()));
+      expect(count()).toBe(0);
+      await loadFleetSources(true);
+      expect(count()).toBe(1);
+      const undo = snoozeFleetSession(only(present(currentFleetBoard())).key, now + HOUR, now + 1);
+      await loadFleetSources(true);
+      expect(count()).toBe(0);
+      undo();
+      changed = true;
+      await loadFleetSources(true);
+      expect(count()).toBe(0);
+      expect(calls.map(({ command }) => command)).toEqual(['get_fleet_pulse', 'get_fleet_pulse', 'get_fleet_pulse', 'get_fleet_sources']);
+    } finally {
+      setFleetSources(sources());
+      clearMocks();
+      if (originalWindow) Object.defineProperty(globalThis, 'window', originalWindow);
+      else Reflect.deleteProperty(globalThis, 'window');
+    }
   });
 
   it('keep ids and times only, and forget old ones', () => {

@@ -2236,7 +2236,14 @@ export type FleetProxySession = {
   lastRequestFailed: boolean,
 };
 
+export type FleetReadTime = {
+  machine: string,
+  channel: T3ChannelKind,
+  readAtMs: number,
+};
+
 export type FleetSources = {
+  revision: number,
   nowMs: number,
   /**
    * This Mac, as the Machines page names it.

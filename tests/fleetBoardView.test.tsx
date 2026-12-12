@@ -25,7 +25,7 @@ const wait = (fields: Partial<AttentionItem> = {}): AttentionItem => ({
   machine: 'cedar-02', agent: 'codex', sessionId: CODEX, kind: 'waiting', sinceMs: NOW - 41 * MINUTE, session: null, ...fields,
 });
 const sources = (fields: Partial<FleetSources> = {}): FleetSources => ({
-  nowMs: NOW, thisMachine: 'cam-mbp', t3Enabled: true, t3Found: true, t3: [], attention: { items: [], reporting: [] }, sessions: [], ...fields,
+  revision: 0, nowMs: NOW, thisMachine: 'cam-mbp', t3Enabled: true, t3Found: true, t3: [], attention: { items: [], reporting: [] }, sessions: [], ...fields,
 });
 const busy = sources({
   t3: [
@@ -46,7 +46,7 @@ const view = (board: FleetBoard | null, failure = '', fields: { onRetry?: () => 
   </I18nProvider>,
 ));
 
-afterEach(() => setFleetSources(sources()));
+afterEach(() => { setFleetSources(sources()); });
 
 describe('the live board', () => {
   test('says what needs you, then each machine with its sessions by project, the notes and the idle ones folded', () => {

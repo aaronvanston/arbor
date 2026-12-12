@@ -9,6 +9,8 @@ import type { CommandAnswers } from './answers';
 import { configSettings, coreStatus } from './core';
 import { freshInstall, mockLog, params } from './scenario';
 
+export let trayWaiting = 0;
+
 const softwareSettings: SoftwareSettings = {
   closeBehavior: 'ask',
   autostartEnabled: true,
@@ -283,7 +285,7 @@ export const appAnswers: CommandAnswers<AppCommands> = {
   set_tray_status: (args) => { mockLog('tray_status', args.indicator); return null; },
   frontend_ready: (args) => { mockLog('frontend_ready', args); return null; },
   set_tray_unread: (args) => { mockLog('tray_unread', args.count); return null; },
-  set_tray_waiting: (args) => { mockLog('tray_waiting', args.count); return null; },
+  set_tray_waiting: (args) => { trayWaiting = args.count; mockLog('tray_waiting', args.count); return null; },
   set_quit_guard: (args) => { quitGuard = { enabled: args.enabled !== false, armedAt: null }; mockLog('quit_guard', quitGuard.enabled); return null; },
   get_zoom_level: () => zoomLevel,
   get_product_analytics: () => productAnalytics,

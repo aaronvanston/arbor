@@ -110,7 +110,6 @@ const COLUMNS: [(&str, &str); 34] = [
 const DATABASE_FILE: &str = "state.sqlite";
 const WAL_FILE: &str = "state.sqlite-wal";
 const RUNTIME_FILE: &str = "server-runtime.json";
-const MACHINE_QUIET_MS: i64 = 2 * 60 * 1000;
 
 pub(crate) const T3_THREADS_UPDATED_EVENT: &str = "t3-threads-updated";
 
@@ -1019,6 +1018,17 @@ pub(super) struct T3Log {
 }
 
 impl T3Log {
+    // The midpoint timestamps the data, not the schedule. Using it to pace reads can skip
+    // every other 30-second tick even on a healthy connection.
+    fn begin_poll(&mut self, now_ms: i64) -> bool {
+        if self.polling || self.polled_at.is_some_and(|at| now_ms >= at && now_ms - at < REMOTE_INTERVAL_MS) {
+            return false;
+        }
+        self.polled_at = Some(now_ms);
+        self.polling = true;
+        true
+    }
+
     /// Puts in a new set of channels. Returns whether anything but the read times changed.
     fn replace(&mut self, channels: Vec<T3Channel>) -> bool {
         {
@@ -1045,6 +1055,13 @@ impl T3Log {
 }
 
 fn apply_local(log: &mut T3Log, machine: &str, scans: Vec<LocalScan>, now_ms: i64) -> bool {
+    // A quiet database needs a heartbeat, not a clone and comparison of every thread.
+    if scans.len() == log.channels.len() && scans.iter().zip(&log.channels).all(|(scan, channel)| {
+        scan.read.is_none() && scan.kind == channel.channel && channel.machine == machine
+    }) {
+        for channel in &mut log.channels { channel.read_at_ms = now_ms; }
+        return false;
+    }
     let mut channels = Vec::new();
     for scan in scans {
         match scan.read {
@@ -1386,11 +1403,7 @@ fn take_remote(state: &MachineHealthState, now_ms: i64) -> Vec<Machine> {
         .values_mut()
         .filter(|series| !series.local && series.host.enabled && !series.host.endpoint.trim().is_empty())
         .filter(|series| series.error.is_none() && series.last_ok_at.is_some() && series.agents.t3().is_some())
-        .filter(|series| !series.t3.polling && series.t3.polled_at.is_none_or(|at| now_ms - at >= REMOTE_INTERVAL_MS))
-        .map(|series| {
-            series.t3.polling = true;
-            Machine::listed(series)
-        })
+        .filter_map(|series| series.t3.begin_poll(now_ms).then(|| Machine::listed(series)))
         .collect()
 }
 
@@ -1411,7 +1424,6 @@ fn record_remote(state: &MachineHealthState, machine: &str, host: &MachineHost, 
     }
     let log = &mut series.t3;
     log.polling = false;
-    log.polled_at = Some(at_ms);
     if !enabled() {
         return false;
     }
@@ -1432,6 +1444,7 @@ fn record_remote(state: &MachineHealthState, machine: &str, host: &MachineHost, 
 // ---------------------------------------------------------------------------
 
 fn emit_updated(app: &tauri::AppHandle) {
+    crate::usage::fleet::changed();
     let _ = app.emit(T3_THREADS_UPDATED_EVENT, Local::now().timestamp_millis());
 }
 
@@ -1471,6 +1484,7 @@ pub(super) async fn poll_loop(app: tauri::AppHandle, token: CancellationToken) {
 #[tauri::command]
 pub(crate) async fn set_t3_threads_enabled(enabled: bool, state: tauri::State<'_, MachineHealthState>) -> Result<(), String> {
     let was = ENABLED.swap(enabled, Ordering::SeqCst);
+    if was != enabled { crate::usage::fleet::changed(); }
     if !enabled {
         let mut inner = state.lock();
         inner.local_t3 = T3Log::default();
@@ -1497,6 +1511,7 @@ pub(crate) async fn set_t3_thread_titles(enabled: bool, state: tauri::State<'_, 
             series.t3 = T3Log::default();
         }
     }
+    crate::usage::fleet::changed();
     WAKE.notify_one();
     Ok(())
 }
@@ -1539,50 +1554,30 @@ pub(in crate::usage) fn snapshot(state: &MachineHealthState) -> T3Snapshot {
     let found = inner.series.values().any(|series| series.host.enabled && series.agents.t3().is_some())
         || std::env::var_os("T3CODE_HOME").is_some()
         || std::env::var_os("HOME").is_some_and(|home| Path::new(&home).join(".t3").is_dir());
+    let channels = collect_channels(&inner, enabled, target.as_ref(), T3Channel::clone);
+    T3Snapshot { enabled, found, this_machine, channels }
+}
+
+fn collect_channels<T>(inner: &Inner, enabled: bool, target: Option<&LocalTarget>, project: impl Fn(&T3Channel) -> T) -> Vec<T> {
     let mut channels = Vec::new();
     if enabled {
         for series in inner.series.values().filter(|series| series.host.enabled) {
             if series.local || series.agents.t3().is_some() {
-                channels.extend(series.t3.channels.iter().cloned());
+                channels.extend(series.t3.channels.iter().map(&project));
             }
         }
         if matches!(target, Some(LocalTarget::ThisMachine(_))) {
-            channels.extend(inner.local_t3.channels.iter().cloned());
+            channels.extend(inner.local_t3.channels.iter().map(project));
         }
     }
-    T3Snapshot { enabled, found, this_machine, channels }
+    channels
 }
 
-/// IDs of T3 threads asking for approval or input, read from the in-memory
-/// snapshots only. This is deliberately separate from `snapshot`: the tray
-/// badge needs counts, not the thread payload or database links.
-pub(in crate::usage) fn waiting_ids(state: &MachineHealthState, now_ms: i64) -> HashSet<String> {
+pub(in crate::usage) fn read_times(state: &MachineHealthState) -> Vec<crate::usage::fleet::FleetReadTime> {
     let inner = state.lock();
-    if !enabled() {
-        return HashSet::new();
-    }
-    let target = local_target(&inner);
-    let mut ids = HashSet::new();
-    let mut add = |machine: &str, channels: &[T3Channel]| {
-        for channel in channels {
-            if !channel.server_running || (machine != target.as_ref().map(LocalTarget::machine).unwrap_or_default() && now_ms - channel.read_at_ms > MACHINE_QUIET_MS) {
-                continue;
-            }
-            for thread in &channel.threads {
-                if thread.pending_approvals == 0 && thread.pending_questions == 0 {
-                    continue;
-                }
-                ids.insert(thread.agent_session_id.clone().unwrap_or_else(|| format!("t3:{machine}:{}", thread.thread_id)));
-            }
-        }
-    };
-    for series in inner.series.values().filter(|series| series.host.enabled && (series.local || series.agents.t3().is_some())) {
-        add(&series.host.machine, &series.t3.channels);
-    }
-    if matches!(target, Some(LocalTarget::ThisMachine(_))) {
-        add(target.as_ref().map(LocalTarget::machine).unwrap_or("localhost"), &inner.local_t3.channels);
-    }
-    ids
+    collect_channels(&inner, enabled(), local_target(&inner).as_ref(), |c| crate::usage::fleet::FleetReadTime {
+        machine: c.machine.clone(), channel: c.channel, read_at_ms: c.read_at_ms,
+    })
 }
 
 #[cfg(test)]
@@ -1591,6 +1586,18 @@ mod tests {
     use chrono::{SecondsFormat, Utc};
 
     const SECRET: &str = "SECRET-NEVER-LEAVES-T3";
+
+    #[test]
+    fn remote_checks_are_due_one_tick_after_start_not_after_the_clock_sample() {
+        let mut log = T3Log::default();
+        assert!(log.begin_poll(0));
+        assert!(!log.begin_poll(REMOTE_INTERVAL_MS)); // still in flight
+        log.polling = false;
+        assert!(!log.begin_poll(REMOTE_INTERVAL_MS - 1));
+        assert!(log.begin_poll(REMOTE_INTERVAL_MS));
+        log.polling = false;
+        assert!(log.begin_poll(1)); // clock went back
+    }
     const CLAUDE_SESSION: &str = "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f6a7";
     const CLAUDE_LEGACY: &str = "b2c3d4e5-6f70-4a81-9b2c-3d4e5f6a7b8c";
     const CODEX_THREAD: &str = "0199a1b2-c3d4-7e5f-8a6b-7c8d9e0f1a2b";

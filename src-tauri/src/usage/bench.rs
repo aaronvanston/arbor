@@ -266,7 +266,7 @@ fn live_board_at_volume() {
     println!("live board: {sessions} sessions in 6 hours, {} T3 Code threads", agent_ids.len());
     for _ in 0..3 {
         time_bytes("live board: fleet sources", || {
-            fleet::fleet_sources(&*open()?, &config, Default::default(), fleet::bench_channels(&agent_ids), now_ms)
+            fleet::fleet_sources(&*open()?, &config, Default::default(), fleet::bench_channels(&agent_ids), now_ms, 0)
         });
     }
 }

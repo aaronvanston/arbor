@@ -796,6 +796,7 @@ fn publish_record_changes(app: &tauri::AppHandle, changes: RecordChanges) {
 }
 
 fn notify_usage_updated(app: &tauri::AppHandle) {
+    fleet::changed();
     let send = |app: &tauri::AppHandle| {
         let _ = app.emit(USAGE_UPDATED_EVENT, Local::now().to_rfc3339());
     };

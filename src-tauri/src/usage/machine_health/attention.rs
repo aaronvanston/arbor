@@ -991,7 +991,7 @@ pub(crate) async fn set_agent_reporter(
             }
         }
         agents::recheck(&app, &state, &target).await;
-        let _ = app.emit(AGENT_ATTENTION_UPDATED_EVENT, Local::now().timestamp_millis());
+        emit_updated(&app);
     }
     result
 }
@@ -1205,6 +1205,11 @@ fn record_poll(state: &MachineHealthState, machine: &str, host: &MachineHost, re
     }
 }
 
+fn emit_updated(app: &tauri::AppHandle) {
+    crate::usage::fleet::changed();
+    let _ = app.emit(AGENT_ATTENTION_UPDATED_EVENT, Local::now().timestamp_millis());
+}
+
 /// Asks each machine the reporter is set up on for its new events, every few seconds.
 pub(super) async fn poll_loop(app: tauri::AppHandle, token: CancellationToken) {
     let state = app.state::<MachineHealthState>();
@@ -1230,7 +1235,7 @@ pub(super) async fn poll_loop(app: tauri::AppHandle, token: CancellationToken) {
             changed |= record_poll(&state, machine.name(), machine.host(), result, at_ms);
         }
         if changed {
-            let _ = app.emit(AGENT_ATTENTION_UPDATED_EVENT, Local::now().timestamp_millis());
+            emit_updated(&app);
         }
     }
 }
@@ -1386,15 +1391,6 @@ pub(in crate::usage) fn pending_waits(state: &MachineHealthState) -> PendingWait
         waits.extend(event_waits(&series.host.machine, &events));
     }
     PendingWaits { waits, reporting }
-}
-
-/// The session ids still waiting, without materializing their session rows.
-pub(in crate::usage) fn pending_waiting_ids(
-    connection: &Connection,
-    pending: PendingWaits,
-    now_ms: i64,
-) -> Result<HashSet<String>, String> {
-    Ok(unanswered(connection, pending.waits, now_ms)?.into_iter().map(|wait| wait.session).collect())
 }
 
 /// The waits still unanswered, each with its session: the Needs you card's report, and the fleet board's.
