@@ -493,14 +493,16 @@ fn named_total<'a, T>(totals: &'a mut HashMap<String, T>, key: &str, new: impl F
     totals.get_mut(key).expect("inserted above")
 }
 
+const ANALYSIS_COLUMNS: &str = "model, provider, source, api_key_remark, api_key_display, auth_index";
+
 impl UsageAnalysisAccumulator {
-    fn add(&mut self, row: &Row<'_>, at: usize) -> rusqlite::Result<()> {
+    fn add(&mut self, row: &Row<'_>, at: usize, [failed, canceled, tokens, key_hash]: [usize; 4]) -> rusqlite::Result<()> {
         const UNNAMED: [&str; 4] = ["unknown", "Unknown provider", "Unknown source", "__unrecorded_api_key__"];
-        let failed = row.get::<_, bool>(at)?;
-        let canceled = row.get::<_, bool>(at + 1)?;
-        let tokens = from_sql_i64(row.get(at + 7)?);
-        let source = sql_trim(row.get_ref(at + 17)?.as_str()?);
-        let index = sql_trim(row.get_ref(at + 20)?.as_str()?);
+        let failed = row.get::<_, bool>(failed)?;
+        let canceled = row.get::<_, bool>(canceled)?;
+        let tokens = from_sql_i64(row.get(tokens)?);
+        let source = sql_trim(row.get_ref(at + 2)?.as_str()?);
+        let index = sql_trim(row.get_ref(at + 5)?.as_str()?);
         let (accounts, key) = if index.is_empty() { (&mut self.by_source, source) } else { (&mut self.by_index, index) };
         let account = named_total(accounts, key, || UsageAccountCategory { auth_index: index.to_string(), ..Default::default() });
         if source > account.label.as_str() {
@@ -510,11 +512,11 @@ impl UsageAnalysisAccumulator {
         account.failures = account.failures.saturating_add(u64::from(failed && !canceled));
         account.tokens = account.tokens.saturating_add(tokens);
         for (category_index, categories) in self.categories.iter_mut().enumerate() {
-            let key_offset = if category_index == 3 { 13 } else { 15 + category_index };
-            let key = Some(sql_trim(row.get_ref(at + key_offset)?.as_str()?)).filter(|key| !key.is_empty()).unwrap_or(UNNAMED[category_index]);
+            let key_offset = if category_index == 3 { key_hash } else { at + category_index };
+            let key = Some(sql_trim(row.get_ref(key_offset)?.as_str()?)).filter(|key| !key.is_empty()).unwrap_or(UNNAMED[category_index]);
             if category_index == 3 {
-                let remark = sql_trim(row.get_ref(at + 18)?.as_str()?);
-                let display = sql_trim(row.get_ref(at + 19)?.as_str()?);
+                let remark = sql_trim(row.get_ref(at + 3)?.as_str()?);
+                let display = sql_trim(row.get_ref(at + 4)?.as_str()?);
                 let labels = named_total(&mut self.key_labels, key, Default::default);
                 if remark > labels.0.as_str() { labels.0 = remark.to_string(); }
                 if display > labels.1.as_str() { labels.1 = display.to_string(); }
@@ -1077,12 +1079,16 @@ fn read_overview(connection: &Connection, filter: &UsageSqlFilter, five_minute: 
     let mut blocks = five_minute.then(HashMap::<i64, HourSums>::new);
     let mut by_key = HashMap::<String, machines::KeyUsage>::new();
     let mut analysis = include_analysis.then(UsageAnalysisAccumulator::default);
+    let mut columns = String::from("failed != 0, canceled != 0, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, \
+        cache_creation_tokens, total_tokens, latency_ms, generate != 0, ttft_ms, timestamp_ms, local_hour, api_key_hash, timestamp");
+    if include_analysis {
+        columns.push_str(", ");
+        columns.push_str(ANALYSIS_COLUMNS);
+    }
     let groups = cost_groups::fold_cost_rows::<()>(
         connection,
         &[],
-        "failed != 0, canceled != 0, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, \
-         cache_creation_tokens, total_tokens, latency_ms, generate != 0, ttft_ms, timestamp_ms, local_hour, api_key_hash, timestamp,
-         model, provider, source, api_key_remark, api_key_display, auth_index",
+        &columns,
         filter,
         |_, row, at| {
             let failed: bool = row.get(at)?;
@@ -1136,7 +1142,7 @@ fn read_overview(connection: &Connection, filter: &UsageSqlFilter, five_minute: 
             }
             machines::key_usage(&mut by_key, row.get_ref(at + 13)?.as_str()?).add(total, failed, canceled, row.get_ref(at + 14)?);
             if let Some(analysis) = analysis.as_mut() {
-                analysis.add(row, at)?;
+                analysis.add(row, at + 15, [at, at + 1, at + 7, at + 13])?;
             }
             Ok(())
         },
@@ -1187,8 +1193,7 @@ fn load_usage_analysis(
     config: &GuiConfigFile,
 ) -> Result<UsageAnalysis, String> {
     let _work = work::Job::Analysis.start();
-    let query = UsageQuery { include_analysis: Some(true), ..query.clone() };
-    Ok(buckets::overview(connection, &query)?.analysis.unwrap_or_default().finish(config))
+    Ok(buckets::analysis(connection, query)?.finish(config))
 }
 
 /// `text` as SQLite's one-argument TRIM leaves it: without spaces at either end, and nothing else taken off.

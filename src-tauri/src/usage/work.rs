@@ -38,7 +38,7 @@ pub(crate) struct WorkCounter {
     calls: u64,
     wall_us: u64,
     cpu_us: u64,
-    /// Events folded into pricing groups (not the number of results).
+    /// Events folded into pricing groups or analysis (not the number of results).
     rows: u64,
     /// Source bytes processed where available.
     bytes: u64,
@@ -94,8 +94,8 @@ thread_local! {
 pub(super) fn folded(rows: u64) {
     ROWS.set(ROWS.get().wrapping_add(rows));
 }
-pub(super) fn reused() {
-    HITS.set(HITS.get().wrapping_add(1));
+pub(super) fn reused(hours: u64) {
+    HITS.set(HITS.get().wrapping_add(hours));
 }
 
 // A timer must not cross an await: both samples have to be on the same worker thread.

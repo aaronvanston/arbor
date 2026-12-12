@@ -583,6 +583,16 @@ fn health_from(db: &Connection, runtime: &Runtime, index_dev: Option<u64>) -> Re
     })
 }
 
+#[cfg(test)]
+pub(crate) fn bench_standing(db: &Connection, full: bool) -> Result<ArchiveCondition, String> {
+    let runtime = Runtime::default();
+    if full {
+        Ok(status_from(db, &runtime, None, &trim::Writable::default())?.state)
+    } else {
+        Ok(health_from(db, &runtime, None)?.state)
+    }
+}
+
 /// The archive's condition and pass times, without recounting the archive.
 #[tauri::command]
 pub(crate) async fn get_session_archive_health(app: tauri::AppHandle) -> Result<ArchiveHealth, String> {

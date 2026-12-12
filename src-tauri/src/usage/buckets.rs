@@ -8,30 +8,37 @@ use std::sync::Arc;
 
 pub(super) const HOUR: i64 = 3_600_000;
 const MAX_BYTES: usize = 8 * 1024 * 1024;
-const MAX_UNPACKED: usize = 512 * 1024;
+const MAX_UNPACKED: usize = 8 * 1024 * 1024;
+const MAX_ENTRY: usize = MAX_BYTES / 8;
+const WEEK: i64 = 7 * 24;
 const MAX_ITEMS: usize = 8192;
 
 #[derive(Clone, Copy, Eq, Hash, PartialEq)]
 enum Kind {
     Overview,
+    Breakdown,
+    Analysis,
     Sessions,
 }
 
-type Key = (Kind, [u8; 16]);
+type Key = (Kind, [u8; 32]);
 #[derive(Default)]
 struct Cache {
     entries: HashMap<Key, Arc<[u8]>>,
     order: std::collections::VecDeque<Key>,
     bytes: usize,
+    // One oversized prefix marker per report. Retry in weekly pieces until its newest
+    // hour changes, rather than trying to serialize the same oversized value every time.
+    split: HashMap<Kind, [u8; 16]>,
 }
 
 static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Default::default);
 
 impl Cache {
     // FIFO, not LRU: every hit on a long range must be O(1). Skip oversize entries rather than
-    // evicting the working set for a single high-cardinality hour.
+    // evicting the working set for a single high-cardinality range.
     fn put(&mut self, key: Key, bytes: Vec<u8>) {
-        if bytes.len() > MAX_BYTES / 16 || self.entries.contains_key(&key) {
+        if bytes.len() > MAX_ENTRY || self.entries.contains_key(&key) {
             return;
         }
         while self.bytes + bytes.len() > MAX_BYTES || self.entries.len() >= MAX_ITEMS {
@@ -68,6 +75,11 @@ impl std::io::Write for Limited<'_> {
         if bytes.len() > MAX_UNPACKED - self.0.len() {
             return Err(std::io::ErrorKind::WriteZero.into());
         }
+        // A previous entry can leave an odd capacity. Don't let geometric growth double
+        // a 5 MiB scratch buffer to 10 MiB when the next entry needs only 6 MiB.
+        if self.0.len() + bytes.len() > self.0.capacity() && self.0.capacity() > MAX_UNPACKED / 2 {
+            self.0.reserve_exact(MAX_UNPACKED - self.0.len());
+        }
         self.0.extend_from_slice(bytes);
         Ok(bytes.len())
     }
@@ -96,58 +108,111 @@ fn fold<T: Serialize + serde::de::DeserializeOwned>(
             Ok((row.get::<_, i64>(0)?, row.get::<_, [u8; 16]>(1)?))
         })
         .map_err(|e| e.to_string())?;
-    // A very long history must not flush the hot end as it streams through the cache. Give each
-    // report half the space and read the older tail with one query instead of one per old hour.
+    // Today and yesterday (relative to the last selected hour) stay granular. Time ranges
+    // and oversized histories use weekly pieces for the rest. Partial edges always stand
+    // alone: no summary ever contains a fraction of its stamped hours.
+    let mut hours = hours.peekable();
+    let mut hot = None;
+    let mut split = false;
     let mut packed = 0;
     let mut decoder = zstd::bulk::Decompressor::new().ok();
     let mut encoder = None;
     let mut unpacked = Vec::new();
-    for (index, hour) in hours.enumerate() {
+    let mut items = 0;
+    while let Some(hour) = hours.next() {
         let (hour, stamp) = hour.map_err(|e| e.to_string())?;
-        let first = hour.saturating_mul(HOUR);
         let last = (hour + 1).checked_mul(HOUR).map_or(i64::MAX, |next| next - 1);
-        if index >= MAX_ITEMS / 2 || packed >= MAX_BYTES / 2 {
+        if items >= MAX_ITEMS / 4 || packed >= MAX_BYTES / 4 {
             add(read(&UsageSqlFilter {
                 clause: " WHERE timestamp_ms BETWEEN ? AND ?".into(),
                 params: vec![start.into(), last.min(end).into()],
             })?);
             break;
         }
+        items += 1;
+        let mut first = hour.saturating_mul(HOUR);
+        let mut stamps = Sha256::new();
+        stamps.update(hour.to_le_bytes());
+        stamps.update(stamp);
+        let mut count = 1;
+        let hot_since = *hot.get_or_insert(hour.div_euclid(24) * 24 - 24);
+        // In a cold all-time read, walking the timestamp index for the whole database
+        // causes a random table lookup per request. Scan the settled prefix in storage
+        // order once. Keep recent writes out of its key, including over hour boundaries.
+        let prefix = start == i64::MIN && end == i64::MAX && hour < hot_since;
+        if prefix && !split {
+            split = CACHE.lock().unwrap_or_else(PoisonError::into_inner).split.get(&kind) == Some(&stamp);
+        }
+        let sequential = prefix && !split;
+        if hour < hot_since && last <= end {
+            let boundary = if sequential { i64::MIN } else { hour.div_euclid(WEEK) * WEEK };
+            while let Some(Ok(&(next, stamp))) = hours.peek().map(Result::as_ref) {
+                if next < boundary || next.saturating_mul(HOUR) < start {
+                    break;
+                }
+                stamps.update(next.to_le_bytes());
+                stamps.update(stamp);
+                count += 1;
+                first = next.saturating_mul(HOUR);
+                hours.next();
+            }
+        }
         let complete = start <= first && end >= last;
-        let key = (kind, stamp);
+        let key = (kind, stamps.finalize().into());
         if complete {
-            let cached = CACHE.lock().unwrap_or_else(PoisonError::into_inner).entries.get(&key).cloned();
+            let cached = {
+                let cache = CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                cache
+                    .entries
+                    .get(&key)
+                    .or_else(|| match kind {
+                        Kind::Overview | Kind::Analysis => cache.entries.get(&(Kind::Breakdown, key.1)),
+                        _ => None,
+                    })
+                    .cloned()
+            };
             if let Some(value) = cached.and_then(|data| {
                 unpacked.clear();
-                unpacked.reserve(MAX_UNPACKED);
+                let size = zstd::zstd_safe::get_frame_content_size(&data).ok()??;
+                if size > MAX_UNPACKED as u64 {
+                    return None;
+                }
+                unpacked.reserve_exact(size as usize);
                 decoder.as_mut()?.decompress_to_buffer(&data, &mut unpacked).ok()?;
                 packed += data.len();
                 serde_json::from_slice(&unpacked).ok()
             }) {
-                work::reused();
+                work::reused(count);
                 add(value);
                 continue;
             }
         }
         let value = read(&UsageSqlFilter {
-            clause: " WHERE timestamp_ms BETWEEN ? AND ?".into(),
+            clause: if sequential {
+                " NOT INDEXED WHERE timestamp_ms BETWEEN ? AND ?"
+            } else {
+                " WHERE timestamp_ms BETWEEN ? AND ?"
+            }
+            .into(),
             params: vec![first.max(start).into(), last.min(end).into()],
         })?;
         if complete {
             // Names, dimensions and keys repeat. Keep only packed bytes, not thousands of
             // individually allocated strings after the window has closed.
             unpacked.clear();
-            // Stop serializing a high-cardinality hour once it cannot fit, even if a single
-            // giant field is responsible. Such hours are always read directly.
-            let mut limit = Limited(&mut unpacked);
-            if serde_json::to_writer(&mut limit, &value).is_ok() {
+            // Stop before a giant field can allocate beyond the scratch limit. No second
+            // database read on overflow: this result is still the right answer.
+            let data = serde_json::to_writer(Limited(&mut unpacked), &value).ok().and_then(|()| {
                 if encoder.is_none() {
                     encoder = zstd::bulk::Compressor::new(1).ok();
                 }
-                if let Some(data) = encoder.as_mut().and_then(|compressor| compressor.compress(&unpacked).ok()) {
-                    packed += data.len();
-                    CACHE.lock().unwrap_or_else(PoisonError::into_inner).put(key, data);
-                }
+                encoder.as_mut()?.compress(&unpacked).ok()
+            });
+            if let Some(data) = data.filter(|data| data.len() <= MAX_ENTRY) {
+                packed += data.len();
+                CACHE.lock().unwrap_or_else(PoisonError::into_inner).put(key, data);
+            } else if sequential {
+                CACHE.lock().unwrap_or_else(PoisonError::into_inner).split.insert(kind, stamp);
             }
         }
         add(value);
@@ -209,8 +274,8 @@ pub(super) fn overview(connection: &Connection, query: &UsageQuery) -> Result<Ov
     fold(
         connection,
         query,
-        Kind::Overview,
-        |filter| read_overview(connection, filter, false, true),
+        if analysis { Kind::Breakdown } else { Kind::Overview },
+        |filter| read_overview(connection, filter, false, analysis),
         |part| {
             let a = &mut result.totals;
             let b = part.totals;
@@ -300,6 +365,44 @@ impl UsageAnalysisAccumulator {
     }
 }
 
+/// The standalone breakdown doesn't need pricing, the machine map or the timeline. A full
+/// overview with breakdown already contains everything it needs, under the same stamps.
+pub(super) fn analysis(connection: &Connection, query: &UsageQuery) -> Result<UsageAnalysisAccumulator, String> {
+    let mut result = UsageAnalysisAccumulator::default();
+    fold(
+        connection,
+        query,
+        Kind::Analysis,
+        |filter| {
+            let sql = format!(
+                "SELECT failed != 0, canceled != 0, total_tokens, api_key_hash, {ANALYSIS_COLUMNS} FROM usage_events{}",
+                filter.clause
+            );
+            let mut statement = connection.prepare_cached(&sql).map_err(|e| e.to_string())?;
+            let mut rows = statement
+                .query(params_from_iter(filter.params.iter()))
+                .map_err(|e| e.to_string())?;
+            let mut analysis = UsageAnalysisAccumulator::default();
+            let mut count = 0;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                analysis.add(row, 4, [0, 1, 2, 3]).map_err(|e| e.to_string())?;
+                count += 1;
+            }
+            work::folded(count);
+            Ok(Overview {
+                analysis: Some(analysis),
+                ..Default::default()
+            })
+        },
+        |part| {
+            if let Some(analysis) = part.analysis {
+                result.merge(analysis);
+            }
+        },
+    )?;
+    Ok(result)
+}
+
 pub(super) fn sessions(
     connection: &Connection,
     query: &UsageQuery,
@@ -369,7 +472,10 @@ mod tests {
     fn snapshots(db: &Connection, query: &UsageQuery) -> (Value, Value) {
         let overview = load_usage_overview(db, query).unwrap();
         let sessions = load_usage_sessions(db, query, &GuiConfigFile::default(), 12 * HOUR).unwrap();
-        (serde_json::to_value(overview).unwrap(), serde_json::to_value(sessions).unwrap())
+        (
+            serde_json::to_value(overview).unwrap(),
+            serde_json::to_value(sessions).unwrap(),
+        )
     }
 
     fn compare(db: &Connection, query: &UsageQuery) {
@@ -422,7 +528,8 @@ mod tests {
         )
         .unwrap();
         compare(&db, &query);
-        db.execute("DELETE FROM usage_events WHERE timestamp_ms < ?", [8 * HOUR]).unwrap();
+        db.execute("DELETE FROM usage_events WHERE timestamp_ms < ?", [8 * HOUR])
+            .unwrap();
         compare(&db, &query);
         let other = schema::test_database();
         insert(&other, 9, 500);
@@ -430,9 +537,125 @@ mod tests {
     }
 
     #[test]
-    fn old_hours_are_read_in_one_tail_without_displacing_the_hot_end() {
+    fn settled_hours_reuse_work_across_new_requests_but_never_across_backfills() {
         let db = schema::test_database();
-        let hours = MAX_ITEMS / 2 + 100;
+        let plain = UsageQuery::default();
+        let breakdown = UsageQuery {
+            include_analysis: Some(true),
+            ..plain.clone()
+        };
+        let config = GuiConfigFile::default();
+        for hour in [-200, -3, 0, 1, 80, 169, 420, 421] {
+            insert(&db, hour, if hour == -3 { 350_000 } else { 100 });
+        }
+        // A plain overview lacks a breakdown. The independent, narrower projection must
+        // agree with the full one, whether it ran first or has a rich cached result.
+        compare(&db, &plain);
+        let analysis = |query: &UsageQuery| serde_json::to_value(load_usage_analysis(&db, query, &config).unwrap()).unwrap();
+        let expected = |query: &UsageQuery| {
+            serde_json::to_value(
+                load_usage_overview(&db.unchecked_transaction().unwrap(), query)
+                    .unwrap()
+                    .analysis
+                    .unwrap(),
+            )
+            .unwrap()
+        };
+        assert_eq!(analysis(&plain), expected(&breakdown));
+        compare(&db, &breakdown);
+        insert(&db, 422, 3);
+        let before = work::thread_counts();
+        snapshots(&db, &breakdown);
+        assert_eq!(work::thread_counts().0 - before.0, 2, "only the new row on each page");
+        insert(&db, 1, 400_000);
+        compare(&db, &breakdown);
+        let before = work::thread_counts();
+        let cached = analysis(&plain);
+        assert_eq!(work::thread_counts().0, before.0);
+        assert_eq!(cached, expected(&breakdown));
+        compare(&db, &plain);
+        let stamp = |ms| DateTime::<chrono::Utc>::from_timestamp_millis(ms).map(|v| v.to_rfc3339());
+        let range = UsageQuery {
+            start: stamp(-200 * HOUR + 2),
+            end: stamp(421 * HOUR + 1),
+            ..breakdown.clone()
+        };
+        compare(&db, &range);
+        assert_eq!(analysis(&range), expected(&range));
+        db.execute(
+            "UPDATE usage_events SET timestamp_ms = ? WHERE timestamp_ms = ?",
+            [409 * HOUR, 80 * HOUR + 1],
+        )
+        .unwrap();
+        compare(&db, &breakdown);
+        db.execute("DELETE FROM usage_events WHERE timestamp_ms < 0", []).unwrap();
+        compare(&db, &breakdown);
+        compare(&db, &range);
+    }
+
+    #[test]
+    fn a_late_fill_cannot_publish_pre_write_rows_under_the_new_stamps() {
+        let root = std::env::temp_dir().join(format!("arbor-cache-{}-{}", std::process::id(), unique_file_stamp()));
+        let db = open_usage_database_at(&root).unwrap();
+        let writer = open_usage_database_at(&root).unwrap();
+        insert(&db, 0, 10);
+        insert(&db, 100, 20);
+        let mut wrote = false;
+        let mut requests = 0;
+        fold(
+            &db,
+            &UsageQuery::default(),
+            Kind::Overview,
+            |filter| {
+                if !wrote {
+                    insert(&writer, 0, 30);
+                    wrote = true;
+                }
+                read_overview(&db, filter, false, false)
+            },
+            |part| requests += part.totals.requests,
+        )
+        .unwrap();
+        assert_eq!(requests, 2);
+        assert_eq!(load_usage_overview(&db, &UsageQuery::default()).unwrap().total_requests, 3);
+        drop(writer);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_oversize_prefix_returns_the_first_result_then_splits_without_rereading_hot_hours() {
+        let db = schema::test_database();
+        for hour in [1, WEEK + 2, 3 * WEEK] {
+            insert(&db, hour, 10);
+        }
+        let mut attempts = Vec::new();
+        let mut read = || {
+            let mut queries = Vec::new();
+            fold(
+                &db,
+                &UsageQuery::default(),
+                Kind::Sessions,
+                |filter| {
+                    let prefix = filter.clause.contains("NOT INDEXED");
+                    queries.push(prefix);
+                    Ok(if prefix { "x".repeat(MAX_UNPACKED + 1) } else { "week".into() })
+                },
+                |_| {},
+            )
+            .unwrap();
+            attempts.push(queries);
+        };
+        read();
+        read();
+        read();
+        assert_eq!(attempts, [vec![false, true], vec![false, false], vec![]]);
+    }
+
+    #[test]
+    fn two_years_of_old_hours_fit_without_displacing_the_hot_end() {
+        let db = schema::test_database();
+        let hours = 730 * 24;
         db.execute_batch(&format!(
             "WITH RECURSIVE seq(hour) AS (VALUES(1) UNION ALL SELECT hour+1 FROM seq WHERE hour < {hours})
              INSERT INTO usage_hour_versions SELECT hour, randomblob(16) FROM seq;"
@@ -440,6 +663,7 @@ mod tests {
         .unwrap();
         let mut reads = 0;
         let mut seen = Vec::new();
+        let mut scans = 0;
         for _ in 0..2 {
             seen.clear();
             fold(
@@ -448,6 +672,7 @@ mod tests {
                 Kind::Overview,
                 |filter| {
                     reads += 1;
+                    scans += usize::from(filter.clause.contains("NOT INDEXED"));
                     let [SqlValue::Integer(first), SqlValue::Integer(last)] = filter.params.as_slice() else {
                         unreachable!()
                     };
@@ -456,11 +681,13 @@ mod tests {
                 |range| seen.push(range),
             )
             .unwrap();
-            assert_eq!(seen.len(), MAX_ITEMS / 2 + 1);
-            assert_eq!(seen.last(), Some(&(i64::MIN, 101 * HOUR - 1)));
+            assert!(seen.len() < 160);
+            assert_eq!(seen.last().unwrap().0, HOUR);
+            assert_eq!(seen.first().unwrap().1, (hours + 1) * HOUR - 1);
             assert!(seen.windows(2).all(|pair| pair[0].0 == pair[1].1 + 1));
         }
-        assert_eq!(reads, MAX_ITEMS / 2 + 2);
+        assert_eq!(reads, seen.len());
+        assert_eq!(scans, 1);
     }
 
     #[test]
@@ -468,13 +695,17 @@ mod tests {
         let mut data = Vec::new();
         assert!(serde_json::to_writer(Limited(&mut data), &"x".repeat(MAX_UNPACKED + 1)).is_err());
         assert!(data.len() <= MAX_UNPACKED);
+        let mut data = Vec::with_capacity(MAX_UNPACKED / 2 + 1);
+        data.resize(data.capacity(), 0);
+        std::io::Write::write_all(&mut Limited(&mut data), &[0]).unwrap();
+        assert!(data.capacity() <= MAX_UNPACKED);
     }
 
     #[test]
     fn cached_summaries_are_bounded_and_not_copied_on_a_duplicate_fill() {
         let mut cache = Cache::default();
         for n in 0_u64..100 {
-            let key = (Kind::Overview, (n as u128).to_le_bytes());
+            let key = (Kind::Overview, [n as u8; 32]);
             cache.put(key, vec![0; MAX_BYTES / 64]);
             cache.put(key, vec![1]);
         }

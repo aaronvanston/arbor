@@ -175,8 +175,9 @@ fn time<T>(label: &str, mut read: impl FnMut() -> Result<T, String>) {
             started.elapsed().as_secs_f64() * 1_000.0
         })
         .collect::<Vec<_>>();
+    let first = samples[0];
     samples.sort_by(f64::total_cmp);
-    println!("{label:<44} median {:>9.1} ms   range {:>9.1}–{:>9.1} ms", samples[2], samples[0], samples[4]);
+    println!("{label:<44} median {:>9.1} ms   range {:>9.1}–{:>9.1} ms   first {first:>9.1} ms", samples[2], samples[0], samples[4]);
 }
 
 fn time_bytes<T: serde::Serialize>(label: &str, mut read: impl FnMut() -> Result<T, String>) {
@@ -239,6 +240,27 @@ impl Drop for BenchDatabase {
 fn page_reads_at_volume() {
     let database = bench_database();
     page_reads(&database.root, &database.connection, database.now_ms);
+}
+
+/// Compare the opening read with the next four on a kept database. Run in its own process
+/// so no earlier benchmark has populated the cache. An enclosing transaction forces raw reads.
+#[test]
+#[ignore = "benchmark: run in release with --ignored --nocapture"]
+fn history_at_volume() {
+    let db = bench_database();
+    let connection = &db.connection;
+    let config = GuiConfigFile::default();
+    let query = UsageQuery::default();
+    let breakdown = UsageQuery { include_analysis: Some(true), ..query.clone() };
+    for (label, query) in [("overview", &query), ("overview + breakdown", &breakdown)] {
+        time(label, || load_usage_overview(connection, query));
+        let tx = connection.unchecked_transaction().unwrap();
+        time(&format!("{label} raw"), || load_usage_overview(&tx, query));
+    }
+    time("sessions", || load_usage_sessions(connection, &query, &config, db.now_ms));
+    let tx = connection.unchecked_transaction().unwrap();
+    time("sessions raw", || load_usage_sessions(&tx, &query, &config, db.now_ms));
+    println!("{}", serde_json::to_string(&work::get_work_counters()).unwrap());
 }
 
 /// The live board's sources, as `get_fleet_sources` reads them several times a minute, with T3 Code's 500 threads
@@ -662,6 +684,11 @@ fn archive_idle_pass_at_volume() {
         sessions: machine_health::archive::SessionFilter::everything(),
     };
 
+    for (label, full) in [("status", true), ("health", false)] {
+        time(&format!("archive {label}: {file_count} files"), || {
+            machine_health::archive::bench_standing(&db, full)
+        });
+    }
     time(&format!("archive ingest: {file_count} unchanged files"), || {
         let mut files = SyntheticFiles;
         let report = ingest::run_pass_from(&db, &places, &listing, &options, &mut files, &|| false)?;

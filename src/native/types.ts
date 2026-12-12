@@ -6964,7 +6964,7 @@ export type WorkCounter = {
   wallUs: number,
   cpuUs: number,
   /**
-   * Events folded into pricing groups (not the number of results).
+   * Events folded into pricing groups or analysis (not the number of results).
    */
   rows: number,
   /**
