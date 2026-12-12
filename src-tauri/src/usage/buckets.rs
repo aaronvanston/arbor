@@ -18,6 +18,7 @@ enum Kind {
     Overview,
     Breakdown,
     Analysis,
+    RequestCount,
     Sessions,
 }
 
@@ -188,7 +189,8 @@ fn fold<T: Serialize + serde::de::DeserializeOwned>(
             }
         }
         let value = read(&UsageSqlFilter {
-            clause: if sequential {
+            // A count can stay entirely in the timestamp index; it needs no table lookups.
+            clause: if sequential && kind != Kind::RequestCount {
                 " NOT INDEXED WHERE timestamp_ms BETWEEN ? AND ?"
             } else {
                 " WHERE timestamp_ms BETWEEN ? AND ?"
@@ -403,6 +405,25 @@ pub(super) fn analysis(connection: &Connection, query: &UsageQuery) -> Result<Us
     Ok(result)
 }
 
+/// The unfiltered Requests page counts an index larger than the page cache on every
+/// refresh. Reuse the settled count while live traffic changes only the newest hour.
+pub(super) fn request_count(connection: &Connection, query: &UsageQuery, filter: &UsageSqlFilter) -> Result<usize, String> {
+    let read = |filter: &UsageSqlFilter| {
+        let sql = format!("SELECT COUNT(*) FROM usage_events{}", filter.clause);
+        connection
+            .query_row(&sql, params_from_iter(filter.params.iter()), |row| row.get::<_, i64>(0))
+            .map(from_sql_i64)
+            .map_err(|error| format!("Failed to count SQLite usage events: {error}"))
+    };
+    let mut total = 0_u64;
+    if filter.clause.is_empty() {
+        fold(connection, query, Kind::RequestCount, read, |count| total += count)?;
+    } else {
+        total = read(filter)?;
+    }
+    Ok(total.min(usize::MAX as u64) as usize)
+}
+
 pub(super) fn sessions(
     connection: &Connection,
     query: &UsageQuery,
@@ -591,6 +612,27 @@ mod tests {
         db.execute("DELETE FROM usage_events WHERE timestamp_ms < 0", []).unwrap();
         compare(&db, &breakdown);
         compare(&db, &range);
+    }
+
+    #[test]
+    fn paging_all_requests_reuses_the_count_but_tracks_inserts_and_deletes() {
+        let db = schema::test_database();
+        let query = UsageQuery::default();
+        let total = |query: &UsageQuery| load_usage_events(&db, query, &GuiConfigFile::default()).unwrap().total;
+        for hour in [-120, 1, 99, 99] {
+            insert(&db, hour, 10);
+        }
+        assert_eq!(total(&query), 4);
+        let before = work::thread_counts().1;
+        assert_eq!(total(&query), 4);
+        assert_eq!(work::thread_counts().1 - before, 3);
+        insert(&db, 99, 20);
+        assert_eq!(total(&query), 5);
+        assert_eq!(total(&UsageQuery { model: Some("another".into()), ..query.clone() }), 0);
+        db.execute("DELETE FROM usage_events WHERE timestamp_ms < 0", []).unwrap();
+        assert_eq!(total(&query), 4);
+        db.execute("DELETE FROM usage_events", []).unwrap();
+        assert_eq!(total(&query), 0);
     }
 
     #[test]

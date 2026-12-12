@@ -15,8 +15,9 @@ pub(super) const SQLITE_BUSY_TIMEOUT_SECONDS: u64 = 5;
 /// Keep usage.db unmapped so large scans never fault hundreds of megabytes of file-backed pages
 /// into process RSS; pooled connections keep SQLite's bounded page cache warm across queries.
 pub(super) const USAGE_DATABASE_MMAP_BYTES: i64 = 0;
-/// Per-connection SQLite page cache ceiling (32 MiB, allocated lazily as pages are read).
-const USAGE_DATABASE_CACHE_KIB: i64 = -32_768;
+/// Keep the active indexes warm, not a large slice of the history after a scan. This is a
+/// per-connection target: even two idle handles previously retained up to 64 MiB of pages.
+const USAGE_DATABASE_CACHE_KIB: i64 = -8_192;
 /// Idle pooled connections kept warm per database root: enough for steady concurrent reads plus
 /// the collector while capping total page-cache memory at ~16 MiB.
 const USAGE_POOL_MAX_IDLE: usize = 2;

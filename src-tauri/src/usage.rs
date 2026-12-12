@@ -1331,14 +1331,7 @@ fn load_usage_events(
     let _work = crate::usage::work::Job::Requests.start();
     let assignments = machines::load_assignments(connection, config)?;
     let filter = build_usage_filter(query);
-    let total_sql = format!("SELECT COUNT(*) FROM usage_events{}", filter.clause);
-    let total = connection
-        .query_row(&total_sql, params_from_iter(filter.params.iter()), |row| {
-            row.get::<_, i64>(0)
-        })
-        .map(from_sql_i64)
-        .map_err(|error| format!("Failed to count SQLite usage events: {error}"))?
-        .min(usize::MAX as u64) as usize;
+    let total = buckets::request_count(connection, query, &filter)?;
     let page_size = query.page_size.unwrap_or(50).clamp(20, 200);
     let total_pages = total.div_ceil(page_size).max(1);
     let page = query.page.unwrap_or(1).clamp(1, total_pages);
