@@ -910,7 +910,7 @@ impl CoreDownloadState {
 
     fn progress(
         &self,
-        window: &tauri::Window,
+        app: &tauri::AppHandle,
         phase: &str,
         downloaded: u64,
         total: Option<u64>,
@@ -934,10 +934,10 @@ impl CoreDownloadState {
             inner.task.clone()
         };
 
-        let _ = window.emit(CORE_INSTALL_PROGRESS_EVENT, task);
+        let _ = app.emit(CORE_INSTALL_PROGRESS_EVENT, task);
     }
 
-    fn finish(&self, window: &tauri::Window, result: Result<CoreInstallResult, String>, canceled: bool) {
+    fn finish(&self, app: &tauri::AppHandle, result: Result<CoreInstallResult, String>, canceled: bool) {
         let task = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
@@ -967,7 +967,7 @@ impl CoreDownloadState {
             inner.task.clone()
         };
 
-        let _ = window.emit(CORE_INSTALL_PROGRESS_EVENT, task);
+        let _ = app.emit(CORE_INSTALL_PROGRESS_EVENT, task);
     }
 }
 

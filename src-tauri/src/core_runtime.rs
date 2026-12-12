@@ -112,16 +112,11 @@ pub(crate) fn auto_install_bundled_core_if_needed(app: &tauri::AppHandle) -> Res
         remember_bundled_core_when_up_to_date(&install_dir, &info.version)?;
         return Ok(false);
     }
-    let window = app
-        .get_webview_window("main")
-        .map(|webview| webview.as_ref().window())
-        .ok_or_else(|| "Cannot access the main window to automatically install the offline core".to_string())?;
     let state = app.state::<CoreDownloadState>();
     state.start(CancellationToken::new(), Some(info.version.clone()))?;
-    let result = stage_bundled_core(&window, state.inner(), &info, &archive_path).and_then(|staged| {
+    let result = stage_bundled_core(app, state.inner(), &info, &archive_path).and_then(|staged| {
         swap_in_staged_core_with_runtime_restore(
             app,
-            &window,
             state.inner(),
             app.state::<CoreProcessState>().inner(),
             &app.state::<GuiConfigState>().snapshot()?,
@@ -132,7 +127,7 @@ pub(crate) fn auto_install_bundled_core_if_needed(app: &tauri::AppHandle) -> Res
         let _ = cleanup_core_work_dirs();
     }
     // Nothing can stop the bundled install.
-    state.finish(&window, result.clone(), false);
+    state.finish(app, result.clone(), false);
     result?;
     Ok(true)
 }
@@ -150,7 +145,6 @@ pub(crate) fn get_core_install_task(state: tauri::State<'_, CoreDownloadState>) 
 #[tauri::command]
 pub(crate) async fn install_core_version(
     app: tauri::AppHandle,
-    window: tauri::Window,
     version: Option<String>,
 ) -> Result<CoreInstallResult, CommandError> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -164,7 +158,7 @@ pub(crate) async fn install_core_version(
         let stopped = token.clone();
         state.start(token.clone(), version.clone())?;
         let result = tauri::async_runtime::block_on(stage_core_version(
-            &window,
+            &app,
             state.inner(),
             token,
             version,
@@ -173,7 +167,6 @@ pub(crate) async fn install_core_version(
         .and_then(|staged| {
             swap_in_staged_core_with_runtime_restore(
                 &app,
-                &window,
                 state.inner(),
                 process_state.inner(),
                 &config,
@@ -185,7 +178,7 @@ pub(crate) async fn install_core_version(
         }
         // Whether it was stopped comes from the stop itself: a failure can say "canceled" too.
         let canceled = stopped.is_cancelled();
-        state.finish(&window, result.clone(), canceled);
+        state.finish(&app, result.clone(), canceled);
         result.map_err(|error| install_error(error, canceled))
     })
     .await
@@ -220,13 +213,12 @@ fn core_staging_dir() -> Result<PathBuf, String> {
 /// the proxy for a stop and a start rather than for the whole download and unpack.
 fn swap_in_staged_core_with_runtime_restore(
     app: &tauri::AppHandle,
-    window: &tauri::Window,
     state: &CoreDownloadState,
     process_state: &CoreProcessState,
     config: &GuiConfigFile,
     staged: &StagedCore,
 ) -> Result<CoreInstallResult, String> {
-    state.progress(window, "swapping", 0, None, false);
+    state.progress(app, "swapping", 0, None, false);
     let (was_running, result) = match pause_core_for_install(app, process_state, config) {
         Ok(was_running) => (
             was_running,
@@ -374,7 +366,7 @@ pub(crate) fn restart_core_process_with_state(
 }
 
 pub(crate) async fn stage_core_version(
-    window: &tauri::Window,
+    app: &tauri::AppHandle,
     state: &CoreDownloadState,
     token: CancellationToken,
     version: Option<String>,
@@ -382,7 +374,7 @@ pub(crate) async fn stage_core_version(
 ) -> Result<StagedCore, String> {
     let platform = current_core_platform()?;
     let client = http_client(proxy_url)?;
-    state.progress(window, "preparing-download", 0, None, true);
+    state.progress(app, "preparing-download", 0, None, true);
     let release = fetch_release_cancelable(&client, version.as_deref(), &token).await?;
     let asset = select_release_asset(&release, &platform)?;
 
@@ -399,11 +391,11 @@ pub(crate) async fn stage_core_version(
         .ok_or_else(|| format!("Invalid asset filename: {}", asset.name))?;
     let archive_path = download_dir.join(archive_file_name);
 
-    let downloaded = download_asset(&client, asset, &archive_path, window, state, &token).await?;
+    let downloaded = download_asset(&client, asset, &archive_path, app, state, &token).await?;
     validate_downloaded_asset(asset, &downloaded)?;
     // The archive is about to be unpacked and run, so it has to match the checksum the release
     // publishes on GitHub. Release lookups carry no digest of their own.
-    state.progress(window, "verifying", downloaded.size, Some(downloaded.size), true);
+    state.progress(app, "verifying", downloaded.size, Some(downloaded.size), true);
     let checksum_url = release_checksum_url(&release.tag_name);
     let verified = fetch_release_checksum(&client, &checksum_url, &asset.name, &token)
         .await
@@ -417,7 +409,7 @@ pub(crate) async fn stage_core_version(
 
     ensure_not_canceled(&token, Some(&archive_path))?;
     state.progress(
-        window,
+        app,
         "extracting",
         downloaded.size,
         Some(downloaded.size),
@@ -459,7 +451,7 @@ pub(crate) async fn stage_core_version(
 }
 
 pub(crate) fn stage_bundled_core(
-    window: &tauri::Window,
+    app: &tauri::AppHandle,
     state: &CoreDownloadState,
     info: &BundledCoreInfo,
     archive_path: &Path,
@@ -471,11 +463,11 @@ pub(crate) fn stage_bundled_core(
     let archive_size = fs::metadata(archive_path)
         .map_err(|error| format!("Failed to read bundled core archive: {error}"))?
         .len();
-    state.progress(window, "preparing-bundled", 0, Some(archive_size), false);
+    state.progress(app, "preparing-bundled", 0, Some(archive_size), false);
     validate_bundled_core_checksum(archive_path)?;
     reset_dir(&staging_dir)?;
     state.progress(
-        window,
+        app,
         "extracting",
         archive_size,
         Some(archive_size),
@@ -759,11 +751,11 @@ pub(crate) async fn download_asset(
     client: &reqwest::Client,
     asset: &GithubAsset,
     archive_path: &Path,
-    window: &tauri::Window,
+    app: &tauri::AppHandle,
     state: &CoreDownloadState,
     token: &CancellationToken,
 ) -> Result<DownloadedArchive, String> {
-    state.progress(window, "preparing-download", 0, asset.size, true);
+    state.progress(app, "preparing-download", 0, asset.size, true);
     download_core_archive(
         client,
         &asset.browser_download_url,
@@ -772,7 +764,7 @@ pub(crate) async fn download_asset(
         asset.digest.as_deref(),
         MAX_CORE_ARCHIVE_BYTES,
         token,
-        |downloaded, total| state.progress(window, "downloading", downloaded, total, true),
+        |downloaded, total| state.progress(app, "downloading", downloaded, total, true),
     )
     .await
 }
