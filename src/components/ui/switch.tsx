@@ -14,7 +14,7 @@ function Switch({ className, size = 'default', ...props }: SwitchPrimitive.Root.
       {...props}
     >
       <SwitchPrimitive.Thumb
-        className="pointer-events-none block size-[calc(var(--thumb-size)-2px)] shrink-0 origin-left rounded-(--thumb-size) bg-white shadow-sm/10 will-change-transform [transition:translate_.15s,scale_.1s] data-checked:origin-right data-checked:translate-x-[calc(var(--thumb-size)-4px)]"
+        className="pointer-events-none block size-[calc(var(--thumb-size)-2px)] shrink-0 origin-left rounded-(--thumb-size) bg-white shadow-sm/10 [transition:translate_.15s,scale_.1s] data-checked:origin-right data-checked:translate-x-[calc(var(--thumb-size)-4px)]"
         data-slot="switch-thumb"
       />
     </SwitchPrimitive.Root>

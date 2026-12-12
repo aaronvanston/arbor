@@ -25,6 +25,8 @@ import { freshQuotas } from './accountLimits';
 import { fileName, providerForFile, quotaKey, type AuthFile, type QuotaProvider } from './quotaService';
 import { providerOrder } from './providerLimits';
 import { getQuotaCacheSnapshot } from './quotaCache';
+import { storedSetupRepo } from './setupSync';
+import { getSyncStanding } from './syncStanding';
 import { getRoutingAuto, setRoutingAuto } from './quotaRouting';
 
 /*
@@ -339,7 +341,26 @@ export const cliHandlers: CliHandlers = {
   'sync.status': {
     access: 'read',
     summary: 'Where each machine stands against the setup repo: in step, or behind on files, skills, MCP servers, hooks, plugins or projects',
-    run: async () => (await import('./cliSync')).status(),
+    run: async () => {
+      const path = storedSetupRepo();
+      if (!path) throw new Error('No setup repo is chosen yet. Pick one in Sync › Repo first.');
+      // The same standing Sync's Overview and the sidebar show, worked out in the app.
+      const standing = await getSyncStanding(path);
+      return {
+        repo: standing.repo.path,
+        commit: standing.repo.head?.sha ?? null,
+        inStep: standing.inStep,
+        read: standing.read,
+        machines: standing.machines.map((machine) => ({
+          machine: machine.machine,
+          state: machine.state,
+          inStep: machine.state === 'inStep',
+          counts: machine.counts,
+          behind: machine.behind.map(({ kind, name, drift, change }) => ({ kind, name, drift, change })),
+        })),
+        problems: [standing.mcpError, standing.hooksError].filter(Boolean),
+      };
+    },
   },
   'sync.plan': {
     access: 'read',

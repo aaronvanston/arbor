@@ -33,27 +33,6 @@ async function machinePlan(machine: string) {
   return { repo, head, machines, sources, plan, files: syncPlan(repo, found), held: heldPaths(standing, machine) };
 }
 
-export async function status() {
-  const path = storedSetupRepo();
-  if (!path) throw new Error('No setup repo is chosen yet. Pick one in Sync › Repo first.');
-  // The same standing Sync's Overview and the sidebar show, worked out in the app.
-  const standing = await getSyncStanding(path);
-  return {
-    repo: standing.repo.path,
-    commit: standing.repo.head?.sha ?? null,
-    inStep: standing.inStep,
-    read: standing.read,
-    machines: standing.machines.map((machine) => ({
-      machine: machine.machine,
-      state: machine.state,
-      inStep: machine.state === 'inStep',
-      counts: machine.counts,
-      behind: machine.behind.map(({ kind, name, drift, change }) => ({ kind, name, drift, change })),
-    })),
-    problems: [standing.mcpError, standing.hooksError].filter(Boolean),
-  };
-}
-
 export async function plan(machine: string) {
   const { head, files, held, plan } = await machinePlan(machine);
   const changes = new Set(syncChanges(files, held).map((change) => change.path));

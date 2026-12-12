@@ -46,6 +46,8 @@ function SelectValue({ className, ...props }: SelectPrimitive.Value.Props) {
   return <SelectPrimitive.Value className={cn('flex-1 truncate data-placeholder:text-placeholder', className)} data-slot="select-value" {...props} />;
 }
 
+const scrollArrow = 'z-50 flex h-6 w-full cursor-default items-center justify-center';
+
 function SelectPopup({
   className,
   children,
@@ -72,7 +74,7 @@ function SelectPopup({
           data-slot="select-popup"
           {...props}
         >
-          <SelectPrimitive.ScrollUpArrow className={cn('top-0 z-50 flex h-6 w-full cursor-default items-center justify-center', !listEdges.start && 'hidden')}>
+          <SelectPrimitive.ScrollUpArrow className={cn('top-0', scrollArrow, !listEdges.start && 'hidden')}>
             <ChevronUp className="size-4" />
           </SelectPrimitive.ScrollUpArrow>
           <div className="dropdown-glass relative min-w-(--anchor-width) rounded-lg shadow-[0_16px_40px_-18px_rgb(0_0_0/55%)] dark:shadow-[0_18px_44px_-18px_rgb(0_0_0/80%)]">
@@ -80,7 +82,7 @@ function SelectPopup({
               {children}
             </SelectPrimitive.List>
           </div>
-          <SelectPrimitive.ScrollDownArrow className={cn('bottom-0 z-50 flex h-6 w-full cursor-default items-center justify-center', !listEdges.end && 'hidden')}>
+          <SelectPrimitive.ScrollDownArrow className={cn('bottom-0', scrollArrow, !listEdges.end && 'hidden')}>
             <ChevronDown className="size-4" />
           </SelectPrimitive.ScrollDownArrow>
         </SelectPrimitive.Popup>
