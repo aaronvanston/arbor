@@ -201,6 +201,26 @@ describe('Fleet › Compute', () => {
     expect(sandboxPage(provider, failed)).not.toContain('Key can’t read load');
   });
 
+  it('shows current wallet credit alongside the exhausted allowance, without claiming a block or a new forecast', () => {
+    const html = overview('wallet');
+    for (const label of ['Wallet balance', 'Wallet $18.75', 'Included hours used up', '250.75 of 250.75 used', 'New sandboxes can start']) {
+      expect(html).toContain(label);
+    }
+    expect(html).not.toContain('Runs out ');
+    expect(html).not.toContain('Extra spend');
+    expect(html.split('data-limit="planHours"')[1]?.split('</div>')[0]).not.toContain('text-destructive-foreground');
+    const wallet = providerOf('wallet');
+    for (const status of ['unreachable', 'refused', 'limitsNeedScope'] as const) {
+      expect(overviewOf({ ...wallet, status })).not.toContain('$18.75');
+    }
+    expect(overviewOf({ ...wallet, limits: [] })).toContain('Wallet balance');
+    expect(overviewOf({ ...wallet, walletBalanceDollars: 0 })).toContain('Wallet $0.00');
+    expect(overviewOf({ ...wallet, walletBalanceDollars: -1.25 })).toContain('Wallet -$1.25');
+    expect(overviewOf({ ...wallet, walletBalanceDollars: null })).not.toContain('Wallet $');
+    expect(overviewOf({ ...providerOf('blocked'), walletBalanceDollars: 21 })).toContain('Starts blocked · Plan hours used up');
+    expect(overview('proxmox')).not.toContain('Wallet');
+  });
+
   it('shows dollars and the extra spend once sandboxes cost something', () => {
     expect(overview('typical')).not.toContain('Extra spend');
     const html = overview('paid');

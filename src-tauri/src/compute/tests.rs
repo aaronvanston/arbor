@@ -350,6 +350,30 @@ fn monitoring_off_and_a_key_that_cant_read_load_say_so_without_failing_the_round
 }
 
 #[test]
+fn wallet_outlasts_included_hours_but_never_a_failed_refresh() {
+    let http = FakeHttp::default();
+    let mut state = live();
+    for (path, status) in [("/limits", 500), ("/limits", 403), ("/limits", 429), (LIST, 500)] {
+        http.answer(LIST, 200, list_body(vec![wire_sandbox(&id(1), "running")], None));
+        http.answer("/limits", 200, r#"{"canStart":true,"wallet":{"balanceDollars":18.75,"other":"PRIVATE"},
+            "planIncluded":{"vmHours":100,"vmHoursRemaining":0},"keepGoing":{"enabled":false}}"#);
+        read_now(&http, &mut state, NOW);
+        let snapshot = provider_snapshot(boat(), &state, NOW);
+        assert_eq!(snapshot.can_start, Some(true));
+        assert_eq!(snapshot.start_block, None);
+        assert_eq!(snapshot.run_out_at_ms, None);
+        assert_eq!(snapshot.plan_hours_per_hour, Some(1.0));
+        let json = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(json["walletBalanceDollars"], 18.75);
+        assert!(!json.to_string().contains("PRIVATE"));
+
+        http.answer(path, status, "{}");
+        read_now(&http, &mut state, NOW + 60_000);
+        assert_eq!(provider_snapshot(boat(), &state, NOW + 60_000).wallet_balance_dollars, None);
+    }
+}
+
+#[test]
 fn a_403_on_limits_keeps_the_list() {
     let http = FakeHttp::default();
     http.answer(LIST, 200, list_body(vec![wire_sandbox(&id(1), "archived")], None));
@@ -751,6 +775,7 @@ fn burn_adds_running_multipliers_and_runs_out_at_that_rate() {
     let small = ListedSandbox { multiplier: Some(0.5), ..listed("bx_3456789a", ComputeSandboxState::Running) };
     let stopped = ListedSandbox { multiplier: Some(5.0), ..listed("bx_456789ab", ComputeSandboxState::Stopped) };
     let limits = ListedLimits {
+        wallet_balance_dollars: None,
         limits: vec![ComputeLimit { kind: ComputeLimitKind::PlanHours, used: 90.0, max: Some(100.0), resets_at_ms: None }],
         can_start: Some(true),
         start_block: None,

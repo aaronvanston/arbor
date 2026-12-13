@@ -7,6 +7,7 @@ import type { ComputeProviderId, ComputeProviderSnapshot } from '../../native/ty
 import {
   computeTotals,
   findProvider,
+  formatPlanHours,
   formatReadAgo,
   machineMix,
   originKey,
@@ -14,6 +15,7 @@ import {
   planHoursGoneLastSaid,
   planHoursTone,
   useComputeSelect,
+  walletBalance,
   type ComputeTone,
 } from '../../services/compute';
 import { glanceCompute, glanceComputeLabel, glanceRunningText, glanceTroubleText, lookCounts, type GlanceCompute } from '../../services/computeGlance';
@@ -120,6 +122,7 @@ function LiveComputeCard({ provider }: { provider: ComputeProviderId }) {
   // or the unlinked ones the mix lists last.
   const shownOrigins = [...origins].sort((left, right) => right.count - left.count).slice(0, CARD_ORIGINS);
   const hours = planHours(snapshot);
+  const wallet = walletBalance(snapshot, now);
   const hoursTone = hours ? planHoursTone(hours, now, planHoursGoneLastSaid(snapshot)) : 'muted';
   const hoursCaption = !hours ? null
     : hours.left > 0 && hours.runsOutFirst && hours.runOutAtMs !== null ? t('compute.home.runsOut', { when: formatWhen(hours.runOutAtMs, { now }) })
@@ -165,18 +168,24 @@ function LiveComputeCard({ provider }: { provider: ComputeProviderId }) {
           {origins.length > shownOrigins.length ? <span className="text-muted-foreground">{t('glance.compute.moreOrigins', { count: formatNumber(origins.length - shownOrigins.length) })}</span> : null}
         </span>
       ) : null}
+      {wallet !== null ? (
+        <span className="flex items-baseline justify-between gap-2 border-t border-border/60 pt-2">
+          <span className="text-muted-foreground">{t('compute.wallet')}</span>
+          <span className="font-medium tabular-nums text-foreground">{wallet}</span>
+        </span>
+      ) : null}
       {hours ? (
         <span className="flex flex-col gap-1 border-t border-border/60 pt-2">
           <span className="flex items-baseline gap-2">
             <span className="min-w-0 flex-1 truncate text-muted-foreground">{t('compute.limit.planHours')}</span>
-            <span className={cn('shrink-0 tabular-nums', HOURS_TEXT[hoursTone])}>{formatNumber(Math.floor(hours.left))} {t('compute.home.hoursLeft')}</span>
+            <span className={cn('shrink-0 tabular-nums', HOURS_TEXT[hoursTone])}>{formatPlanHours(hours.left)} {t('compute.home.hoursLeft')}</span>
           </span>
           <span className="block h-1 overflow-hidden rounded-full bg-input/60 dark:bg-input" aria-hidden="true">
             <span className={cn('block h-full rounded-full', HOURS_BAR[hoursTone])} style={{ width: `${Math.max(0, Math.min(100, hours.share * 100))}%` }} />
           </span>
           {hoursCaption ? <span className={hoursTone === 'primary' ? 'text-muted-foreground' : HOURS_TEXT[hoursTone]}>{hoursCaption}</span> : null}
         </span>
-      ) : snapshot.capabilities.cost ? (
+      ) : wallet === null && snapshot.capabilities.cost ? (
         <span className="border-t border-border/60 pt-2 text-muted-foreground">{t('compute.home.noHours')}</span>
       ) : null}
     </>

@@ -13,7 +13,7 @@ import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbo
  */
 export const COMPUTE_SCENARIOS = [
   'none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
-  'readonlykey', 'writekey', 'trouble', 'paid', 'big', 'partial', 'noload', 'working',
+  'readonlykey', 'writekey', 'trouble', 'paid', 'wallet', 'big', 'partial', 'noload', 'working',
   'dc-capacity', 'dc-multi', 'dc-auditor', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
   'dc', 'dc-warm', 'dc-stopped', 'dc-thin', 'dc-restricted', 'dc-empty', 'dc-stale', 'dc-quorum', 'dc-backup', 'dc-memory', 'dc-nas', 'dc-pending',
 ] as const;
@@ -188,8 +188,9 @@ function provider(now: number, sandboxes: ComputeSandbox[], over: ProviderOption
     limits,
     canStart: true,
     startBlock: null,
+    walletBalanceDollars: null,
     planHoursPerHour: perHour,
-    runOutAtMs: hours && perHour > 0 ? now + (left / perHour) * HOUR : null,
+    runOutAtMs: left > 0 && perHour > 0 ? now + (left / perHour) * HOUR : null,
     periodEndMs,
     datacenters: [],
     listPartial: false,
@@ -332,6 +333,7 @@ export function mockProxmoxProvider(now: number): ComputeProviderSnapshot {
     limits: [{ kind: 'activeSandboxes', used: 2, max: null, resetsAtMs: null }],
     canStart: null,
     startBlock: null,
+    walletBalanceDollars: null,
     planHoursPerHour: null,
     runOutAtMs: null,
     periodEndMs: null,
@@ -384,6 +386,8 @@ export function computeScenarioSnapshot(scenario: ComputeScenario, now: number):
       });
       return { providers: [provider(now, seeds.map((seed) => sandbox(seed, now)), { status: 'rateLimited', checkedAtMs: now - 3 * MINUTE })] };
     }
+    case 'wallet':
+      return { providers: [provider(now, typical(), { hours: { used: 250.75, max: 250.75 }, walletBalanceDollars: 18.75 })] };
     case 'paid': {
       // Past the plan's hours, so sandboxes cost dollars and the extra spend counts toward its cap.
       const seeds = typicalSeeds(now).map((seed): SandboxSeed => ({ ...seed, monthDollars: Math.round(seed.monthHours * 0.12 * 100) / 100 }));

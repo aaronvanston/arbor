@@ -3,7 +3,7 @@ import { useI18n } from '../../i18n';
 import { formatDate, formatNumber, formatWhen } from '../../lib/format';
 import { cn } from '../../lib/utils';
 import type { ComputeProviderSnapshot } from '../../native/types';
-import { allSandboxes, computeTotals, findLimit, formatHours, planHoursGone, planHoursGoneLastSaid, planHoursTone, sizeMix } from '../../services/compute';
+import { allSandboxes, computeTotals, findLimit, formatHours, formatPlanHours, planHoursGone, planHoursGoneLastSaid, planHoursTone, sizeMix, walletBalance } from '../../services/compute';
 import { agentsFigure, loadNeedsKey, mostPressingPlanHours } from '../../services/computePage';
 import { StatBlock, StatsGrid } from '../layout/stats';
 
@@ -37,8 +37,8 @@ export function ComputeStats({ providers, nowMs, stale }: {
   const sizes = sizeMix(sandboxes).map((share) => t('compute.page.stat.sizeCount', { count: share.count, size: share.size })).join(', ');
   const pressing = mostPressingPlanHours(providers, nowMs);
   const hours = pressing?.hours ?? null;
-  // Used up means one of two things when the provider says which: nothing more starts, or it now costs. The words
-  // are only for a read that's current; the color keeps to the last answer.
+  const source = pressing?.provider ?? providers.find((provider) => walletBalance(provider, nowMs) !== null);
+  const wallet = source && !stale ? walletBalance(source, nowMs) : null;
   const gone = pressing ? planHoursGone(pressing.provider, nowMs) : null;
   const hoursTone = hours && pressing ? planHoursTone(hours, nowMs, planHoursGoneLastSaid(pressing.provider)) : 'muted';
   const reset = hours?.resetsAtMs ? formatDate(hours.resetsAtMs, { now: nowMs }) : null;
@@ -53,9 +53,12 @@ export function ComputeStats({ providers, nowMs, stale }: {
         ].filter(Boolean).join(' · ');
 
   const resets = reset ? t('compute.page.stat.hoursResets', { when: reset }) : null;
-  const hoursGone = gone
-    ? [t(gone === 'blocked' ? 'compute.page.stat.hoursGoneBlocked' : 'compute.page.stat.hoursGoneBilled'), resets].filter(Boolean).join(' ')
-    : reset ? t('compute.page.stat.hoursGone', { when: reset }) : null;
+  const showWallet = wallet !== null && (!hours || gone === 'wallet');
+  const hoursGone = gone === 'wallet'
+    ? [t('compute.planSpent'), resets].filter(Boolean).join(' · ')
+    : gone
+      ? [t(gone === 'blocked' ? 'compute.page.stat.hoursGoneBlocked' : 'compute.page.stat.hoursGoneBilled'), resets].filter(Boolean).join(' ')
+      : reset ? t('compute.page.stat.hoursGone', { when: reset }) : null;
 
   const hoursHint = !hours
     ? t(providers.some((provider) => provider.status === 'limitsNeedScope') ? 'compute.page.stat.hoursNeedScope' : 'compute.page.stat.hoursNone')
@@ -95,10 +98,10 @@ export function ComputeStats({ providers, nowMs, stale }: {
       />
       {hasCost ? (
         <StatBlock
-          label={t('compute.page.stat.hoursLeft')}
+          label={t(showWallet ? 'compute.wallet' : 'compute.page.stat.hoursLeft')}
           tone={hoursTone === 'error' ? 'danger' : hoursTone === 'warning' ? 'warning' : 'default'}
-          value={hours ? <Figure value={formatNumber(Math.floor(hours.left))} rest={t('compute.page.stat.of', { max: formatNumber(hours.max) })} /> : '—'}
-          hint={hoursHint}
+          value={showWallet ? wallet : hours ? <Figure value={formatPlanHours(hours.left)} rest={t('compute.page.stat.of', { max: formatPlanHours(hours.max) })} /> : '—'}
+          hint={showWallet && !hours ? undefined : hoursHint}
         />
       ) : null}
     </StatsGrid>

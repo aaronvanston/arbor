@@ -8,6 +8,7 @@ import {
   ISSUE_LABEL,
   computeTotals,
   formatEndedAgo,
+  formatPlanHours,
   formatReadAgo,
   formatSandboxAge,
   percentOf,
@@ -18,6 +19,7 @@ import {
   START_BLOCK_LABEL,
   startsBlockedNow,
   useComputeSelect,
+  walletBalance,
   type ComputeTone,
 } from '../services/compute';
 import { computeProviderName } from '../services/computeHint';
@@ -69,6 +71,7 @@ const HomeComputeProvider = memo(function HomeComputeProvider({ provider, onNavi
   const name = computeProviderName(provider.id);
   const totals = computeTotals(provider.sandboxes);
   const hours = planHours(provider);
+  const wallet = walletBalance(provider, now);
   const hoursTone = hours ? planHoursTone(hours, now, planHoursGoneLastSaid(provider)) : 'muted';
   const line = homeComputeLine(provider, now);
   const notAnswering = provider.status === 'unreachable';
@@ -102,19 +105,34 @@ const HomeComputeProvider = memo(function HomeComputeProvider({ provider, onNavi
             </span>
           </span>
         </span>
-        {hours ? (
+        {hours || wallet !== null ? (
           <>
             <span className="col-span-full flex min-w-0 flex-col gap-1.5 sm:col-span-1">
-              <Progress
-                value={hours.share * 100}
-                tone={hoursTone === 'muted' ? 'primary' : hoursTone}
-                aria-label={t('compute.limit.planHours')}
-              />
+              {hours && wallet !== null ? (
+                <span className={cn('text-xs tabular-nums', TONE_TEXT[hoursTone])}>
+                  {hours.left > 0 ? t('compute.home.includedLeft', { hours: formatPlanHours(hours.left) }) : t('compute.planSpent')}
+                </span>
+              ) : hours ? (
+                <Progress
+                  value={hours.share * 100}
+                  tone={hoursTone === 'muted' ? 'primary' : hoursTone}
+                  aria-label={t('compute.limit.planHours')}
+                />
+              ) : null}
               <span className={cn('truncate text-xs', hoursTone === 'primary' ? 'text-muted-foreground' : TONE_TEXT[hoursTone])}>{caption ?? ' '}</span>
             </span>
             <span className="row-start-1 flex items-baseline gap-1.5 justify-self-end whitespace-nowrap sm:col-start-3">
-              <span className={cn('text-2xl font-semibold leading-none tabular-nums', TONE_TEXT[hoursTone])}>{formatNumber(Math.floor(hours.left))}</span>
-              <span className="text-xs text-muted-foreground">{t('compute.home.hoursLeft')}</span>
+              {wallet !== null ? (
+                <span className="flex flex-col items-end gap-1">
+                  <span className="text-xl font-semibold leading-none tabular-nums text-foreground">{wallet}</span>
+                  <span className="text-xs text-muted-foreground">{t('compute.wallet')}</span>
+                </span>
+              ) : hours ? (
+                <>
+                  <span className={cn('text-2xl font-semibold leading-none tabular-nums', TONE_TEXT[hoursTone])}>{formatPlanHours(hours.left)}</span>
+                  <span className="text-xs text-muted-foreground">{t('compute.home.hoursLeft')}</span>
+                </>
+              ) : null}
             </span>
           </>
         ) : provider.capabilities.cost ? (

@@ -248,6 +248,16 @@ describe('Compute’s alerts as they’re sent', () => {
   const sent = (problem: ComputeProblem) => computeAlertNotification(problem, t, NOW);
   const problem = (snapshot: ComputeSnapshot, key: string) => present(computeProblems(snapshot, NOW).find((entry) => computeProblemKey(entry) === key), key);
 
+  it('explains paid usage without an urgent warning or disclosing a wallet amount', () => {
+    const alert = sent(problem(scenario('wallet'), HOURS));
+    expect(alert.urgent).toBe(false);
+    expect(alert.title).toContain('included hours used up');
+    expect(alert.body).toContain('wallet credit');
+    expect(JSON.stringify(alert)).not.toContain('18.75');
+    expect(sent(problem(scenario('blocked'), HOURS)).urgent).toBe(true);
+    expect(sent(problem(scenario('blocked'), 'boat:startsBlocked')).urgent).toBe(true);
+  });
+
   it('names the sandbox and its trouble, about the sandbox, on the machine that started it', () => {
     const forgotten = sent(problem(scenario('typical'), 'boat:forgotten:bx_t9v6h2rk'));
     expect(forgotten.title).toBe('ci-01-perf looks forgotten');

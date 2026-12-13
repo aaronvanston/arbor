@@ -11,6 +11,7 @@ import {
   LIMIT_LEVELS,
   limitShare,
   planHours,
+  planHoursGone,
   rateLimitedListStale,
   sandboxAgeMs,
   START_BLOCK_LABEL,
@@ -36,7 +37,7 @@ export type ComputeProblem =
   | InfrastructureProblem
   | { kind: 'key'; provider: ComputeProviderId; expired: boolean; dcId?: string; name?: string }
   | { kind: 'keyExpiring'; provider: ComputeProviderId; expiresAtMs: number }
-  | { kind: 'planHours'; provider: ComputeProviderId; hours: PlanHours }
+  | { kind: 'planHours'; provider: ComputeProviderId; hours: PlanHours; walletFunded: boolean }
   | { kind: 'startsBlocked'; provider: ComputeProviderId; block: ComputeStartBlock | null }
   | { kind: 'activeNearMax'; provider: ComputeProviderId; used: number; max: number }
   | { kind: 'forgotten'; provider: ComputeProviderId; sandbox: ComputeSandbox; reason: ComputeForgotten }
@@ -97,7 +98,9 @@ function providerProblems(provider: ComputeProviderSnapshot, nowMs: number): Com
   }
 
   const hours = planHours(provider);
-  if (hours && (hours.runsOutFirst || hours.share >= LIMIT_LEVELS.warning)) problems.push({ kind: 'planHours', provider: id, hours });
+  if (hours && (hours.runsOutFirst || hours.share >= LIMIT_LEVELS.warning)) {
+    problems.push({ kind: 'planHours', provider: id, hours, walletFunded: planHoursGone(provider, nowMs) === 'wallet' });
+  }
   if (provider.canStart === false) problems.push({ kind: 'startsBlocked', provider: id, block: provider.startBlock });
   const active = findLimit(provider, 'activeSandboxes');
   if (active && active.max !== null && (limitShare(active) ?? 0) >= LIMIT_LEVELS.warning) {
@@ -244,6 +247,15 @@ function problemNotification(problem: Exclude<ComputeProblem, InfrastructureProb
       };
     case 'planHours': {
       const { hours } = problem;
+      if (problem.walletFunded) {
+        return {
+          title: t('compute.alerts.wallet.title', { provider }),
+          body: t('compute.alerts.wallet.body'),
+          kind: 'computeLimit',
+          urgent: false,
+          subject: { compute: problem.provider },
+        };
+      }
       const left = formatHours(hours.left);
       const reset = hours.resetsAtMs === null ? null : when(hours.resetsAtMs);
       const runsOut = hours.runsOutFirst && hours.runOutAtMs !== null;

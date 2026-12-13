@@ -59,6 +59,7 @@
  * can do nor when it expires, while `readonlykey` is a provider that does (a read-only key expiring in five days, so
  * the badge, the expiry and the week-ahead alert show) and `writekey` one whose key can also write; `trouble` Boat
  * asking Arbor to slow down, with one sandbox in error, one stopping and one kept alive past twice its auto-stop;
+ * `wallet` included hours spent, with wallet credit and starts allowed even without extra starts enabled;
  * `paid` plan hours used up, so sandboxes cost dollars (the This month column) and extra spend shows; and
  * `big` a hundred sandboxes (teammates', unlinked ones, monitoring off, one with no reading to give, an unknown machine
  * and a session Arbor hasn't seen among them, so the table pages); `partial` the typical afternoon with a list that stopped

@@ -1702,6 +1702,10 @@ export type ComputeProviderSnapshot = {
   capabilities: ComputeCapabilities,
   limits: Array<ComputeLimit>,
   /**
+   * Wallet credit in USD from this round, independent of included hours and extra-start limits.
+   */
+  walletBalanceDollars: number | null,
+  /**
    * Whether the provider would let a sandbox start now; null when it doesn't say.
    */
   canStart: boolean | null,

@@ -147,7 +147,9 @@ ask it, and the sidebar asks again each minute, since a list goes stale by the c
 Red is kept for what stops work: a sandbox in error, a key turned down, blocked starts, a limit used up. A sandbox at
 its CPU limit, degraded or forgotten is amber wherever it's drawn (its row, the sidebar's dot, Home's line), and so is
 a limit past 80%: red beside "New sandboxes can start" would say two things. Used-up plan hours ask `planHoursGone`,
-which is red when they're why starts are blocked and amber when sandboxes run on as extra spend. Only a reading's own
+which is red when they're why starts are blocked and amber when sandboxes run on as extra spend. Boat's wallet is
+separate from both included hours and the extra-start cap. A positive balance with starts allowed keeps exhausted
+hours neutral. Only a fresh limits read supplies the balance. Only a reading's own
 number keeps the machines' colors (`READING_LIMITS`), so a busy sandbox reads like a busy machine.
 
 Home's Compute card shows one problem line per provider on purpose: it's a glance that says where to look, and the

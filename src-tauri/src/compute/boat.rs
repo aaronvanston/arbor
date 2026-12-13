@@ -393,6 +393,7 @@ impl WireLimits {
                 resets_at_ms: period_end_ms,
             });
         }
+        let wallet_balance_dollars = self.wallet.and_then(|wallet| wallet.balance_dollars);
         let start_block = match self.can_start {
             Some(false) => Some(
                 self.start_blocked_reason
@@ -406,7 +407,7 @@ impl WireLimits {
                                 .flatten()
                                 .any(|window| window.remaining.is_some_and(|left| left <= 0.0))
                         });
-                        let wallet_empty = self.wallet.as_ref().and_then(|wallet| wallet.balance_dollars).is_some_and(|balance| balance <= 0.0);
+                        let wallet_empty = wallet_balance_dollars.is_some_and(|balance| balance <= 0.0);
                         if full(self.active_sandboxes, self.max_active_sandboxes) {
                             ComputeStartBlock::ActiveMax
                         } else if starts_out {
@@ -420,7 +421,7 @@ impl WireLimits {
             ),
             _ => None,
         };
-        ListedLimits { limits, can_start: self.can_start, start_block, period_end_ms }
+        ListedLimits { limits, wallet_balance_dollars, can_start: self.can_start, start_block, period_end_ms }
     }
 }
 
@@ -696,6 +697,7 @@ mod tests {
         let listed = limits.listed();
         let period_end = parse_time("2026-12-01T00:00:00Z");
         assert_eq!(listed.period_end_ms, period_end);
+        assert_eq!(listed.wallet_balance_dollars, Some(52.4));
         assert_eq!(listed.can_start, Some(false));
         assert_eq!(listed.start_block, Some(ComputeStartBlock::ActiveMax));
         assert_eq!(
@@ -710,6 +712,21 @@ mod tests {
         );
         let open: WireLimits = serde_json::from_str(r#"{"canStart":true,"startBlockedReason":"ignored"}"#).unwrap();
         assert_eq!(open.listed().start_block, None);
+    }
+
+    #[test]
+    fn a_wallet_can_be_missing_empty_or_overdrawn() {
+        for (body, expected) in [
+            (r#"{}"#, None),
+            (r#"{"wallet":null}"#, None),
+            (r#"{"wallet":{"balanceDollars":null}}"#, None),
+            (r#"{"wallet":{"balanceDollars":0}}"#, Some(0.0)),
+            (r#"{"wallet":{"balanceDollars":-1.25}}"#, Some(-1.25)),
+        ] {
+            let limits = serde_json::from_str::<WireLimits>(body).unwrap().listed();
+            assert_eq!(limits.wallet_balance_dollars, expected);
+            assert_eq!(limits.start_block, None);
+        }
     }
 
     #[test]

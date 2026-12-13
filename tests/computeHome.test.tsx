@@ -106,6 +106,19 @@ describe('Home’s Compute card', () => {
     expect(home()).toContain('role="progressbar"');
   });
 
+  it('labels dollars separately, including when less than a plan hour remains', () => {
+    show('wallet');
+    expect(text(home())).toContain('Included hours used up');
+    expect(text(home())).toContain('$18.75 Wallet balance');
+    expect(text(home())).not.toContain('Runs out ');
+    const provider = boat('wallet');
+    const limits = provider.limits.map((limit) => limit.kind === 'planHours' ? { ...limit, used: 250.5 } : limit);
+    takeComputeSnapshot({ providers: [{ ...provider, limits }] });
+    expect(text(home())).toContain('0.25 included hours left');
+    takeComputeSnapshot({ providers: [{ ...provider, status: 'unreachable' }] });
+    expect(text(home())).not.toContain('$18.75');
+  });
+
   it('says when starts are blocked, the key was turned down, or the provider isn’t answering', () => {
     show('blocked');
     let words = text(home());

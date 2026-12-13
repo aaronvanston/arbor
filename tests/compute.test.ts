@@ -93,6 +93,21 @@ describe('Compute’s figures', () => {
     expect(limitTone({ used: 5, max: null })).toBe('muted');
   });
 
+  it('distinguishes wallet credit from included hours and from permission to start', () => {
+    const wallet = present(computeScenarioSnapshot('wallet', NOW).providers[0]);
+    const hours = present(planHours(wallet));
+    expect([hours.left, hours.runOutAtMs, hours.runsOutFirst]).toEqual([0, null, false]);
+    expect(planHoursGone(wallet, NOW)).toBe('wallet');
+    expect(planHoursTone(hours, NOW, planHoursGone(wallet, NOW))).toBe('muted');
+    expect(planHoursGone({ ...wallet, canStart: false, startBlock: 'activeMax' }, NOW)).toBeNull();
+    expect(planHoursGone({ ...wallet, canStart: false, startBlock: 'walletEmpty' }, NOW)).toBe('blocked');
+    expect(planHoursGone({ ...wallet, canStart: null }, NOW)).toBeNull();
+    expect(planHoursGone({ ...wallet, status: 'unreachable' }, NOW)).toBeNull();
+    for (const walletBalanceDollars of [null, 0, -1]) {
+      expect(planHoursGone({ ...wallet, walletBalanceDollars }, NOW)).toBeNull();
+    }
+  });
+
   it('works out plan hours, the burn and when they run out at the current rate', () => {
     const hours = present(planHours(typical()));
     expect([hours.used, hours.max, hours.left]).toEqual([343, 555, 212]);

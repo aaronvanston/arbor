@@ -540,6 +540,7 @@ impl ComputeProvider for Proxmox {
             // Observed memory headroom is not a placement decision from the scheduler.
             let active = listed.iter().filter(|sandbox| sandbox.state != ComputeSandboxState::Stopped).count() as f64;
             Ok(ListedLimits {
+                wallet_balance_dollars: None,
                 limits: vec![ComputeLimit { kind: ComputeLimitKind::ActiveSandboxes, used: active, max: None, resets_at_ms: None }],
                 can_start: None,
                 start_block: None,

@@ -1,7 +1,7 @@
 import { listen } from '@tauri-apps/api/event';
 import { useSyncExternalStore } from 'react';
 import type { MessageKey } from '../i18n/resources';
-import { formatAgo, formatDuration } from '../lib/format';
+import { formatAgo, formatDuration, formatMoney, formatNumber } from '../lib/format';
 import { invokeCommand } from '../native/commands';
 import type {
   ComputeIssue,
@@ -409,7 +409,7 @@ export type PlanHours = {
   share: number;
   /** Plan hours used each hour at the current rate: Σ billing multiplier of the running sandboxes. */
   perHour: number | null;
-  /** When they'd run out at that rate; null while nothing uses them. */
+  /** No forecast when the hours are gone or nothing uses them. */
   runOutAtMs: number | null;
   /** When the period ends and they reset, if the provider says. */
   resetsAtMs: number | null;
@@ -426,7 +426,7 @@ export function planHours(provider: ComputeProviderSnapshot): PlanHours | null {
   if (!limit || limit.max === null) return null;
   const left = Math.max(0, limit.max - limit.used);
   const resetsAtMs = limit.resetsAtMs ?? provider.periodEndMs;
-  const runOutAtMs = provider.runOutAtMs;
+  const runOutAtMs = left > 0 ? provider.runOutAtMs : null;
   return {
     used: limit.used,
     max: limit.max,
@@ -439,12 +439,17 @@ export function planHours(provider: ComputeProviderSnapshot): PlanHours | null {
   };
 }
 
-/**
- * What used-up plan hours mean for the user, when the provider says: `blocked` when they're why new sandboxes can't
- * start, `billed` when sandboxes still start and it counts extra spend. Null while hours are left or when the provider
- * says neither.
- */
-export type PlanHoursGone = 'blocked' | 'billed';
+/** Missing or stale credit must never look like an empty wallet. */
+export function walletBalance(provider: ComputeProviderSnapshot, nowMs: number): string | null {
+  const balance = provider.walletBalanceDollars;
+  return balance == null || provider.status === 'limitsNeedScope' || providerStale(provider, nowMs)
+    ? null : formatMoney(balance);
+}
+
+export const formatPlanHours = (hours: number) => hours > 0 && hours < 0.01 ? `<${formatNumber(0.01, 2)}` : formatNumber(hours, 2);
+
+/** Wallet credit can fund compute independently of the provider's extra-start setting. */
+export type PlanHoursGone = 'blocked' | 'wallet' | 'billed';
 
 /**
  * As the provider last said it, which is what colors the hours: a provider that stops answering has told Arbor
@@ -454,7 +459,9 @@ export function planHoursGoneLastSaid(provider: ComputeProviderSnapshot): PlanHo
   const hours = planHours(provider);
   if (!hours || hours.left > 0) return null;
   if (provider.canStart === false) return provider.startBlock === 'planHoursGone' || provider.startBlock === 'walletEmpty' ? 'blocked' : null;
-  return provider.canStart === true && findLimit(provider, 'extraSpend') ? 'billed' : null;
+  if (provider.canStart !== true) return null;
+  if (provider.walletBalanceDollars !== null && provider.walletBalanceDollars > 0) return 'wallet';
+  return findLimit(provider, 'extraSpend') ? 'billed' : null;
 }
 
 /** As it stands now, which is what the page says in words: nothing is claimed from an earlier read. */
@@ -467,6 +474,7 @@ export const planHoursGone = (provider: ComputeProviderSnapshot, nowMs: number):
  */
 export function planHoursTone(hours: PlanHours, nowMs: number, gone: PlanHoursGone | null = null): ComputeTone {
   const untilRunOut = hours.runOutAtMs === null ? null : hours.runOutAtMs - nowMs;
+  if (hours.left <= 0 && gone === 'wallet') return 'muted';
   if (hours.left <= 0 && gone === 'billed') return 'warning';
   if (hours.left <= 0 || (untilRunOut !== null && untilRunOut < RUN_OUT_LEVELS_MS.critical)) return 'error';
   if (hours.runsOutFirst || (untilRunOut !== null && untilRunOut < RUN_OUT_LEVELS_MS.warning) || hours.share >= LIMIT_LEVELS.warning) return 'warning';

@@ -4,13 +4,15 @@ import { cn } from '../../lib/utils';
 import type { ComputeLimit, ComputeProviderSnapshot } from '../../native/types';
 import {
   findLimit,
+  formatPlanHours,
   LIMIT_LABEL,
   limitShare,
   limitTone,
   METER_LIMITS,
   planHoursGoneLastSaid,
   START_BLOCK_LABEL,
-  type ComputeTone,
+  walletBalance,
+  type PlanHoursGone,
 } from '../../services/compute';
 import { computeProviderName } from '../../services/computeHint';
 import { SettingsSection } from '../layout/settings';
@@ -22,19 +24,17 @@ import { ComputeProviderMark } from './ComputeProviderMark';
 /** A countdown under an hour away reads "Resets in 8m"; anything further off says when. */
 const SOON_MS = 3_600_000;
 
-function LimitCell({ limit, nowMs, billed }: {
+function LimitCell({ limit, nowMs, gone }: {
   limit: ComputeLimit;
   nowMs: number;
-  /** Past this limit sandboxes still run, as extra spend: used up is a warning here, not a stop. */
-  billed: boolean;
+  gone: PlanHoursGone | null;
 }) {
   const { t } = useI18n();
-  const full = limitTone(limit);
-  const tone: ComputeTone = billed && full === 'error' ? 'warning' : full;
+  const tone = gone === 'wallet' ? 'muted' : gone === 'billed' ? 'warning' : limitTone(limit);
   const share = limitShare(limit);
-  const money = limit.kind === 'extraSpend';
-  const used = money ? formatMoney(limit.used) : formatNumber(limit.used);
-  const max = limit.max === null ? null : money ? formatMoney(limit.max) : formatNumber(limit.max);
+  const format = limit.kind === 'extraSpend' ? formatMoney : limit.kind === 'planHours' ? formatPlanHours : formatNumber;
+  const used = format(limit.used);
+  const max = limit.max === null ? null : format(limit.max);
   const valueText = max === null
     ? t('compute.page.limits.noMax', { used })
     : limit.kind === 'planHours' ? t('compute.page.limits.used', { used, max }) : t('compute.hoursOf', { used, max });
@@ -60,12 +60,14 @@ function ProviderLimits({ provider, nowMs, stale }: { provider: ComputeProviderS
   const { t } = useI18n();
   const name = computeProviderName(provider.id);
   const limits = [...METER_LIMITS, 'planHours' as const].map((kind) => findLimit(provider, kind)).filter((limit) => limit !== undefined);
-  const hoursBilled = planHoursGoneLastSaid(provider) === 'billed';
+  const gone = planHoursGoneLastSaid(provider);
+  const wallet = stale ? null : walletBalance(provider, nowMs);
   return (
     <div className="@container flex flex-col">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 px-4 py-3">
         <span className="flex items-center gap-2 text-sm font-medium"><ComputeProviderMark provider={provider.id} />{name}</span>
         <span className="ms-auto flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          {wallet !== null ? <span className="font-medium tabular-nums text-foreground">{t('compute.walletAmount', { amount: wallet })}</span> : null}
           {/* Whether a sandbox can start is only as good as the read: an earlier read's isn't said as if it were now's. */}
           {provider.canStart === true && !stale ? <Badge variant="success"><Check aria-hidden="true" />{t('compute.canStart')}</Badge> : null}
           {provider.canStart === false && !stale ? (
@@ -79,7 +81,7 @@ function ProviderLimits({ provider, nowMs, stale }: { provider: ComputeProviderS
       {limits.length ? (
         <div className="overflow-hidden border-t border-border/50">
           <div className="-mt-px -ml-px grid grid-cols-1 *:border-t *:border-l *:border-border/50 @xs:grid-cols-2 @min-[44rem]:grid-cols-5">
-            {limits.map((limit) => <LimitCell key={limit.kind} limit={limit} nowMs={nowMs} billed={limit.kind === 'planHours' && hoursBilled} />)}
+            {limits.map((limit) => <LimitCell key={limit.kind} limit={limit} nowMs={nowMs} gone={limit.kind === 'planHours' ? gone : null} />)}
           </div>
         </div>
       ) : (

@@ -105,6 +105,8 @@ pub(crate) struct ComputeProviderSnapshot {
     pub(crate) checked_at_ms: Option<i64>,
     pub(crate) capabilities: ComputeCapabilities,
     pub(crate) limits: Vec<ComputeLimit>,
+    /// Wallet credit in USD from this round, independent of included hours and extra-start limits.
+    pub(crate) wallet_balance_dollars: Option<f64>,
     /// Whether the provider would let a sandbox start now; null when it doesn't say.
     pub(crate) can_start: Option<bool>,
     pub(crate) start_block: Option<ComputeStartBlock>,
@@ -422,6 +424,7 @@ pub(crate) struct ListedSandboxes {
 /// The account's limits as a provider reads them.
 #[derive(Clone, Debug)]
 pub(crate) struct ListedLimits {
+    pub(crate) wallet_balance_dollars: Option<f64>,
     pub(crate) limits: Vec<ComputeLimit>,
     pub(crate) can_start: Option<bool>,
     pub(crate) start_block: Option<ComputeStartBlock>,
@@ -895,6 +898,10 @@ fn push_point(ring: &mut VecDeque<ComputePoint>, point: ComputePoint) {
 /// Folds a round's read into what's kept. A failed list keeps the last good figures under the new status.
 fn apply_read(live: &mut Live, read: ProviderRead, now_ms: i64) {
     live.attempted_at_ms = Some(now_ms);
+    // A previous balance can change while sandboxes run. Only show it after a fresh limits read.
+    if let Some(limits) = &mut live.limits {
+        limits.wallet_balance_dollars = None;
+    }
     let sandboxes = match read.list {
         Err(failure) => {
             live.failures = live.failures.saturating_add(1);
@@ -1172,7 +1179,7 @@ fn burn(capabilities: ComputeCapabilities, sandboxes: &[ListedSandbox], limits: 
         .and_then(|limits| limits.limits.iter().find(|limit| limit.kind == ComputeLimitKind::PlanHours))
         .and_then(|limit| limit.max.map(|max| (max - limit.used).max(0.0)));
     let run_out = match left {
-        Some(left) if rate > 0.0 => Some(now_ms + (left / rate * 3_600_000.0).round() as i64),
+        Some(left) if left > 0.0 && rate > 0.0 => Some(now_ms + (left / rate * 3_600_000.0).round() as i64),
         _ => None,
     };
     (Some(rate), run_out)
@@ -1253,6 +1260,7 @@ fn provider_snapshot(provider: &dyn ComputeProvider, live: &Live, now_ms: i64) -
         checked_at_ms: live.checked_at_ms,
         capabilities,
         limits: live.limits.as_ref().map(|limits| limits.limits.clone()).unwrap_or_default(),
+        wallet_balance_dollars: live.limits.as_ref().and_then(|limits| limits.wallet_balance_dollars),
         can_start: live.limits.as_ref().and_then(|limits| limits.can_start),
         start_block: live.limits.as_ref().and_then(|limits| limits.start_block),
         plan_hours_per_hour,
