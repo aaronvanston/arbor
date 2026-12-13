@@ -998,3 +998,38 @@ fn history_requires_monitoring_and_the_pinned_cluster_even_after_a_good_inventor
     assert!(read().is_err());
     assert_eq!(http.asked(), before);
 }
+
+#[test]
+fn sandbox_usage_excludes_services_and_standbys_and_counts_only_observed_intervals() {
+    let (http, mut live) = setup();
+    let mut job = guest(500, "jobs");
+    job["maxcpu"] = json!(4);
+    job["maxmem"] = json!(8_u64 << 30);
+    job["mem"] = json!(2_u64 << 30);
+    let mut warm = guest(501, "jobs");
+    warm["tags"] = json!("warm");
+    resources(&http, vec![job, warm, guest(200, "core")]);
+    leased_config(&http);
+    config(&http, 501, "warm=true");
+    config(&http, 200, "");
+    let mut sample = |minute| {
+        round(&http, &mut live, minute);
+        live.cache.proxmox.as_ref().unwrap().inventory.as_ref().unwrap().sandbox_usage.clone().unwrap()
+    };
+    let first = sample(0);
+    assert_eq!(first.running, 1);
+    assert_eq!(first.observed_ms, 0);
+    assert_eq!(first.hourly_dollars, 0.036);
+    assert_eq!(first.cpu_share, Some(0.1));
+    assert_eq!(first.ram_share, Some(0.25));
+    let next = sample(1);
+    assert_eq!(next.observed_ms, MINUTE);
+    assert!((next.cloud_dollars - 0.0006).abs() < 1e-9);
+    assert_eq!(sample(6).observed_ms, MINUTE);
+    resources(&http, vec![]);
+    let after = sample(7);
+    assert_eq!(after.observed_ms, 2 * MINUTE);
+    assert_eq!(after.running, 0);
+    assert_eq!(after.cloud_dollars, next.cloud_dollars);
+    assert_eq!(after.cpu_share, None);
+}

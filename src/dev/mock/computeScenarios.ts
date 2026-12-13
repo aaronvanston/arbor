@@ -463,6 +463,11 @@ export function mockDatacenter(scenario: ComputeScenario, now: number): ComputeP
   const inventory: ProxmoxInventory = {
     dcId, name: clustered ? 'Lab' : 'node-a', clustered: restricted ? null : clustered,
     quorate: clustered ? scenario !== 'dc-quorum' : null, resourcesAtMs: at, statusAtMs: restricted ? null : at,
+    sandboxUsage: restricted || empty ? null : {
+      sinceMs: at - 8 * 3600_000, observedMs: 8 * 3600_000, sandboxHours: 12.4,
+      unmatchedHours: 0, cloudDollars: 0.67, hourlyDollars: 0.108, unmatched: 0, running: 2,
+      cpuShare: 0.34, ramShare: 0.58,
+    },
     mappingAtMs: restricted ? null : at, backupsAtMs: restricted ? null : at, restricted,
     availablePools: restricted || empty ? [] : ['core', 'web'],
     nodes: restricted ? [] : [{ name: 'node-a', online: true, logicalCpus: 24, allocatedCpus: 28, cpu: 0.22, usedRam: 23 * gib, availableRam: 41 * gib, allocatedRam: 56 * gib, runningGuests: 9,

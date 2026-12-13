@@ -213,6 +213,7 @@ pub(crate) struct ProxmoxInventory {
     pub quorate: Option<bool>,
     #[ts(type = "number")]
     pub resources_at_ms: i64,
+    pub sandbox_usage: Option<ProxmoxSandboxUsage>,
     #[ts(type = "number | null")]
     pub status_at_ms: Option<i64>,
     #[ts(type = "number | null")]
@@ -279,4 +280,21 @@ pub(crate) struct ProxmoxBackup {
     #[ts(type = "number | null")]
     pub expected_at_ms: Option<i64>,
     pub daily: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ProxmoxSandboxUsage {
+    #[ts(type = "number")]
+    pub since_ms: i64,
+    #[ts(type = "number")]
+    pub observed_ms: i64,
+    pub sandbox_hours: f64,
+    pub unmatched_hours: f64,
+    pub cloud_dollars: f64,
+    pub hourly_dollars: f64,
+    pub unmatched: u32,
+    pub running: u32,
+    pub cpu_share: Option<f64>,
+    pub ram_share: Option<f64>,
 }

@@ -1,11 +1,12 @@
 import { useEffect, useId, useMemo, useState } from 'react';
 import { useI18n } from '../../i18n';
-import { formatDate, formatDateTime, formatPercent, formatTime } from '../../lib/format';
+import { formatDate, formatDateTime, formatDuration, formatPercent, formatTime } from '../../lib/format';
 import { cn } from '../../lib/utils';
 import { whenWindowInFront } from '../../lib/windowVisibility';
-import type { ProxmoxPeriod, ProxmoxSample } from '../../native/types';
+import type { ProxmoxInventory, ProxmoxPeriod, ProxmoxSample } from '../../native/types';
 import { formatBytes, formatRate } from '../../services/machineHealth';
-import { periods, readProxmoxHistory, resourceAxis, resourceSeries, type ResourceMetric } from '../../services/proxmoxCapacity';
+import { forecast } from '../../services/proxmoxForecast';
+import { periods, resourcePool, readProxmoxHistory, resourceAxis, resourceSeries, type ResourceMetric } from '../../services/proxmoxCapacity';
 import { TimeSeries } from '../charts/TimeSeries';
 import { Button } from '../ui/button';
 import { ChevronDown } from '../ui/icons';
@@ -102,7 +103,7 @@ function Readings({ samples, metrics }: { samples: ProxmoxSample[]; metrics: rea
   );
 }
 
-type Props = { dcId: string; node: string | null; at: number };
+type Props = { dc: ProxmoxInventory; dcId: string; node: string | null; at: number };
 
 function TrendGrid({ charts, period, at }: { charts: Chart[]; period: ProxmoxPeriod; at: number }) {
   const [hovered, setHovered] = useState<number | null>(null);
@@ -117,7 +118,30 @@ function TrendGrid({ charts, period, at }: { charts: Chart[]; period: ProxmoxPer
   );
 }
 
-function HistoryBody({ dcId, node, at, period, metrics }: Props & { period: ProxmoxPeriod; metrics: readonly ResourceMetric[] }) {
+function Outlook({ dc, node, samples, period, at }: Props & { samples: ProxmoxSample[]; period: ProxmoxPeriod }) {
+  const { t } = useI18n();
+  const next = useMemo(() => forecast(samples, period, at), [samples, period, at]);
+  const total = resourcePool(dc, node).memory?.total;
+  const pressure = next && (next.cpuPeak >= 0.85 || (total && next.ramPeak >= total * 0.85));
+  return (
+    <details className="border-t border-border/60 px-4 py-2.5 text-xs text-muted-foreground">
+      <summary className="cursor-pointer hover:text-foreground">
+        {next ? (
+          <span className="inline-flex flex-wrap items-baseline gap-x-4 gap-y-1">
+            <span className="font-medium text-foreground">{t('compute.outlook.next', { duration: formatDuration(next.horizon) })}</span>
+            <span>{t('compute.outlook.peak', { cpu: formatPercent(next.cpuPeak, 1), ram: formatBytes(next.ramPeak) })}</span>
+            {total && <span>{next.ramPeak > total ? t('compute.outlook.excess', { size: formatBytes(next.ramPeak - total) })
+              : t('compute.outlook.free', { size: formatBytes(total - next.ramPeak) })}</span>}
+            {pressure && <span className="text-warning-foreground">{t('compute.outlook.pressure')}</span>}
+          </span>
+        ) : t('compute.outlook.waiting')}
+      </summary>
+      <p className="mt-2">{t('compute.outlook.note')}</p>
+    </details>
+  );
+}
+
+function HistoryBody({ dc, dcId, node, at, period, metrics }: Props & { period: ProxmoxPeriod; metrics: readonly ResourceMetric[] }) {
   const { t } = useI18n();
   const [samples, setSamples] = useState<ProxmoxSample[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -162,6 +186,7 @@ function HistoryBody({ dcId, node, at, period, metrics }: Props & { period: Prox
           {t(table ? 'compute.sandbox.load.hideTable' : 'compute.sandbox.load.showTable')}
         </Button>
       </div>
+      {metrics === groups.load && <Outlook dc={dc} dcId={dcId} node={node} samples={samples} at={at} period={period} />}
       {table && <Readings samples={samples} metrics={metrics} />}
     </>
   );

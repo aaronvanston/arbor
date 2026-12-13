@@ -8,6 +8,7 @@ import { resourcePool, type Capacity } from '../../services/proxmoxCapacity';
 import { StatsGrid } from '../layout/stats';
 import { ChevronDown } from '../ui/icons';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table';
+import { SandboxUsage } from './SandboxUsage';
 import { ResourceHistory } from './ResourceHistory';
 
 type Resource = 'cpu' | 'memory' | 'local' | 'shared';
@@ -139,10 +140,11 @@ export function ResourcePool({ dc, node, stale, onNode }: {
           )}
         </div>
         {expanded && pool.pools.length > 0 && <GuestPools pools={pool.pools} />}
+        {!node && !stale && dc.sandboxUsage && <SandboxUsage usage={dc.sandboxUsage} />}
       </div>
       {!stale && (pool.online > 64
         ? <p className="text-xs text-muted-foreground">{t('compute.history.large')}</p>
-        : <ResourceHistory key={`${dc.dcId}:${node}:${names.join(',')}`} nodes={names} dcId={dc.dcId} node={node} at={dc.resourcesAtMs} />)}
+        : <ResourceHistory key={`${dc.dcId}:${node}:${names.join(',')}`} nodes={names} dc={dc} dcId={dc.dcId} node={node} at={dc.resourcesAtMs} />)}
     </div>
   );
 }

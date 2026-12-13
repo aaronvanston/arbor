@@ -51,6 +51,15 @@ volume is evidence of coverage, not of a successful backup. An incomplete scan c
 
 ## Proxmox scope
 
+The monitor estimates avoided cloud compute from claimed, running sandboxes at each successful observation.
+Elapsed time is capped at the current run’s age. A gap over 90 seconds contributes nothing. Totals live only
+in a complete monitored inventory and reset with it. CPU and RAM are weighted by the resources assigned to
+the running sandboxes. The comparison uses the smallest fitting [Boat list size](https://docs.boat.dev/pricing).
+Local expenses and subscription credits are unknown, so a lower bill cannot be inferred from this estimate.
+
+The peak forecast reuses the visible history, including its selected nodes. It fits a median pairwise slope
+to interval maxima. Missing coverage in any interval suppresses it. The forecast never drives placement or alerts.
+
 One sidebar provider can have several datacenters. Each has its own scheduler state, observation clocks, claims and
 monitoring policy in config.toml. The old origin fingerprint applies only to the migrated connection. Sandbox-only
 reads check cluster identity but don’t collect infrastructure. An alternate must match the pinned cluster ID and pool.

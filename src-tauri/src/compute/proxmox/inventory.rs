@@ -396,6 +396,8 @@ impl Observer {
                 clustered: status.map(|_| cluster.is_some()),
                 quorate: cluster.and_then(|c| c.quorate),
                 resources_at_ms: now,
+                sandbox_usage: (!restricted && !infrastructure.iter().any(|g| g.role == ProxmoxRole::Unclassified))
+                    .then(|| usage::observe(self.inventory.as_ref(), &sandboxes, now)),
                 status_at_ms: status.map(|_| now),
                 mapping_at_ms: self.storage.mapping_at(),
                 backups_at_ms,

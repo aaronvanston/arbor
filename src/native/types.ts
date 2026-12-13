@@ -4611,6 +4611,7 @@ export type ProxmoxInventory = {
   clustered: boolean | null,
   quorate: boolean | null,
   resourcesAtMs: number,
+  sandboxUsage: ProxmoxSandboxUsage | null,
   statusAtMs: number | null,
   mappingAtMs: number | null,
   backupsAtMs: number | null,
@@ -4669,6 +4670,19 @@ export type ProxmoxSample = {
   ioWait: number | null,
   received: number | null,
   sent: number | null,
+};
+
+export type ProxmoxSandboxUsage = {
+  sinceMs: number,
+  observedMs: number,
+  sandboxHours: number,
+  unmatchedHours: number,
+  cloudDollars: number,
+  hourlyDollars: number,
+  unmatched: number,
+  running: number,
+  cpuShare: number | null,
+  ramShare: number | null,
 };
 
 export type ProxmoxStorage = {

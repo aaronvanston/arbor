@@ -28,6 +28,7 @@ pub(super) mod history;
 mod inventory;
 mod model;
 mod storage;
+mod usage;
 
 use config::PveBoxMeta;
 pub(super) use inventory::{check_identity, Observer};
