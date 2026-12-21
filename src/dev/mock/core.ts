@@ -51,19 +51,21 @@ const catalogModel = (id: string, displayName: string, more: Partial<ExtraModel>
 /** The proxy's built-in Claude models. */
 const claudeCatalog: ExtraModel[] = [
   catalogModel('claude-fable-5-1', 'Claude Fable 5.1'),
-  catalogModel('claude-opus-5-5', 'Claude Opus 5.5'),
+  catalogModel('claude-opus-5-5', 'Claude Opus 5.5', { thinking: { ...claudeThinking, zeroAllowed: false } }),
   catalogModel('claude-opus-5', 'Claude Opus 5'),
+  catalogModel('claude-sonnet-5-5', 'Claude Sonnet 5.5'),
   catalogModel('claude-sonnet-5', 'Claude Sonnet 5'),
   catalogModel('claude-haiku-4-5-20251001', 'Claude 4.5 Haiku', {
     contextLength: 200_000, maxCompletionTokens: 64_000,
     thinking: { levels: [], min: 1024, max: 128_000, zeroAllowed: true, dynamicAllowed: false },
   }),
 ];
-/** What Anthropic lists for the mock's Claude accounts: the catalog, plus Sonnet 5.5 and Haiku 5, which it lacks. */
+/** Anthropic offers Opus and Sonnet 5.6 before the proxy's catalog has them. Haiku 5 is already added. */
 const anthropicModels = extraModelsScenario === 'empty'
   ? claudeCatalog.map(({ id, displayName }) => ({ id, display_name: displayName }))
   : [
-    { id: 'claude-sonnet-5-5', display_name: 'Claude Sonnet 5.5' },
+    { id: 'claude-opus-5-6', display_name: 'Claude Opus 5.6' },
+    { id: 'claude-sonnet-5-6', display_name: 'Claude Sonnet 5.6' },
     { id: 'claude-haiku-5', display_name: 'Claude Haiku 5' },
     ...claudeCatalog.map(({ id, displayName }) => ({ id, display_name: displayName })),
   ];

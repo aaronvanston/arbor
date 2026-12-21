@@ -175,17 +175,30 @@ export function templateFor(id: string, catalog: ExtraModel[]): ExtraModel | nul
   return newestFirst(versioned)[0]?.model ?? catalog[0] ?? null;
 }
 
+// Sonnet 5.5 allows thinking to be turned off. Both 5.6 models require adaptive thinking, even when added by ID
+// while the proxy is stopped and there's no catalog to copy from.
+const CLAUDE_56 = {
+  contextLength: 1_000_000,
+  maxCompletionTokens: 128_000,
+  thinking: { levels: ['low', 'medium', 'high', 'xhigh', 'max'], min: null, max: null, zeroAllowed: false, dynamicAllowed: true },
+  inputModalities: ['text', 'image'],
+  outputModalities: ['text'],
+} satisfies Partial<ExtraModel>;
+
 /** A new extra model: its own id and name, then the details its live list gave, the rest from `template`. */
 export function extraModelFrom(id: string, displayName: string | null, template: ExtraModel | null, details: Partial<ExtraModel> | null = null): ExtraModel {
+  const modelId = id.trim();
+  const claude56 = /^claude-(?:opus|sonnet)-5-6$/i.test(modelId) ? CLAUDE_56 : null;
+  const base = template ?? claude56;
   return {
-    id: id.trim(),
+    id: modelId,
     displayName: displayName?.trim() || null,
     description: details?.description ?? null,
-    contextLength: details?.contextLength ?? template?.contextLength ?? null,
-    maxCompletionTokens: details?.maxCompletionTokens ?? template?.maxCompletionTokens ?? null,
-    thinking: details?.thinking ?? template?.thinking ?? null,
-    inputModalities: details?.inputModalities ?? template?.inputModalities ?? [],
-    outputModalities: details?.outputModalities ?? template?.outputModalities ?? [],
+    contextLength: details?.contextLength ?? base?.contextLength ?? null,
+    maxCompletionTokens: details?.maxCompletionTokens ?? base?.maxCompletionTokens ?? null,
+    thinking: details?.thinking ?? claude56?.thinking ?? template?.thinking ?? null,
+    inputModalities: details?.inputModalities ?? base?.inputModalities ?? [],
+    outputModalities: details?.outputModalities ?? base?.outputModalities ?? [],
   };
 }
 

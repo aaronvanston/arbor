@@ -482,7 +482,7 @@
  * Sessions list narrowed to cam-mbp and the arbor project (so the popover offers arbor's branches). The other
  * filters are the page's own; pick them in the popover to see their chips.
  * For Settings › Extra models (`?page=settings:extra-models`): by default Claude's Haiku 5 is added and served,
- * Anthropic offers Sonnet 5.5 and ChatGPT offers GPT-6-Nova (and a hidden GPT-Reserve), which the proxy doesn't know;
+ * Anthropic offers Opus and Sonnet 5.6 and ChatGPT offers GPT-6-Nova (and a hidden GPT-Reserve), which the proxy doesn't know.
  * `?extraModels=empty` for nothing added and nothing new, `builtIn` for Opus 5.5 added though the proxy has it built
  * in, `notLoaded` for the proxy not having loaded Arbor's model plugin, `checkFails` for Anthropic turning the check
  * down, `codexFails` for ChatGPT doing the same, or `saveFails` for the proxy not loading the plugin after an add (the

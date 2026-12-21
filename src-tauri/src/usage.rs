@@ -4340,14 +4340,20 @@ mod tests {
             ("gpt-6.1-terra", 1.0, 5.0),
             ("gpt-6.2-sol", 2.0, 10.0),
             ("gpt-6.2-astra", 8.0, 40.0),
+            ("claude-opus-5-6", 4.0, 20.0),
             ("claude-opus-5-5", 4.0, 20.0),
             ("claude-fable-5-2", 8.0, 40.0),
+            ("claude-sonnet-5-6", 2.0, 10.0),
             ("claude-sonnet-5-5", 2.0, 10.0),
             ("claude-haiku-5-5", 0.1, 0.5),
         ] {
             let (price, found) = match_model_price(&bundled, model).unwrap();
             assert_eq!(found, PriceMatch::Exact, "{model}");
             assert_eq!((price.prompt, price.completion), (prompt, completion), "{model}");
+        }
+        for (model, read, write) in [("claude-opus-5-6", 0.2, 5.0), ("claude-sonnet-5-6", 0.1, 2.5)] {
+            let price = &bundled[model];
+            assert_eq!((price.cache_read, price.cache_creation), (read, write), "{model}");
         }
         // The fast tier costs twice as much for the GPT-6 / 6.1 / 6.2 models, and 272k+ inputs use long-context rates.
         let tokens = CostTokens {

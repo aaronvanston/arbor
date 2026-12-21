@@ -158,6 +158,19 @@ describe('extra models', () => {
     });
   });
 
+  it('requires adaptive thinking on Opus and Sonnet 5.6 with or without a catalog', () => {
+    const adaptive = { ...levels, levels: ['low', 'medium', 'high', 'xhigh', 'max'], zeroAllowed: false };
+    const limits = { contextLength: 1_000_000, maxCompletionTokens: 128_000, inputModalities: ['text', 'image'], outputModalities: ['text'] };
+    const sonnet = model('claude-sonnet-5-5', { ...limits, thinking: { ...adaptive, zeroAllowed: true } });
+    const previous = [sonnet, model('claude-opus-5-5', { ...limits, thinking: adaptive })];
+    for (const id of ['claude-opus-5-6', 'claude-sonnet-5-6']) {
+      const expected = model(id, { ...limits, thinking: adaptive });
+      expect(extraModelFrom(id, null, templateFor(id, previous))).toEqual(expected);
+      expect(extraModelFrom(id, null, null)).toEqual(expected);
+    }
+    expect(extraModelFrom(sonnet.id, null, sonnet).thinking?.zeroAllowed).toBe(true);
+  });
+
   it('says where each extra model stands', () => {
     const provider = claude({ models: [model('claude-haiku-5'), model('claude-sonnet-5'), model('claude-opus-6')] });
     const current = view([provider], { served: [...catalog.map((entry) => entry.id), 'claude-haiku-5'] });
