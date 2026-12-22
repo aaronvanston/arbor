@@ -12,7 +12,7 @@ import type { ComputeLimit, ComputePoint, ComputeProviderSnapshot, ComputeSandbo
  * `writekey`, a provider that does.
  */
 export const COMPUTE_SCENARIOS = [
-  'none', 'typical', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
+  'none', 'typical', 'activity', 'proxmox', 'both', 'near', 'blocked', 'unreachable', 'unlinked', 'empty', 'refused', 'limits',
   'readonlykey', 'writekey', 'trouble', 'paid', 'wallet', 'big', 'partial', 'noload', 'working',
   'dc-capacity', 'dc-multi', 'dc-auditor', 'dc-failed-backup', 'dc-stale-backup', 'dc-no-archives', 'dc-parity', 'dc-failover', 'dc-conflict', 'dc-offline',
   'dc', 'dc-warm', 'dc-stopped', 'dc-thin', 'dc-restricted', 'dc-empty', 'dc-stale', 'dc-quorum', 'dc-backup', 'dc-memory', 'dc-nas', 'dc-pending',
@@ -354,6 +354,17 @@ export function computeScenarioSnapshot(scenario: ComputeScenario, now: number):
       return { providers: [mockDatacenter(scenario, now)] };
     case 'none': return { providers: [] };
     case 'typical': return { providers: [provider(now, typical())] };
+    case 'activity': {
+      const local = mockProxmoxProvider(now);
+      local.sandboxes = local.sandboxes.map((s) => {
+        if (s.state === 'stopped') return { ...s, parked: true, idleSinceMs: now - HOUR, stopsAtMs: now + HOUR };
+        return {
+          ...s, idleSinceMs: now - (s.session?.live ? 20 : 40) * MINUTE, points: [],
+          load: { kind: 'read', atMs: now, cpu: 0, memory: 0.02, commands: null, commandStartedMs: null },
+        };
+      });
+      return { providers: [local] };
+    }
     case 'proxmox': return { providers: [mockProxmoxProvider(now)] };
     case 'both': return { providers: [provider(now, typical()), mockProxmoxProvider(now)] };
     case 'near': return { providers: [provider(now, typical(), { hours: { used: 551, max: 555 }, starts: [10, 58, 192] })] };

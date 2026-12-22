@@ -41,6 +41,7 @@ import { Meter } from '../ui/meter';
 import { StatusDot } from '../ui/status-dot';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../ui/table';
 import { Toggle, ToggleGroup } from '../ui/toggle-group';
+import { Activity } from './Activity';
 import { ComputeProviderMark } from './ComputeProviderMark';
 import { CpuSparkline, SandboxDot, SandboxFlags, StartedByLine } from './parts';
 
@@ -131,6 +132,7 @@ const SandboxRow = memo(function SandboxRow({ sandbox, provider, nowMs, hasCost,
               <Badge variant="outline" size="sm">{sandbox.size}</Badge>
               <SandboxFlags sandbox={sandbox} size="sm" />
             </span>
+            <Activity sandbox={sandbox} provider={provider} nowMs={nowMs} />
             <StartedByLine sandbox={sandbox} nowMs={nowMs} />
           </span>
         </span>

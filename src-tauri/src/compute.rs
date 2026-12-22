@@ -164,6 +164,13 @@ pub(crate) enum ComputeStartBlock {
 #[derive(Clone, Debug, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ComputeSandbox {
+    /// Start of an observed quiet interval on a managed guest, when reported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub(crate) idle_since_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub(crate) parked: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub(crate) node: Option<String>,
@@ -381,6 +388,8 @@ pub(crate) fn reply_body(reply: ComputeReply) -> Result<String, ComputeFailure> 
 /// A sandbox as a provider lists it, before Arbor links it to a machine and session.
 #[derive(Clone, Debug)]
 pub(crate) struct ListedSandbox {
+    pub(crate) idle_since_ms: Option<i64>,
+    pub(crate) parked: Option<bool>,
     pub(crate) proxmox_guest: Option<ProxmoxGuestRef>,
     pub(crate) node: Option<String>,
     pub(crate) id: String,
@@ -1223,6 +1232,8 @@ fn provider_snapshot(provider: &dyn ComputeProvider, live: &Live, now_ms: i64) -
             let looks_forgotten = forgotten(sandbox, link.session.as_ref(), &points, now_ms);
             let held = forgotten_held(sandbox, link.session.as_ref(), &points, now_ms);
             ComputeSandbox {
+                idle_since_ms: sandbox.idle_since_ms,
+                parked: sandbox.parked,
                 node: sandbox.node.clone(),
                 id: sandbox.id.clone(),
                 name: sandbox.name.clone(),

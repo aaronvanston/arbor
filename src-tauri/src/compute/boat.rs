@@ -237,6 +237,8 @@ impl WireSandbox {
         let restoring = self.hydrated == Some(false) && matches!(state, ComputeSandboxState::Starting | ComputeSandboxState::Running);
         let run_started_at_ms = (!restoring).then(|| created_at_ms.max(self.hydrated_at.unwrap_or(0)));
         Some(ListedSandbox {
+            idle_since_ms: None,
+            parked: None,
             proxmox_guest: None,
             node: None,
             ttl_unknown: false,

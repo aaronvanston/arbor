@@ -507,6 +507,7 @@ export const Datacenter = memo(function Datacenter(props: Props) {
                 ))}
                 {warm.guests.map((guest) => (
                   <p key={guest.target.vmid} className="mt-2 text-xs text-muted-foreground">
+                    <Badge variant="info" size="sm">{t('compute.activity.warm')}</Badge>{' '}
                     {guest.name} · {guest.environment ?? unknown} · {guest.node ?? unknown} ·{' '}
                     {guest.power === 'unknown' ? unknown : t(`compute.state.${guest.power}`)}
                   </p>

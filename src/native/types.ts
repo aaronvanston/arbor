@@ -1740,6 +1740,11 @@ export type ComputeProviderStatus = "ok" | "refused" | "limitsNeedScope" | "unre
  * One sandbox. Its id, name and size name cross; nothing else of the provider's text does. Times are unix ms.
  */
 export type ComputeSandbox = {
+  /**
+   * Start of an observed quiet interval on a managed guest, when reported.
+   */
+  idleSinceMs?: number,
+  parked?: boolean,
   node?: string,
   id: string,
   name: string,

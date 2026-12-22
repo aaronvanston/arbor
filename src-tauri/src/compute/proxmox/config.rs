@@ -6,6 +6,10 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub(super) struct PveBoxMeta {
+    #[serde(skip)]
+    pub idle_since: Option<i64>,
+    #[serde(skip)]
+    pub parked: bool,
     pub created_at: Option<i64>,
     pub expires_at: Option<i64>,
     pub warm: Option<bool>,
@@ -80,6 +84,11 @@ fn conflicts<T: PartialEq>(field: &mut Option<T>, value: Option<T>) -> bool {
 }
 
 fn description<'de, D: Deserializer<'de>>(d: D) -> Result<Description, D::Error> {
+    #[derive(Deserialize)]
+    struct Activity {
+        since: i64,
+        parked: bool,
+    }
     let mut parsed = Description::default();
     let raw = Option::<String>::deserialize(d)?.unwrap_or_default();
     for line in raw.lines().map(str::trim) {
@@ -115,6 +124,16 @@ fn description<'de, D: Deserializer<'de>>(d: D) -> Result<Description, D::Error>
             build.name = build.name.filter(|name| valid_pool(name));
             build.commit = build.commit.filter(|s| (4..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()));
             parsed.build = Some(build);
+        }
+    }
+    // Activity is advisory. Ignore malformed or duplicate hints without losing lease data.
+    let mut hints = raw.lines().filter_map(|line| line.trim().strip_prefix("sandbox-activity:"));
+    if let (Some(line), None, Some(meta)) = (hints.next(), hints.next(), parsed.meta.as_mut()) {
+        if let Ok(hint) = serde_json::from_str::<Activity>(line) {
+            if meta.created_at.is_some_and(|start| start <= hint.since) && milliseconds(Some(hint.since)).is_some() {
+                meta.idle_since = Some(hint.since);
+                meta.parked = hint.parked;
+            }
         }
     }
     Ok(parsed)
@@ -206,5 +225,26 @@ impl Configs {
                 entry.attempted = now;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_requires_one_valid_interval_bound_to_this_lease() {
+        let parse = |lines: &str| {
+            let description = format!("pvebox-meta:{{\"created_at\":100}}\n{lines}");
+            let cfg: WireGuestConfig = serde_json::from_value(serde_json::json!({"description": description})).unwrap();
+            cfg.meta().unwrap().clone()
+        };
+        let valid = r#"sandbox-activity:{"since":101,"parked":true,"note":"SECRET"}"#;
+        assert!(parse(valid).parked);
+        assert_eq!(parse(valid).idle_since, Some(101));
+        assert!(!format!("{:?}", parse(valid)).contains("SECRET"));
+        assert_eq!(parse(&format!("{valid}\n{valid}")).idle_since, None);
+        assert_eq!(parse(&valid.replace("101", "99")).idle_since, None);
+        assert_eq!(parse("sandbox-activity:broken").created_at, Some(100));
     }
 }

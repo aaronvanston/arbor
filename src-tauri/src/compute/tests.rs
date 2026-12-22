@@ -134,6 +134,8 @@ fn live() -> Live {
 
 fn listed(id: &str, state: ComputeSandboxState) -> ListedSandbox {
     ListedSandbox {
+        idle_since_ms: None,
+        parked: None,
         proxmox_guest: None,
         node: None,
         ttl_unknown: false,

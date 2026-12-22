@@ -430,7 +430,14 @@ fn listed_from(dc_id: &str, row: &WireResource, meta: &PveBoxMeta, now_ms: i64) 
         None
     };
 
+    let idle_since_ms = milliseconds(meta.idle_since).filter(|at| {
+        kind == "lxc" && *at <= now_ms && meta_created_ms.is_some_and(|start| *at >= start)
+            && (!running || run_started_at_ms.is_some_and(|start| *at >= start))
+    });
+    let parked = (idle_since_ms.is_some() && meta.parked && row.status.as_deref() == Some("stopped")).then_some(true);
     Some(ListedSandbox {
+        idle_since_ms,
+        parked,
         proxmox_guest: None,
         node: row.node.clone().filter(|s| valid_node(s)),
         ttl_unknown: meta_created_ms.is_none(),
@@ -445,7 +452,7 @@ fn listed_from(dc_id: &str, row: &WireResource, meta: &PveBoxMeta, now_ms: i64) 
         issue_since_ms: None,
         created_at_ms,
         run_started_at_ms,
-        stops_at_ms: if running { expires_ms } else { None },
+        stops_at_ms: if running || parked.is_some() { expires_ms } else { None },
         auto_stop_seconds,
         month_hours: None,
         month_dollars: None,

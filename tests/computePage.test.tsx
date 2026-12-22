@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { sandboxActivity } from '../src/services/sandboxActivity';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { LoadChart, ringFor } from '../src/components/compute/LoadChart';
 import { openingGrouping, resetSandboxTableGrouping } from '../src/components/compute/SandboxTable';
@@ -568,5 +569,41 @@ describe('a sandbox’s own page', () => {
     const teammate = sandboxPage(big, present(big.sandboxes.find((sandbox) => !sandbox.mine)));
     expect(teammate).toContain('A teammate');
     expect(teammate).not.toContain('Session');
+  });
+});
+
+describe('Sandbox activity', () => {
+  it('distinguishes silent workspaces from parked disks and ended sessions', () => {
+    const p = providerOf('activity');
+    const html = overviewOf(p);
+    expect(html).toContain('Possibly abandoned');
+    expect(html).toContain('Idle');
+    expect(html).toContain('Quiet for at least');
+    expect(html).toContain('reclaimable');
+    const parked = present(p.sandboxes.find((s) => s.parked));
+    const detail = sandboxPage(p, parked);
+    expect(detail).toContain('Parked');
+    expect(detail).toContain('Disk saved until');
+    expect(detail).toContain('Disk expires in');
+    expect(detail).not.toContain('reclaimable');
+  });
+
+  it('requires a continuous quiet interval and respects active commands, stale readings and restarts', () => {
+    const p = providerOf('activity');
+    const s = present(p.sandboxes[0]);
+    const load = s.load;
+    if (load.kind !== 'read') throw new Error('missing sample');
+    const activity = (changes: Partial<ComputeSandbox>) => sandboxActivity({ ...s, ...changes }, 'proxmox', NOW);
+    expect(activity({})?.state).toBe('idle');
+    expect(activity({ load: { ...load, commands: 1 } })?.state).toBe('active');
+    expect(activity({ load: { ...load, atMs: NOW - 5 * MINUTE } })?.state).toBe('unknown');
+    expect(activity({ startedAtMs: NOW - MINUTE })?.state).toBe('unknown');
+    expect(activity({ points: [point(1, 0.8)] })?.state).toBe('active');
+    const { idleSinceMs: _since, ...plain } = s;
+    const points = Array.from({ length: 18 }, (_, i) => point(17 - i, 0));
+    expect(sandboxActivity({ ...plain, points }, 'proxmox', NOW)?.state).toBe('unknown');
+    expect(sandboxActivity({ ...plain, points }, 'boat', NOW)?.state).toBe('idle');
+    expect(sandboxActivity({ ...plain, points }, 'boat', NOW)?.reclaimable).toBeNull();
+    expect(sandboxActivity({ ...plain, points: points.slice(0, 8) }, 'boat', NOW)?.state).toBe('unknown');
   });
 });

@@ -38,6 +38,7 @@ import { Button } from '../ui/button';
 import { AlertCircle, Check, ChevronRight, Copy, ExternalLink, Info, TriangleAlert } from '../ui/icons';
 import { toast } from '../ui/toast';
 import { LoadChart, useSandboxHistory } from './LoadChart';
+import { Activity } from './Activity';
 import { ComputeProviderMark } from './ComputeProviderMark';
 import { SandboxDot, SandboxFlags } from './parts';
 
@@ -50,7 +51,7 @@ export function useOpenInProvider() {
 }
 
 /** The name, its state and size, and the two things to do with it: copy its id, open it at the provider. */
-function SandboxHeader({ provider, sandbox }: { provider: ComputeProviderId; sandbox: ComputeSandbox }) {
+function SandboxHeader({ provider, sandbox, nowMs }: { provider: ComputeProviderId; sandbox: ComputeSandbox; nowMs: number }) {
   const { t } = useI18n();
   const { copy, copied } = useCopyToClipboard();
   const open = useOpenInProvider();
@@ -69,6 +70,7 @@ function SandboxHeader({ provider, sandbox }: { provider: ComputeProviderId; san
           <SandboxFlags sandbox={sandbox} />
         </div>
         <p className="text-xs text-muted-foreground">{meta}</p>
+        <Activity sandbox={sandbox} provider={provider} nowMs={nowMs} />
       </div>
       <div className="flex items-center gap-2">
         <Button variant="outline" size="sm" onClick={() => void copy(sandbox.id, { label: t('compute.copiedId', { id: sandbox.id }) })}>
@@ -121,10 +123,10 @@ function SandboxStats({ provider, sandbox, nowMs }: { provider: ComputeProviderI
             : commands.newestStartedAtMs === null ? undefined : t('compute.sandbox.commandsNewest', { ago: formatEndedAgo(commands.newestStartedAtMs, nowMs) })}
       />
       <StatBlock
-        label={t('compute.sandbox.stopsIn')}
+        label={t(sandbox.parked ? 'compute.activity.expiresIn' : 'compute.sandbox.stopsIn')}
         tone={stopsIn !== null && stopsSoon(sandbox, nowMs) ? 'warning' : 'default'}
         value={stopsIn ?? t(sandbox.ttlUnknown ? 'compute.unknown' : 'compute.noAutoStop')}
-        hint={sandbox.ttlUnknown ? t('compute.sandbox.ttlUnknown') : sandbox.stopsAtMs === null ? t('compute.sandbox.noAutoStop', { age }) : t('compute.sandbox.stopsAt', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }), age })}
+        hint={sandbox.parked ? t('compute.activity.resume') : sandbox.ttlUnknown ? t('compute.sandbox.ttlUnknown') : sandbox.stopsAtMs === null ? t('compute.sandbox.noAutoStop', { age }) : t('compute.sandbox.stopsAt', { when: formatWhen(sandbox.stopsAtMs, { now: nowMs }), age })}
       />
     </StatsGrid>
   );
@@ -311,7 +313,7 @@ export function SandboxView({ provider, sandbox, hasCost = true, nowMs, onNaviga
   const points = useSandboxHistory(provider, sandbox);
   return (
     <>
-      <SandboxHeader provider={provider} sandbox={sandbox} />
+      <SandboxHeader provider={provider} sandbox={sandbox} nowMs={nowMs} />
       <SandboxStats provider={provider} sandbox={sandbox} nowMs={nowMs} />
       <SandboxBanners provider={provider} sandbox={sandbox} hasCost={hasCost} points={points} nowMs={nowMs} />
       <SettingsSection
